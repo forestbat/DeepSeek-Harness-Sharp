@@ -184,15 +184,6 @@ public interface IWorkspaceHost
 
     /** 子代理树的变化; 老宿主没有这条推送时该流一直空着, 调用方自己退化到定时看护。 */
     IAsyncEnumerable<RemoteSubagentChange> SubagentChangesAsync(CancellationToken cancellationToken = default);
-
-    Task<RemoteInboxMutationResult> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken = default)
-        => SessionEditing.EditQueuedMessageAsync(sessionId, messageId, text, cancellationToken);
-
-    Task<RemoteInboxMutationResult> CancelQueuedMessageAsync(string sessionId, string messageId, CancellationToken cancellationToken = default)
-        => SessionEditing.CancelQueuedMessageAsync(sessionId, messageId, cancellationToken);
-
-    Task<RemoteSessionSummary> SetSessionReadStateAsync(string sessionId, int? acknowledgeThroughTurn = null, bool? manualUnread = null, CancellationToken cancellationToken = default)
-        => SessionEditing.SetSessionReadStateAsync(sessionId, acknowledgeThroughTurn, manualUnread, cancellationToken);
 }
 
 /** Optional 0.5.0 agent mesh capability (agents, rooms, channels). */

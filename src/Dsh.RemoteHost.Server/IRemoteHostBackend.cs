@@ -159,9 +159,18 @@ public interface IRemoteSessionEditingBackend
 
     /** 会话全文检索: 查的是宿主自己的索引(活会话 + 库里的历史)。 */
     Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(string query, int limit, CancellationToken cancellationToken);
+}
 
+/** Optional queued-inbox edit and cancel operations announced via `SessionEditingProtocol.InboxCapability`. */
+public interface IRemoteSessionInboxBackend
+{
     Task<RemoteInboxMutationResult> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken);
     Task<RemoteInboxMutationResult> CancelQueuedMessageAsync(string sessionId, string messageId, CancellationToken cancellationToken);
+}
+
+/** Optional read/unread state tracking operations announced via `SessionEditingProtocol.ReadStateCapability`. */
+public interface IRemoteSessionReadStateBackend
+{
     Task<RemoteSessionSummary> SetSessionReadStateAsync(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread, CancellationToken cancellationToken);
 }
 

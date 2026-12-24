@@ -251,6 +251,117 @@ public sealed class GuiSessionUxPolishTests
             Assert.Same(card, dashboard.Find(MachineSpec.LocalName, created.Id));
             Assert.False(card.HasUnreadCompletion);
             Assert.Equal(initialSettings.RecentSessionCount, guiSettings.Load().RecentSessionCount);
+
+            // A subsequent remote manual-unread change with unchanged turns must override the cleared pending marker.
+            await lease.Client.SessionEditing.SetSessionReadStateAsync(created.Id, acknowledgeThroughTurn: null, manualUnread: true, Ct);
+            await GuiTestEnvironment.WaitForAsync(fleet, () => card.HasUnreadCompletion);
+            Assert.True(card.HasUnreadCompletion);
+        });
+
+    [Fact]
+    public async Task Gui_StartupAndOpenChat_DoNotClearUnreadOnPreviousSession_AndAskUserDismissFailureFlushesOnce()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            await using var host = await HarnessHostFixture.CreateAsync("gopenchat", Ct);
+            await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
+            var options = FleetConnectionTests.TestOptions with { ClientName = "ux-gui-open" };
+            await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
+                new MachineStore(gui.App.Home), options, () => new FleetClient([MachineSpec.Local(host.Root)], options)));
+            fleet.Start();
+            var client = await fleet.Find(MachineSpec.LocalName)!.WaitConnectedAsync(Ct);
+            var cwd = host.Environment.App.Home.Root;
+            var sessionA = await client.Client.CreateSessionAsync(cwd, Ct);
+            var sessionB = await client.Client.CreateSessionAsync(cwd, Ct);
+            await client.Client.SessionEditing.SetSessionReadStateAsync(sessionA.Id, acknowledgeThroughTurn: null, manualUnread: true, Ct);
+
+            var chat = await HostChatSession.OpenAsync(fleet, cwd, sessionA.Id, Ct);
+            await using var viewModel = new MainViewModel(gui.App, chat);
+            Assert.Equal(AppPage.Dashboard, viewModel.Page);
+            await GuiTestEnvironment.PumpAsync(Task.Delay(100, Ct));
+            var nodeA = FindNode(viewModel, sessionA.Id)!;
+            Assert.True(nodeA.HasUnreadCompletion);
+
+            // Opening sessionB from Dashboard must not clear sessionA's manual-unread flag before switch completes.
+            var nodeB = FindNode(viewModel, sessionB.Id)!;
+            viewModel.OpenSessionCommand.Execute(nodeB);
+            await GuiTestEnvironment.WaitForAsync(viewModel, () => viewModel.CurrentSessionId.Value == sessionB.Id);
+            Assert.True(FindNode(viewModel, sessionA.Id)!.HasUnreadCompletion);
+
+            // Dismissing AskUser followed by RPC failure flushes unfinished summary exactly once and never re-opens a blank dialog.
+            var shown = 0;
+            var shownFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var dismissed = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            viewModel.DecisionRequested += decision =>
+            {
+                shown++;
+                decision.Questions[0].CustomText = "dismiss once note";
+                shownFirst.TrySetResult();
+                return dismissed.Task;
+            };
+            var agentB = RemoteHostMultiClientTests.Agent(host, sessionB.Id);
+            var questions = host.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
+            _ = questions.Ask(new AskUserQuestionRequest([new("notes", "Details")], agentB), Ct);
+            await GuiTestEnvironment.PumpAsync(shownFirst.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+
+            await fleet.DisposeAsync();
+            dismissed.TrySetResult(AskUserQuestionAnswer.Dismissed);
+            await GuiTestEnvironment.WaitForAsync(viewModel.Composer, () => viewModel.Composer.Input.Contains("dismiss once note", StringComparison.Ordinal));
+            Assert.Equal(1, shown);
+            Assert.Equal(1, viewModel.Composer.Input.Split("dismiss once note", StringSplitOptions.None).Length - 1);
+        });
+
+    [Fact]
+    public async Task Gui_SidebarNode_RenameAndDelete_RoutesToLocalMachineWhileViewingRemoteChat_AndQueuedDraftSurvivesSwitch()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            await using var localHost = await HarnessHostFixture.CreateAsync("gsideloc", Ct);
+            await using var remoteHost = await HarnessHostFixture.CreateAsync("gsiderem", Ct);
+            await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
+            var options = FleetConnectionTests.TestOptions with { ClientName = "ux-gui-route" };
+            await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
+                new MachineStore(gui.App.Home),
+                options,
+                () => new FleetClient([MachineSpec.Local(localHost.Root), MachineSpec.Local(remoteHost.Root, "remote")], options)));
+            fleet.Start();
+            var localLease = await fleet.Find(MachineSpec.LocalName)!.WaitConnectedAsync(Ct);
+            var remoteLease = await fleet.Find("remote")!.WaitConnectedAsync(Ct);
+            var localCwd = localHost.Environment.App.Home.Root;
+            var localKeep = await localLease.Client.CreateSessionAsync(localCwd, Ct);
+            var localDelete = await localLease.Client.CreateSessionAsync(localCwd, Ct);
+            var remoteSession = await remoteLease.Client.CreateSessionAsync(remoteHost.Environment.App.Home.Root, Ct);
+
+            var chat = await HostChatSession.OpenAsync(fleet, localCwd, localKeep.Id, Ct);
+            await using var viewModel = new MainViewModel(gui.App, chat);
+            viewModel.ShowChatCommand.Execute(null);
+
+            // Prepare a dirty queued edit on localKeep and verify it survives switching to remoteSession and back.
+            var keepAgent = (AgentLoopAgent)RemoteHostMultiClientTests.Agent(localHost, localKeep.Id);
+            keepAgent.Session.Append(new TurnStartPayload(1));
+            var queued = MessageFactory.CreateUserText("queued original");
+            keepAgent.Inbox.Append(InboxTargets.NextTurn, queued);
+            await GuiTestEnvironment.WaitForAsync(viewModel.Messages, () => viewModel.Messages.Any(m => m.IsQueued));
+            var bubble = Assert.Single(viewModel.Messages, m => m.IsQueued);
+            viewModel.BeginQueuedEditCommand.Execute(bubble);
+            bubble.QueuedEditDraft = "dirty across switch";
+
+            viewModel.Workspace.Dashboard.OpenCommand.Execute(
+                Assert.Single(viewModel.Workspace.Dashboard.AllCards, c => c.Machine == "remote" && c.SessionId == remoteSession.Id));
+            await GuiTestEnvironment.WaitForAsync(viewModel, () => viewModel.CurrentSessionId.Value == remoteSession.Id);
+
+            // Sidebar node actions operate on the local machine even while viewing a remote session.
+            var localNode = FindNode(viewModel, localKeep.Id)!;
+            viewModel.BeginRenameCommand.Execute(localNode);
+            localNode.RenameDraft = "Local Renamed";
+            await GuiTestEnvironment.PumpAsync(viewModel.CommitRenameCommand.ExecuteAsync(localNode));
+            Assert.Contains(await localLease.Client.ListHostSessionsAsync(Ct), s => s.SessionId == localKeep.Id && s.Title == "Local Renamed");
+
+            var deleteNode = FindNode(viewModel, localDelete.Id)!;
+            await GuiTestEnvironment.PumpAsync(viewModel.DeleteSessionCommand.ExecuteAsync(deleteNode));
+            Assert.DoesNotContain(await localLease.Client.ListHostSessionsAsync(Ct), s => s.SessionId == localDelete.Id);
+
+            viewModel.OpenSessionCommand.Execute(localNode);
+            await GuiTestEnvironment.WaitForAsync(viewModel, () => viewModel.CurrentSessionId.Value == localKeep.Id);
+            Assert.Contains("dirty across switch", viewModel.Composer.Input, StringComparison.Ordinal);
         });
 
     private static SessionNodeViewModel? FindNode(MainViewModel viewModel, string sessionId)

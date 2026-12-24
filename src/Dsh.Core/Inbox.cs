@@ -325,8 +325,9 @@ public sealed class Inbox : IDisposable
                 1,
                 [existing with { Content = updatedContent }],
                 attributions,
-                discardRemoved: true,
-                events);
+                discardRemoved: false,
+                events,
+                removedOutcome: "edited");
         }
         EmitSpliceEvents(events);
         return true;
@@ -387,14 +388,15 @@ public sealed class Inbox : IDisposable
         IReadOnlyList<UserMessage> inserted,
         IReadOnlyDictionary<MessageId, MessageAttribution>? attributions,
         bool discardRemoved,
-        List<(bool Discarded, UserMessage Message)>? events)
+        List<(bool Discarded, UserMessage Message)>? events,
+        string? removedOutcome = null)
     {
         var inbox = ListFor(target);
         var actualStart = start < 0 ? Math.Max(inbox.Count + (int)start, 0) : (int)Math.Min(start, inbox.Count);
         var actualDeleteCount = (int)Math.Min(Math.Max(deleteCount, 0), inbox.Count - actualStart);
         if (actualDeleteCount == 0 && inserted.Count == 0)
             return [];
-        var outcome = discardRemoved && actualDeleteCount > 0 ? "canceled" : null;
+        var outcome = actualDeleteCount > 0 ? removedOutcome ?? (discardRemoved ? "canceled" : null) : null;
         var serializedAttributions = BuildSerializedAttributions(inserted, attributions);
         var splice = new InboxSplicePayload(
             target,
@@ -405,7 +407,7 @@ public sealed class Inbox : IDisposable
             serializedAttributions);
         ValidateLocked(splice);
         _session.Append(splice);
-        var removed = ApplyValidatedSpliceLocked(inbox, actualStart, actualDeleteCount, splice.Inserted, splice.Attributions, discardRemoved);
+        var removed = ApplyValidatedSpliceLocked(inbox, actualStart, actualDeleteCount, splice.Inserted, splice.Attributions, removeRemovedAttributions: true);
         if (events is not null)
         {
             if (discardRemoved)

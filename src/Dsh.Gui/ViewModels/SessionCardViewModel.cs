@@ -89,8 +89,6 @@ public sealed partial class SessionCardViewModel(string machine, RemoteSessionSu
 
     public bool HasUnreadCompletion => Session.UnreadState(IsFocusedView) != SessionUnreadState.None;
 
-    public bool LastCompletionFailed => Session.LastCompletionFailed;
-
     public bool IsUnreadFailure => Session.UnreadState(IsFocusedView) == SessionUnreadState.Failure;
 
     public bool HasUnreadSuccess => Session.UnreadState(IsFocusedView) == SessionUnreadState.Success;
@@ -216,11 +214,9 @@ public sealed partial class SessionCardViewModel(string machine, RemoteSessionSu
         if (previous.ExitCode != current.ExitCode)
             OnPropertyChanged(nameof(ExitLabel));
         if (previous.UnreadState(IsFocusedView) != current.UnreadState(IsFocusedView)
-            || previous.LastCompletionFailed != current.LastCompletionFailed
             || previous.ManualUnread != current.ManualUnread)
         {
             OnPropertyChanged(nameof(HasUnreadCompletion));
-            OnPropertyChanged(nameof(LastCompletionFailed));
             OnPropertyChanged(nameof(IsUnreadFailure));
             OnPropertyChanged(nameof(HasUnreadSuccess));
             OnPropertyChanged(nameof(CanMarkRead));

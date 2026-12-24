@@ -127,7 +127,7 @@ public sealed class HostSessionRegistry : IAsyncDisposable
             var readTurn = acknowledgeThroughTurn is { } through
                 ? Math.Max(before.ReadTurn, Math.Min(through, before.CompletedTurn))
                 : before.ReadTurn;
-            var unread = manualUnread ?? (acknowledgeThroughTurn is not null ? false : before.ManualUnread);
+            var unread = manualUnread ?? before.ManualUnread;
             var after = before with { ReadTurn = readTurn, ManualUnread = unread };
             if (after != before)
             {
@@ -179,9 +179,25 @@ public sealed class HostSessionRegistry : IAsyncDisposable
     {
         _pending.CountChanged -= OnPendingChanged;
         _saveRequests.Writer.TryComplete();
-        await _saver.ConfigureAwait(false);
-        await FlushAsync().ConfigureAwait(false);
-        _saveGate.Dispose();
+        try
+        {
+            await _saver.ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            await Console.Error.WriteLineAsync($"[host] session registry background save failed: {error.Message}").ConfigureAwait(false);
+        }
+        finally
+        {
+            try
+            {
+                await FlushAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _saveGate.Dispose();
+            }
+        }
     }
 
     private void OnPendingChanged(string sessionId)
@@ -239,7 +255,16 @@ public sealed class HostSessionRegistry : IAsyncDisposable
     private async Task SaveLoopAsync()
     {
         await foreach (var _ in _saveRequests.Reader.ReadAllAsync().ConfigureAwait(false))
-            await FlushAsync().ConfigureAwait(false);
+        {
+            try
+            {
+                await FlushAsync().ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                await Console.Error.WriteLineAsync($"[host] session registry flush failed: {error.Message}").ConfigureAwait(false);
+            }
+        }
     }
 
     /** Persist all registration and launch facts together, including credentials, with private creation permissions. */

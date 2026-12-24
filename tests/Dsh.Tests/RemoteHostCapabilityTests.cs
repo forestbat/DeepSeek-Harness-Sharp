@@ -311,6 +311,43 @@ public sealed class RemoteHostCapabilityTests
         Assert.Equal(["GET http://example.com/old-host-probe HTTP/1.1"], forwarding.Requests);
     }
 
+    [Fact(Timeout = 5000)]
+    public async Task LegacySessionEditingHost_RejectsInboxAndReadState_WithoutCapabilities()
+    {
+        var token = TestContext.Current.CancellationToken;
+        await using var environment = await GuiTestEnvironment.CreateAsync();
+        await using var backend = await HarnessRemoteHostBackend.CreateAsync(environment.App, token);
+        var editingOnly = new LegacySessionEditingBackend(backend.SessionEditing!);
+        await using var fixture = await HostFixture.CreateAsync(new CoreOnlyBackend(backend, sessionEditing: editingOnly), token);
+        var client = fixture.Client;
+        Assert.True(client.Supports(SessionEditingProtocol.Capability));
+        Assert.False(client.Supports(SessionEditingProtocol.InboxCapability));
+        Assert.False(client.Supports(SessionEditingProtocol.ReadStateCapability));
+
+        var created = await client.CreateSessionAsync(environment.App.Home.Root, token);
+        await client.SessionEditing.RenameSessionAsync(created.Id, "legacy edit title", token);
+
+        await Assert.ThrowsAsync<NotSupportedException>(() => client.SessionEditing.EditQueuedMessageAsync(created.Id, "msg-1", "edited", token));
+        await Assert.ThrowsAsync<NotSupportedException>(() => client.SessionEditing.CancelQueuedMessageAsync(created.Id, "msg-1", token));
+        await Assert.ThrowsAsync<NotSupportedException>(() => client.SessionEditing.SetSessionReadStateAsync(created.Id, 1, null, token));
+
+        using var editArgs = JsonDocument.Parse($$$$"""{"sessionId":{{{{JsonSerializer.Serialize(created.Id)}}}},"messageId":"msg-1","text":"edited"}""");
+        var wireInbox = await Assert.ThrowsAsync<RemoteMethodNotFoundException>(() => client.ForwardAsync(SessionEditingProtocol.MethodSessionInboxEdit, editArgs.RootElement, token));
+        Assert.Equal(JsonRpcErrorCode.MethodNotFound, wireInbox.ErrorCode);
+    }
+
+    private sealed class LegacySessionEditingBackend(IRemoteSessionEditingBackend backend) : IRemoteSessionEditingBackend
+    {
+        public Task<RemoteCommandResult> ExecuteSessionCommandAsync(string sessionId, string line, CancellationToken ct) => backend.ExecuteSessionCommandAsync(sessionId, line, ct);
+        public Task<IReadOnlyList<RemoteCommandDescriptor>> ListSessionCommandsAsync(string sessionId, CancellationToken ct) => backend.ListSessionCommandsAsync(sessionId, ct);
+        public Task RenameSessionAsync(string sessionId, string title, CancellationToken ct) => backend.RenameSessionAsync(sessionId, title, ct);
+        public Task DeleteSessionAsync(string sessionId, CancellationToken ct) => backend.DeleteSessionAsync(sessionId, ct);
+        public Task SetSessionApprovalPolicyAsync(string sessionId, string policy, CancellationToken ct) => backend.SetSessionApprovalPolicyAsync(sessionId, policy, ct);
+        public Task<IReadOnlyList<RemoteTimelineEntry>> ListSessionTimelineAsync(string sessionId, CancellationToken ct) => backend.ListSessionTimelineAsync(sessionId, ct);
+        public Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(string rootSessionId, CancellationToken ct) => backend.ListSubagentsAsync(rootSessionId, ct);
+        public Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(string query, int limit, CancellationToken ct) => backend.SearchSessionsAsync(query, limit, ct);
+    }
+
     private sealed class OutboundOnlyNetwork(IRemoteNetworkBackend backend) : IRemoteNetworkBackend
     {
         public Task<RemoteOutboundProxyState> GetOutboundAsync(CancellationToken ct) => backend.GetOutboundAsync(ct);
@@ -318,7 +355,7 @@ public sealed class RemoteHostCapabilityTests
         public Task<RemoteOutboundProxyProbeResult> ProbeOutboundAsync(RemoteOutboundProxyProbeRequest request, CancellationToken ct) => backend.ProbeOutboundAsync(request, ct);
     }
 
-    private sealed class CoreOnlyBackend(IRemoteHostBackend backend, IRemoteNetworkBackend? network = null) : IRemoteHostBackend
+    private sealed class CoreOnlyBackend(IRemoteHostBackend backend, IRemoteNetworkBackend? network = null, IRemoteSessionEditingBackend? sessionEditing = null) : IRemoteHostBackend
     {
         public HostPendingDecisions Pending => backend.Pending;
         public HostSessionRegistry Sessions => backend.Sessions;
@@ -329,7 +366,7 @@ public sealed class RemoteHostCapabilityTests
         public HostFileSystem? Files => null;
         public HostGitService? Git => null;
         public HostNotificationCenter? Notifications => null;
-        public IRemoteSessionEditingBackend? SessionEditing => null;
+        public IRemoteSessionEditingBackend? SessionEditing => sessionEditing;
         public IRemotePluginsBackend? Plugins => null;
         public IRemoteNetworkBackend? Network => network;
     }

@@ -44,9 +44,6 @@ public sealed partial class SessionNodeViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsUnreadFailure))]
     private bool _lastCompletionFailed;
 
-    [ObservableProperty]
-    private bool _isManualUnread;
-
     public bool IsUnreadFailure => HasUnreadCompletion && LastCompletionFailed;
 
     public bool HasUnreadSuccess => HasUnreadCompletion && !LastCompletionFailed;
@@ -87,7 +84,6 @@ public sealed partial class SessionNodeViewModel : ObservableObject
         var unreadState = summary.UnreadState(isFocused);
         HasUnreadCompletion = unreadState != SessionUnreadState.None;
         LastCompletionFailed = summary.LastCompletionFailed;
-        IsManualUnread = summary.ManualUnread;
     }
 
     internal void UpdateFromSummary(RemoteSessionSummary summary, bool isFocused)

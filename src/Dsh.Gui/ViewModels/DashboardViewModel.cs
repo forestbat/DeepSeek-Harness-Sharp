@@ -55,12 +55,11 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     private readonly Dictionary<(string Machine, string Session), SessionCardViewModel> _cards = [];
     private readonly Dictionary<string, DashboardMachineViewModel> _machines = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Machine, string? Project), DashboardProjectViewModel> _projects = [];
-    private readonly Dictionary<(string Machine, string Session), (RemoteSessionSummary Baseline, RemoteSessionSummary Pending)> _pendingReadStates = [];
+    private readonly PendingReadStateTracker<(string Machine, string Session)> _readStateTracker = new();
     private readonly DispatcherTimer _clock;
 
     private int _recentLimit;
     private (string Machine, string SessionId)? _lastCurrentKey;
-    private (string Machine, string SessionId)? _lastFocusedKey;
     private bool _suppressLayoutSave;
 
     public DashboardViewModel(
@@ -210,7 +209,6 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     {
         var nextCurrent = _current?.Invoke();
         UpdateCardFocusFlag(_lastCurrentKey);
-        UpdateCardFocusFlag(_lastFocusedKey);
         UpdateCardFocusFlag(nextCurrent);
         foreach (var (key, card) in _cards)
         {
@@ -228,8 +226,6 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         var isFocused = _isFocused?.Invoke(target.Machine, target.SessionId) ?? false;
         card.IsCurrent = isCurrent;
         card.IsFocusedView = isFocused;
-        if (isFocused)
-            _lastFocusedKey = target;
     }
 
     partial void OnFilterChanged(DashboardFilter value)
@@ -413,34 +409,60 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     {
         if (card is null || _actions is null)
             return;
-        var key = (card.Machine, card.SessionId);
-        var baseline = card.Session;
+        var (requestSeq, capturedBaseline) = BeginReadStateUpdate(card.Machine, card.SessionId, card.Session);
         try
         {
             var updated = await _actions.SetReadStateAsync(ToRef(card), acknowledgeThroughTurn, manualUnread, CancellationToken.None);
             if (updated is not null)
-                ApplyCardReadState(key, baseline, card, updated);
+                CompleteReadStateUpdate(card.Machine, card.SessionId, requestSeq, capturedBaseline, updated);
             SessionReadStateChanged?.Invoke(card);
         }
-        catch (Exception error) when (error is IOException or JsonRpcException or StreamJsonRpc.RemoteRpcException or InvalidOperationException or OperationCanceledException)
+        catch (Exception error) when (error is IOException or JsonRpcException or StreamJsonRpc.RemoteRpcException or InvalidOperationException or OperationCanceledException or NotSupportedException)
         {
             ActionReported?.Invoke("更新已读状态失败", error.Message, true);
         }
     }
 
-    internal void ApplyReadStateUpdate(string machine, string sessionId, RemoteSessionSummary updated)
+    internal (long RequestSeq, RemoteSessionSummary? Baseline) BeginReadStateUpdate(
+        string machine,
+        string sessionId,
+        RemoteSessionSummary? baseline = null)
+    {
+        var key = (machine, sessionId);
+        var currentFleet = FleetSummary(machine, sessionId) ?? baseline ?? _cards.GetValueOrDefault(key)?.Session;
+        return _readStateTracker.BeginRequest(key, currentFleet);
+    }
+
+    internal void CompleteReadStateUpdate(
+        string machine,
+        string sessionId,
+        long requestSeq,
+        RemoteSessionSummary? capturedBaseline,
+        RemoteSessionSummary updated)
     {
         var key = (machine, sessionId);
         if (!_cards.TryGetValue(key, out var card))
             return;
-        ApplyCardReadState(key, card.Session, card, updated);
+        var latestFleet = FleetSummary(machine, sessionId);
+        if (!_readStateTracker.TryComplete(key, requestSeq, card.Session, updated, capturedBaseline, latestFleet, out var merged))
+            return;
+        ApplyMergedCardState(card, merged);
     }
 
-    private void ApplyCardReadState((string Machine, string SessionId) key, RemoteSessionSummary baseline, SessionCardViewModel card, RemoteSessionSummary updated)
+    internal void ApplyReadStateUpdate(string machine, string sessionId, RemoteSessionSummary baseline, RemoteSessionSummary updated)
+    {
+        var key = (machine, sessionId);
+        if (!_cards.TryGetValue(key, out var card))
+            return;
+        var latestFleet = FleetSummary(machine, sessionId);
+        _readStateTracker.RecordExternal(key, baseline, updated, latestFleet);
+        ApplyMergedCardState(card, PendingReadStateTracker<(string, string)>.MergeReadState(card.Session, updated));
+    }
+
+    private void ApplyMergedCardState(SessionCardViewModel card, RemoteSessionSummary merged)
     {
         var hadAttention = card.NeedsAttention;
-        _pendingReadStates[key] = (baseline, updated);
-        card.Update(updated, card.MachineState);
+        card.Update(merged, card.MachineState);
         AttentionCount = AllCards.Count(item => item.NeedsAttention);
         if (Filter == DashboardFilter.Attention && hadAttention != card.NeedsAttention)
         {
@@ -449,26 +471,8 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         }
     }
 
-    private RemoteSessionSummary MergePendingReadState((string Machine, string Session) key, RemoteSessionSummary incoming)
-    {
-        if (!_pendingReadStates.TryGetValue(key, out var pending))
-            return incoming;
-        var sameBaseline = incoming.CompletedTurn == pending.Baseline.CompletedTurn
-            && incoming.ReadTurn == pending.Baseline.ReadTurn
-            && incoming.ManualUnread == pending.Baseline.ManualUnread;
-        if (!sameBaseline)
-        {
-            _pendingReadStates.Remove(key);
-            return incoming;
-        }
-        return incoming with
-        {
-            CompletedTurn = pending.Pending.CompletedTurn,
-            LastCompletionFailed = pending.Pending.LastCompletionFailed,
-            ReadTurn = pending.Pending.ReadTurn,
-            ManualUnread = pending.Pending.ManualUnread,
-        };
-    }
+    private RemoteSessionSummary? FleetSummary(string machine, string sessionId)
+        => _fleet.Find(machine)?.Sessions.FirstOrDefault(item => string.Equals(item.SessionId, sessionId, StringComparison.Ordinal));
 
     private SessionRef ToRef(SessionCardViewModel card)
         => new(
@@ -485,28 +489,24 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         var seen = new HashSet<(string, string)>();
         var cards = new List<SessionCardViewModel>();
         _lastCurrentKey = _current?.Invoke();
-        _lastFocusedKey = null;
         foreach (var (machine, rawSession) in _fleet.Client.Sessions())
         {
             var state = states.TryGetValue(machine, out var status) ? status.State : MachineConnectionState.Offline;
             var key = (machine, rawSession.SessionId);
-            var session = MergePendingReadState(key, rawSession);
+            var session = _readStateTracker.Resolve(key, rawSession);
             if (_cards.TryGetValue(key, out var card))
                 card.Update(session, state);
             else
                 _cards[key] = card = new SessionCardViewModel(machine, session) { MachineState = state };
             card.IsCurrent = _lastCurrentKey is { } current && current.Machine == machine && current.SessionId == session.SessionId;
-            var isFocused = _isFocused?.Invoke(machine, session.SessionId) ?? false;
-            card.IsFocusedView = isFocused;
-            if (isFocused)
-                _lastFocusedKey = key;
+            card.IsFocusedView = _isFocused?.Invoke(machine, session.SessionId) ?? false;
             seen.Add(key);
             cards.Add(card);
         }
         foreach (var stale in _cards.Keys.Where(key => !seen.Contains(key)).ToList())
         {
             _cards.Remove(stale);
-            _pendingReadStates.Remove(stale);
+            _readStateTracker.Remove(stale);
         }
         return cards;
     }

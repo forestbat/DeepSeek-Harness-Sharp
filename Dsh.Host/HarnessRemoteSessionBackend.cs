@@ -35,7 +35,7 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             // 空会话判定只看序号: SnapshotEvents() 在窗口会话里会把整份日志按页读回来, 而这里只想知道有没有事件。
             if (agent.Session.Header.IsSubagent || agent.Session.Seq == 0)
                 continue;
-            byId[agent.Id.Value] = MergeReadState(agent.Id.Value, Describe(agent));
+            byId[agent.Id.Value] = Describe(agent);
         }
         return Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. byId.Values.OrderByDescending(info => info.UpdatedAt)]);
     }

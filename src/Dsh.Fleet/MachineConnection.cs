@@ -134,14 +134,12 @@ public sealed class MachineConnection : IWorkspaceMachine
     /** 后台订阅用: 只等, 不复位上限, 否则轮询会把"不再无限重连"这条规则架空。 */
     private Task<HostLease> WaitInternalAsync(CancellationToken cancellationToken, bool userInitiated = false)
     {
-        if (_disposed)
-            return Task.FromException<HostLease>(new ObjectDisposedException(nameof(MachineConnection)));
-        if (userInitiated)
-            RequestReconnect();
         lock (_gate)
         {
             if (_disposed)
                 return Task.FromException<HostLease>(new ObjectDisposedException(nameof(MachineConnection)));
+            if (userInitiated)
+                RequestReconnect();
             return _connected.Task.WaitAsync(cancellationToken);
         }
     }

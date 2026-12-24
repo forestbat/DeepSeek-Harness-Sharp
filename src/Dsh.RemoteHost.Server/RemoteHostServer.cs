@@ -72,7 +72,12 @@ public sealed class RemoteHostServer(
         if (backend.Files is not null) capabilities.Add(FilesProtocol.Capability);
         if (backend.Git is not null) capabilities.Add(GitProtocol.Capability);
         if (backend.Notifications is not null) capabilities.Add(NotificationsProtocol.Capability);
-        if (backend.SessionEditing is not null) capabilities.Add(SessionEditingProtocol.Capability);
+        if (backend.SessionEditing is { } editing)
+        {
+            capabilities.Add(SessionEditingProtocol.Capability);
+            if (editing is IRemoteSessionInboxBackend) capabilities.Add(SessionEditingProtocol.InboxCapability);
+            if (editing is IRemoteSessionReadStateBackend) capabilities.Add(SessionEditingProtocol.ReadStateCapability);
+        }
         if (backend.Plugins is not null) capabilities.Add(PluginsProtocol.Capability);
         if (backend.Network is not null) capabilities.AddRange([NetworkProtocol.Capability, NetworkProtocol.CancellableProbeCapability]);
         if (backend.Network is IRemoteNetworkReloadBackend) capabilities.Add(NetworkProtocol.ReloadCapability);
@@ -330,7 +335,7 @@ public sealed class RemoteHostServer(
             FilesProtocol.Capability or GitProtocol.Capability => caps.HasFlag(HostShareCapabilities.FilesRead) || caps.HasFlag(HostShareCapabilities.FilesWrite),
             PtyProtocol.Capability or PtyProtocol.ResizeCapability => caps.HasFlag(HostShareCapabilities.Shell),
             HostProtocol.PendingBroadcastCapability or HostProtocol.SessionRegistryCapability or DecisionProtocol.Capability
-                or AgentProtocol.Capability or SessionEditingProtocol.Capability
+                or AgentProtocol.Capability or SessionEditingProtocol.Capability or SessionEditingProtocol.InboxCapability or SessionEditingProtocol.ReadStateCapability
                 or HostProtocol.LogSliceCapability or HostProtocol.LogChunkCapability or HostProtocol.LogChunkChannelCapability
                 or MeshProtocol.CapabilityMesh or MeshProtocol.CapabilityRooms => caps.HasFlag(HostShareCapabilities.Agent),
             _ => false,

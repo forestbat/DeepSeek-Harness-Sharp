@@ -10,7 +10,8 @@ using Dsh.Sdk;
 namespace Dsh.Host;
 
 /** Commands, persisted session mutations and subagent inspection. */
-internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime runtime, IRemoteAgentBackend agents, HostPtySessions ptys) : IRemoteSessionEditingBackend
+internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime runtime, IRemoteAgentBackend agents, HostPtySessions ptys)
+    : IRemoteSessionEditingBackend, IRemoteSessionInboxBackend, IRemoteSessionReadStateBackend
 {
     public async Task<RemoteCommandResult> ExecuteSessionCommandAsync(string sessionId, string line, CancellationToken cancellationToken)
     {

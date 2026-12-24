@@ -47,12 +47,20 @@ public sealed class SessionUnreadStateTests : IDisposable
         Assert.True(manualA.ManualUnread);
         Assert.True(manualA.IsUnread(isFocusedSession: true));
 
+        // Passing manualUnread: null with acknowledgeThroughTurn preserves explicit ManualUnread.
+        agentA.Session.Append(new TurnEndPayload(2, new TurnEndReason.Completed()));
+        _ = await WaitForSummaryAsync(host, sessionA.Id, summary => summary.CompletedTurn == 2);
+        var autoAckA = await client.SessionEditing.SetSessionReadStateAsync(sessionA.Id, acknowledgeThroughTurn: 2, manualUnread: null, Ct);
+        Assert.Equal(2, autoAckA.ReadTurn);
+        Assert.True(autoAckA.ManualUnread);
+
         await host.RestartHostAsync(Ct);
         var reconnected = await host.ConnectAsync("reader-after-restart", Ct);
         var listed = await reconnected.ListHostSessionsAsync(Ct);
         var restoredA = Assert.Single(listed, item => item.SessionId == sessionA.Id);
         var restoredB = Assert.Single(listed, item => item.SessionId == sessionB.Id);
-        Assert.Equal(1, restoredA.CompletedTurn);
+        Assert.Equal(2, restoredA.CompletedTurn);
+        Assert.Equal(2, restoredA.ReadTurn);
         Assert.True(restoredA.ManualUnread);
         Assert.Equal(1, restoredB.CompletedTurn);
         Assert.True(restoredB.LastCompletionFailed);
@@ -68,39 +76,86 @@ public sealed class SessionUnreadStateTests : IDisposable
         _ = new AgentLoop(ctx);
         CommandsService.Register(ctx);
 
-        var first = await CreateAgentAsync(agents);
-        var second = await CreateAgentAsync(agents);
+        var first = await TuiTestHarness.CreateAgentAsync(agents, Ct);
+        var second = await TuiTestHarness.CreateAgentAsync(agents, Ct);
         using var chat = new ChatWindow(ctx, first, HarnessHome.Resolve(_homeDir));
         chat.AddPane(second, SplitOrientation.Vertical);
         chat.FocusPane(0);
         chat.DrainUi();
 
         second.Session.Append(new TurnEndPayload(1, new TurnEndReason.Error(new LlmFailure("failed", "SERVER", 500))));
-        await WaitUntilAsync(
+        await TuiTestHarness.WaitUntilAsync(
             () => chat.UnreadMarker(second.Id.Value) == "[!] ",
+            Ct,
             () => chat.DrainUi());
         Assert.Equal("", chat.UnreadMarker(first.Id.Value));
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
+        TuiTestHarness.PressCtrl(chat, ConsoleKey.X);
+        TuiTestHarness.Press(chat, ConsoleKey.W);
         chat.DrainUi();
-        var overviewFrame = DrawFrame(chat);
+        var overviewFrame = TuiTestHarness.DrawFrame(chat);
         Assert.Contains($"[!] {second.Id.Value}", overviewFrame, StringComparison.Ordinal);
-        Press(chat, ConsoleKey.Escape);
+        TuiTestHarness.Press(chat, ConsoleKey.Escape);
 
         chat.FocusPane(1);
-        await WaitUntilAsync(
+        await TuiTestHarness.WaitUntilAsync(
             () => chat.UnreadMarker(second.Id.Value) == "",
+            Ct,
             () => chat.DrainUi());
 
         chat.RunSlashCommand(chat.InputPane, $"/session unread {second.Id.Value}");
-        await WaitUntilAsync(
-            () => chat.UnreadMarker(second.Id.Value) == "[!] ",
+        await TuiTestHarness.WaitUntilAsync(
+            () => chat.UnreadMarker(second.Id.Value) == "[!] "
+                && chat.InputPane.SnapshotLines().Any(line => line.Contains($"marked unread: {second.Id.Value}", StringComparison.Ordinal)),
+            Ct,
             () => chat.DrainUi());
 
         chat.RunSlashCommand(chat.InputPane, $"/session read {second.Id.Value}");
-        await WaitUntilAsync(
+        await TuiTestHarness.WaitUntilAsync(
             () => chat.UnreadMarker(second.Id.Value) == "",
+            Ct,
+            () => chat.DrainUi());
+    }
+
+    [Fact]
+    public async Task Tui_UnreadState_UpdatesWhenBackgroundPanePausedInHistory_AndPreservesManualUnreadAcrossAutoAck()
+    {
+        var ctx = new Context();
+        _ = new SessionStore(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        CommandsService.Register(ctx);
+
+        var first = await TuiTestHarness.CreateAgentAsync(agents, Ct);
+        var second = await TuiTestHarness.CreateAgentAsync(agents, Ct);
+        for (var i = 0; i < 3; i++)
+        {
+            second.Session.Append(new TurnStartPayload(i + 1));
+            second.Session.Append(new TurnEndPayload(i + 1, new TurnEndReason.Completed()));
+        }
+        using var chat = new ChatWindow(ctx, first, HarnessHome.Resolve(_homeDir));
+        chat.AddPane(second, SplitOrientation.Vertical);
+        chat.PaneById(1).ShowHistoryWindow(0, 2);
+        chat.FocusPane(0);
+        chat.DrainUi();
+
+        second.Session.Append(new TurnEndPayload(4, new TurnEndReason.Error(new LlmFailure("paused fail", "SERVER", 500))));
+        await TuiTestHarness.WaitUntilAsync(
+            () => chat.UnreadMarker(second.Id.Value) == "[!] ",
+            Ct,
+            () => chat.DrainUi());
+
+        chat.RunSlashCommand(chat.InputPane, $"/session unread {second.Id.Value}");
+        await TuiTestHarness.WaitUntilAsync(
+            () => chat.UnreadMarker(second.Id.Value) == "[!] "
+                && chat.InputPane.SnapshotLines().Any(line => line.Contains($"marked unread: {second.Id.Value}", StringComparison.Ordinal)),
+            Ct,
+            () => chat.DrainUi());
+
+        second.Session.Append(new TurnEndPayload(5, new TurnEndReason.Completed()));
+        await TuiTestHarness.WaitUntilAsync(
+            () => chat.UnreadMarker(second.Id.Value) == "[•] ",
+            Ct,
             () => chat.DrainUi());
     }
 
@@ -112,18 +167,29 @@ public sealed class SessionUnreadStateTests : IDisposable
         _ = new SessionStore(ctx);
         var agents = new AgentRegistry(ctx);
         _ = new AgentLoop(ctx);
-        var agent = await CreateAgentAsync(agents);
+        var agent = await TuiTestHarness.CreateAgentAsync(agents, Ct);
         var createdAt = agent.Session.Header.CreatedAt;
 
-        var local1 = new LocalTuiSessions(null, agents, ctx, home);
+        var sessionChanges = 0;
+        await using var local1 = new LocalTuiSessions(null, agents, ctx, home);
+        local1.SessionChanged += _ => Interlocked.Increment(ref sessionChanges);
         local1.RecordLocalCompletion(agent.Id.Value, failed: true);
         var afterCompletion = Assert.Single(await local1.ListSummariesAsync(Ct), s => s.SessionId == agent.Id.Value);
         Assert.Equal(1, afterCompletion.CompletedTurn);
         Assert.True(afterCompletion.LastCompletionFailed);
         Assert.True(afterCompletion.LastActivityAt >= createdAt);
-        await local1.SetSessionReadStateAsync(agent.Id.Value, acknowledgeThroughTurn: null, manualUnread: true, Ct);
+        Assert.Equal(1, sessionChanges);
 
-        var local2 = new LocalTuiSessions(null, agents, ctx, home);
+        var ackNull = await local1.SetSessionReadStateAsync(agent.Id.Value, acknowledgeThroughTurn: null, manualUnread: true, Ct);
+        Assert.NotNull(ackNull);
+        Assert.True(ackNull.ManualUnread);
+
+        // Passing manualUnread: null with acknowledgeThroughTurn preserves manual unread.
+        var autoAck = await local1.SetSessionReadStateAsync(agent.Id.Value, acknowledgeThroughTurn: 1, manualUnread: null, Ct);
+        Assert.NotNull(autoAck);
+        Assert.True(autoAck.ManualUnread);
+
+        await using var local2 = new LocalTuiSessions(null, agents, ctx, home);
         var restored = Assert.Single(await local2.ListSummariesAsync(Ct), s => s.SessionId == agent.Id.Value);
         Assert.Equal(1, restored.CompletedTurn);
         Assert.True(restored.LastCompletionFailed);
@@ -165,6 +231,14 @@ public sealed class SessionUnreadStateTests : IDisposable
         var summary = Assert.Single(cached, s => s.SessionId == created.Id);
         Assert.Equal(1, summary.CompletedTurn);
         Assert.True(summary.LastCompletionFailed);
+
+        // Rename and Delete update the cached summary list and emit SessionChanged immediately.
+        await sessions.RenameAsync(created.Id, "renamed remote session", token);
+        var renamed = Assert.Single(await sessions.ListSummariesAsync(token), s => s.SessionId == created.Id);
+        Assert.Equal("renamed remote session", renamed.Title);
+
+        await sessions.DeleteAsync(created.Id, token);
+        Assert.DoesNotContain(await sessions.ListSummariesAsync(token), s => s.SessionId == created.Id);
     }
 
     private static async Task<RemoteSessionSummary> WaitForSummaryAsync(
@@ -181,52 +255,6 @@ public sealed class SessionUnreadStateTests : IDisposable
         }
         Assert.Fail($"session summary for {sessionId} did not match in time");
         throw new InvalidOperationException();
-    }
-
-    private static async Task<AgentLoopAgent> CreateAgentAsync(AgentRegistry agents)
-    {
-        var handle = await agents.Create(new CreateAgentOptions(
-            SessionId.Create($"session-{Guid.NewGuid():N}"),
-            null,
-            new AgentOptions("deepseek-official", "deepseek-v4-flash")),
-            Ct);
-        var agent = (AgentLoopAgent)handle.Agent;
-        await agent.WhenIdle();
-        return agent;
-    }
-
-    private static void Press(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, false));
-
-    private static void PressCtrl(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, true));
-
-    private static string DrawFrame(ChatWindow chat)
-    {
-        var layout = LayoutEngine.Calculate(120, 40);
-        var grid = new CellGrid(120, 40);
-        chat.Draw(grid, layout);
-        var lines = new List<string>(grid.Height);
-        for (var y = 0; y < grid.Height; y++)
-        {
-            var chars = new char[grid.Width];
-            for (var x = 0; x < grid.Width; x++)
-                chars[x] = grid[x, y].Character;
-            lines.Add(new string(chars).Replace("\0", ""));
-        }
-        return string.Join('\n', lines);
-    }
-
-    private static async Task WaitUntilAsync(Func<bool> condition, Action? pump = null)
-    {
-        for (var attempt = 0; attempt < 400; attempt++)
-        {
-            pump?.Invoke();
-            if (condition())
-                return;
-            await Task.Delay(10, Ct);
-        }
-        Assert.Fail("condition was not met in time");
     }
 
     public void Dispose() => TempTree.Delete(_homeDir);

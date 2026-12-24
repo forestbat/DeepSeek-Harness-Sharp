@@ -68,7 +68,13 @@ public sealed class ChoicePromptState
         }
     } = "";
     public bool CanSubmit => _selected.Count > 0 || Prompt.AllowCustom && !string.IsNullOrWhiteSpace(CustomText);
-    public bool HasDraft => !string.IsNullOrWhiteSpace(CustomText) || (HasUserEdit && _selected.Count > 0);
+    public bool HasDraft => HasDraftContent(CustomText, HasUserEdit, _selected.Count > 0);
+
+    public static bool HasDraftContent(string? customText, bool hasUserEdit, bool hasSelection)
+        => !string.IsNullOrWhiteSpace(customText) || (hasUserEdit && hasSelection);
+
+    public static IReadOnlyList<string> SelectedOptionLabels(IReadOnlyList<AskUserQuestionOption> options, IEnumerable<int> selectedIndices)
+        => [.. selectedIndices.Where(index => index >= 0 && index < options.Count).Select(index => options[index].Label)];
     public bool IsSelected(int index) => _selected.Contains(index);
 
     public void Focus(int index)

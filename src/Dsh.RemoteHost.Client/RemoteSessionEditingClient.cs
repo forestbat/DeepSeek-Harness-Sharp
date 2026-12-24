@@ -5,9 +5,14 @@ namespace Dsh.RemoteHost;
 /** Client implementation of the optional SessionEditing domain. */
 public sealed class RemoteSessionEditingClient : IWorkspaceSessionEditing
 {
+    private readonly RemoteHostClient _host;
     private readonly ISessionEditingRpc _rpc;
 
-    internal RemoteSessionEditingClient(RemoteHostClient host, ISessionEditingRpc rpc) => _rpc = rpc;
+    internal RemoteSessionEditingClient(RemoteHostClient host, ISessionEditingRpc rpc)
+    {
+        _host = host;
+        _rpc = rpc;
+    }
 
     public Task<RemoteCommandResult> ExecuteSessionCommandAsync(string sessionId, string line, CancellationToken cancellationToken = default)
         => _rpc.ExecuteCommandAsync(new RemoteCommandRequest(sessionId, line), cancellationToken);
@@ -34,11 +39,23 @@ public sealed class RemoteSessionEditingClient : IWorkspaceSessionEditing
         => _rpc.SearchSessionsAsync(new RemoteSessionSearchRequest(query, limit), cancellationToken);
 
     public Task<RemoteInboxMutationResult> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken = default)
-        => _rpc.EditQueuedMessageAsync(new RemoteInboxEditRequest(sessionId, messageId, text), cancellationToken);
+    {
+        if (!_host.Supports(SessionEditingProtocol.InboxCapability))
+            throw new NotSupportedException("The target Host does not support session.inbox; upgrade it to edit queued messages.");
+        return _rpc.EditQueuedMessageAsync(new RemoteInboxEditRequest(sessionId, messageId, text), cancellationToken);
+    }
 
     public Task<RemoteInboxMutationResult> CancelQueuedMessageAsync(string sessionId, string messageId, CancellationToken cancellationToken = default)
-        => _rpc.CancelQueuedMessageAsync(new RemoteInboxCancelRequest(sessionId, messageId), cancellationToken);
+    {
+        if (!_host.Supports(SessionEditingProtocol.InboxCapability))
+            throw new NotSupportedException("The target Host does not support session.inbox; upgrade it to cancel queued messages.");
+        return _rpc.CancelQueuedMessageAsync(new RemoteInboxCancelRequest(sessionId, messageId), cancellationToken);
+    }
 
     public Task<RemoteSessionSummary> SetSessionReadStateAsync(string sessionId, int? acknowledgeThroughTurn = null, bool? manualUnread = null, CancellationToken cancellationToken = default)
-        => _rpc.SetSessionReadStateAsync(new RemoteSessionReadStateRequest(sessionId, acknowledgeThroughTurn, manualUnread), cancellationToken);
+    {
+        if (!_host.Supports(SessionEditingProtocol.ReadStateCapability))
+            throw new NotSupportedException("The target Host does not support session.readState; upgrade it to sync read/unread state.");
+        return _rpc.SetSessionReadStateAsync(new RemoteSessionReadStateRequest(sessionId, acknowledgeThroughTurn, manualUnread), cancellationToken);
+    }
 }

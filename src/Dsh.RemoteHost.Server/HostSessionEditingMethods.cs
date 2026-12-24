@@ -1,6 +1,8 @@
 using Dsh.Core;
 using Dsh.RemoteHost.Rpc;
 using Dsh.RemoteHost.Share;
+using StreamJsonRpc;
+using StreamJsonRpc.Protocol;
 
 namespace Dsh.RemoteHost;
 
@@ -65,19 +67,25 @@ internal sealed class HostSessionEditingMethods(
     public async Task<RemoteInboxMutationResult> EditQueuedMessageAsync(RemoteInboxEditRequest request, CancellationToken cancellationToken)
     {
         await AuthorizeSessionAsync(request.SessionId, HostAction.MutateSession, cancellationToken).ConfigureAwait(false);
-        return await backend.EditQueuedMessageAsync(request.SessionId, request.MessageId, request.Text, cancellationToken).ConfigureAwait(false);
+        if (backend is not IRemoteSessionInboxBackend inbox)
+            throw new LocalRpcException("session.inbox is not supported by this host") { ErrorCode = (int)JsonRpcErrorCode.MethodNotFound };
+        return await inbox.EditQueuedMessageAsync(request.SessionId, request.MessageId, request.Text, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<RemoteInboxMutationResult> CancelQueuedMessageAsync(RemoteInboxCancelRequest request, CancellationToken cancellationToken)
     {
         await AuthorizeSessionAsync(request.SessionId, HostAction.MutateSession, cancellationToken).ConfigureAwait(false);
-        return await backend.CancelQueuedMessageAsync(request.SessionId, request.MessageId, cancellationToken).ConfigureAwait(false);
+        if (backend is not IRemoteSessionInboxBackend inbox)
+            throw new LocalRpcException("session.inbox is not supported by this host") { ErrorCode = (int)JsonRpcErrorCode.MethodNotFound };
+        return await inbox.CancelQueuedMessageAsync(request.SessionId, request.MessageId, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<RemoteSessionSummary> SetSessionReadStateAsync(RemoteSessionReadStateRequest request, CancellationToken cancellationToken)
     {
         await AuthorizeSessionAsync(request.SessionId, HostAction.MutateSession, cancellationToken).ConfigureAwait(false);
-        return await backend.SetSessionReadStateAsync(request.SessionId, request.AcknowledgeThroughTurn, request.ManualUnread, cancellationToken).ConfigureAwait(false);
+        if (backend is not IRemoteSessionReadStateBackend readState)
+            throw new LocalRpcException("session.readState is not supported by this host") { ErrorCode = (int)JsonRpcErrorCode.MethodNotFound };
+        return await readState.SetSessionReadStateAsync(request.SessionId, request.AcknowledgeThroughTurn, request.ManualUnread, cancellationToken).ConfigureAwait(false);
     }
 
     private Task AuthorizeSessionAsync(string sessionId, HostAction action, CancellationToken cancellationToken)

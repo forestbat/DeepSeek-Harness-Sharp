@@ -453,6 +453,8 @@ public partial class PaneProtocolJsonContext : JsonSerializerContext;
 public static class SessionEditingProtocol
 {
     public const string Capability = "session.editing";
+    public const string InboxCapability = "session.inbox";
+    public const string ReadStateCapability = "session.readState";
     public static IReadOnlyList<string> Methods { get; } = Array.AsReadOnly<string>(
         [MethodSessionCommand, MethodSessionCommands, MethodSessionRename, MethodSessionDelete, MethodSessionApprovalPolicy, MethodSessionSubagents, MethodSessionTimeline, MethodSessionSearch,
          MethodSessionInboxEdit, MethodSessionInboxCancel, MethodSessionReadState]);
@@ -553,6 +555,8 @@ public static class HostProtocolCatalog
             ["FsTransfer"] = FilesProtocol.Capability,
             ["NotifyHistory"] = NotificationsProtocol.Capability,
             ["SessionEditing"] = SessionEditingProtocol.Capability,
+            ["SessionInbox"] = SessionEditingProtocol.InboxCapability,
+            ["SessionReadState"] = SessionEditingProtocol.ReadStateCapability,
             ["PluginManagement"] = PluginsProtocol.Capability,
             ["NetworkOutbound"] = NetworkProtocol.Capability,
             ["NetworkProbeCancellation"] = NetworkProtocol.CancellableProbeCapability,

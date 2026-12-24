@@ -16,6 +16,7 @@ namespace Dsh.Tui;
 public sealed class ChatPane : ITuiPane
 {
     private const string InputPrompt = "> ";
+    private const string QueueEditStatus = "正在编辑排队消息 - Enter 保存 - Esc 取消";
 
     private readonly ChatWindow _window;
     private readonly Dictionary<ToolCallId, (int Start, string Arguments)> _pendingSubagentCalls = [];
@@ -31,10 +32,13 @@ public sealed class ChatPane : ITuiPane
     private readonly Dictionary<(string SessionId, string RequestKey), Dictionary<string, QuestionDraftItem>> _questionDrafts = [];
     private readonly List<UserMessage> _queuedNextTurn = [];
     private readonly List<UserMessage> _queuedNextStep = [];
+    private long _appliedInboxSeq = -1;
     private MessageId? _editingQueuedMessageId;
+    private string _editingQueuedOriginal = "";
     private string _draftBeforeQueueEdit = "";
     private int _draftCursorBeforeQueueEdit;
-    private bool _suppressQueueReclaim;
+    private readonly Lock _reclaimGate = new();
+    private readonly HashSet<(string SessionId, string MessageId)> _suppressQueueReclaimIds = [];
     private IReadOnlyList<string> _mentionCandidates = [];
     /** 会话的上下文占用(最近一次请求提示词 / 模型窗口), 显示在状态行。 */
     private readonly SessionStatistics _stats = new();
@@ -59,9 +63,6 @@ public sealed class ChatPane : ITuiPane
 
     public IReadOnlyList<UserMessage> QueuedMessages => [.. _queuedNextTurn, .. _queuedNextStep];
 
-    public bool IsEditingQueuedMessage => _editingQueuedMessageId is not null;
-
-    public string? EditingQueuedMessageId => _editingQueuedMessageId?.Value;
     /** Ctrl+P 唤起命令选单时暂存的提示词: 选中命令后接到命令后面。 */
     private string _promptText = "";
     private readonly ScrollWheel _wheel = new();
@@ -539,7 +540,7 @@ public sealed class ChatPane : ITuiPane
             return;
         }
 
-        if (SelectedFoldKey is not null)
+        if (_editingQueuedMessageId is null && SelectedFoldKey is not null)
         {
             if (key.Key == ConsoleKey.Escape)
             {
@@ -563,7 +564,7 @@ public sealed class ChatPane : ITuiPane
             }
         }
 
-        if (key.Key == ConsoleKey.Tab && CommandMenu?.IsActive != true && !_mentionActive)
+        if (_editingQueuedMessageId is null && key.Key == ConsoleKey.Tab && CommandMenu?.IsActive != true && !_mentionActive)
         {
             if (SelectedFoldKey is null)
             {
@@ -578,7 +579,7 @@ public sealed class ChatPane : ITuiPane
             return;
         }
 
-        if (CommandMenu?.IsActive == true || _mentionActive)
+        if (_editingQueuedMessageId is null && (CommandMenu?.IsActive == true || _mentionActive))
         {
             if (key.Key == ConsoleKey.Delete
                 && CommandMenu?.IsActive == true
@@ -720,7 +721,7 @@ public sealed class ChatPane : ITuiPane
             case ConsoleKey.Enter:
                 if (_editingQueuedMessageId is not null)
                 {
-                    _ = CommitQueuedEditAsync();
+                    _ = CommitQueuedEditAsync(_window.LifetimeToken);
                     break;
                 }
                 Submit();
@@ -971,6 +972,7 @@ public sealed class ChatPane : ITuiPane
         _prefetch.Reset();
         _queuedNextTurn.Clear();
         _queuedNextStep.Clear();
+        _appliedInboxSeq = -1;
         RestoreIncomingSessionDraft(agent.Session.Id.Value);
         InvalidateWrapCache();
         Probe = new TuiOpenProbe(agent.Session.Id.Value);
@@ -985,10 +987,15 @@ public sealed class ChatPane : ITuiPane
     {
         if (PendingApproval is not null)
             AnswerApproval(ApprovalOutcome.Cancelled);
+        if (_editingQueuedMessageId is not null)
+        {
+            var edited = !string.Equals(Input, _editingQueuedOriginal, StringComparison.Ordinal) ? Input : null;
+            CancelQueuedEdit();
+            if (edited is { Length: > 0 })
+                AppendToComposerDraft(edited);
+        }
         if (PendingQuestions is not null)
             CompleteQuestions(AskUserQuestionAnswer.Dismissed, preserveUnfinishedDraft: true);
-        if (_editingQueuedMessageId is not null)
-            CancelQueuedEdit();
         if (Input.Length == 0 && _attachments.Count == 0)
             _sessionDrafts.Remove(previousSessionId);
         else
@@ -1009,8 +1016,6 @@ public sealed class ChatPane : ITuiPane
         CloseMentionMenu();
         CommandMenu = null;
     }
-
-    internal void AddPendingAttachment(ImageAttachmentRef attachment) => _attachments.Add(attachment);
 
     private sealed record SessionDraft(string Input, int Cursor, IReadOnlyList<ImageAttachmentRef> Attachments);
     private sealed record QuestionDraftItem(IReadOnlyList<int> SelectedIndices, int SelectionVersion, string CustomText, bool HasUserEdit);
@@ -1497,6 +1502,7 @@ public sealed class ChatPane : ITuiPane
         SyncRevertedRanges();
         _queuedNextTurn.Clear();
         _queuedNextStep.Clear();
+        _appliedInboxSeq = -1;
         _displayTurn = 0;
         _currentDisplayTurn = 0;
         // 只回放窗口内的事件: 窗口之外的更早/更新历史由补页带进来, 打开时一段都不多解。
@@ -1513,14 +1519,23 @@ public sealed class ChatPane : ITuiPane
             foreach (var sessionEvent in session.SnapshotEvents(tailFrom, _blockTo))
                 ProcessSessionEvent(sessionEvent, replay: true);
         }
-        // 还在 inbox 里排队、尚未被回合取用的消息不是事件, 回放不会画出来; 这里按当前排队状态补上,
-        // 否则切走会话再切回来, 用户会以为自己那条提示丢了。
-        if (Agent is AgentLoopAgent loop && loop.Inbox.HasPending)
+        if (Agent is AgentLoopAgent)
         {
-            _queuedNextTurn.Clear();
-            _queuedNextTurn.AddRange(loop.Inbox.NextTurn);
-            _queuedNextStep.Clear();
-            _queuedNextStep.AddRange(loop.Inbox.NextStep);
+            SyncLocalInbox();
+        }
+        else if (_blockTo < session.Seq)
+        {
+            var trailingInboxFrom = Math.Max(_blockTo, session.ResidentFrom);
+            for (var seq = trailingInboxFrom; seq < session.Seq; seq++)
+            {
+                if (session.EventAt(seq) is { Type: SessionEventTypes.AgentInboxSpliced } trailingEvent
+                    && trailingEvent.Seq > _appliedInboxSeq
+                    && !IsReverted(trailingEvent.Seq)
+                    && trailingEvent.Data is InboxSplicePayload trailingSplice)
+                {
+                    ApplyInboxSplice(trailingSplice, trailingEvent.Seq, replay: true);
+                }
+            }
         }
         RefreshQueuedTranscript();
         if (keepAnchor)
@@ -1761,6 +1776,9 @@ public sealed class ChatPane : ITuiPane
         _blockTo = target;
         foreach (var sessionEvent in page)
             ProcessSessionEvent(sessionEvent, replay: true);
+        if (Agent is AgentLoopAgent)
+            SyncLocalInbox();
+        RefreshQueuedTranscript();
         SchedulePrefetch();
         return true;
     }
@@ -1820,28 +1838,62 @@ public sealed class ChatPane : ITuiPane
      */
     public void ProcessSessionEvent(SessionEvent sessionEvent, bool replay = false)
     {
-        // 窗口停在历史里时, 新输出不进转录(索引照常更新): 否则"窗口末尾"与实时事件之间会凭空接上一截。
-        if (!replay && sessionEvent.Seq != _blockTo)
+        var type = sessionEvent.Type;
+        if (!replay)
+        {
+            if (IsReverted(sessionEvent.Seq))
+                return;
+            if (type == SessionEventTypes.SessionRevert)
+            {
+                if (sessionEvent.Data is SessionRevertPayload revert)
+                    RedrawAfterRevert(revert);
+                return;
+            }
+            if (type == SessionEventTypes.AgentInboxSpliced && sessionEvent.Data is InboxSplicePayload liveSplice)
+            {
+                if (Agent is AgentLoopAgent)
+                {
+                    var hadEditing = _editingQueuedMessageId;
+                    SyncLocalInbox();
+                    ReclaimRemovedEditingDraftIfNeeded(hadEditing, liveSplice);
+                    RefreshQueuedTranscript();
+                }
+                else if (sessionEvent.Seq > _appliedInboxSeq)
+                {
+                    ApplyInboxSplice(liveSplice, sessionEvent.Seq, replay: false);
+                }
+            }
+            else if (type == SessionEventTypes.TurnStart)
+            {
+                SetBusy(true);
+            }
+            else if (type == SessionEventTypes.TurnEnd)
+            {
+                SetBusy(false);
+                if (sessionEvent.Data is TurnEndPayload ended)
+                    _window.NotifyTurnCompleted(this, ended.Reason.IsFailureOutcome());
+            }
+            if (sessionEvent.Seq != _blockTo)
+                return;
+        }
+        else if (sessionEvent.Seq < RenderedSeq)
+        {
             return;
+        }
+        if (sessionEvent.Seq >= RenderedSeq)
+            RenderedSeq = sessionEvent.Seq + 1;
         if (!replay)
             _blockTo = sessionEvent.Seq + 1;
-        if (sessionEvent.Seq < RenderedSeq)
-            return;
-        RenderedSeq = sessionEvent.Seq + 1;
-        var type = sessionEvent.Type;
         // 回退是一条只追加的事件: 被它收掉的那一段在日志里仍然存在, 但不再属于会话。
         // 界面上它就表现为"少了一段", 增量删除不划算 —— 整段重画一次(与打开会话时的回放同一条路)。
         if (type == SessionEventTypes.SessionRevert)
-        {
-            if (!replay && sessionEvent.Data is SessionRevertPayload revert)
-                RedrawAfterRevert(revert);
             return;
-        }
         if (IsReverted(sessionEvent.Seq))
             return;
-        if (type == SessionEventTypes.AgentInboxSpliced && sessionEvent.Data is InboxSplicePayload splice)
+        if (type == SessionEventTypes.AgentInboxSpliced)
         {
-            ApplyInboxSplice(splice, replay);
+            if (replay && Agent is not AgentLoopAgent && sessionEvent.Seq > _appliedInboxSeq && sessionEvent.Data is InboxSplicePayload replaySplice)
+                ApplyInboxSplice(replaySplice, sessionEvent.Seq, replay: true);
             return;
         }
         if (type == SessionEventTypes.TurnStart)
@@ -1849,14 +1901,14 @@ public sealed class ChatPane : ITuiPane
             // 回合号按"回合起点在日志里的先后"编: payload 里的 turn 只用于配对, 多宿主驱动时会重复(方案 §8.1)。
             _displayTurn += 1;
             _currentDisplayTurn = _displayTurn;
-            SetBusy(true);
+            if (replay)
+                SetBusy(true);
             _timeline.AddTurnStart(sessionEvent.Seq);
         }
         else if (type == SessionEventTypes.TurnEnd)
         {
-            SetBusy(false);
-            if (!replay && sessionEvent.Data is TurnEndPayload ended)
-                _window.NotifyTurnCompleted(this, ended.Reason.IsFailureOutcome());
+            if (replay)
+                SetBusy(false);
         }
         TrackContextUsage(sessionEvent, _currentDisplayTurn);
 
@@ -2569,10 +2621,7 @@ public sealed class ChatPane : ITuiPane
         if (!_questionDrafts.TryGetValue(key, out var answers))
             _questionDrafts[key] = answers = new Dictionary<string, QuestionDraftItem>(StringComparer.Ordinal);
         var state = _choicePrompt.State;
-        var selected = answers.TryGetValue(question.Id, out var existing) && existing.SelectionVersion == state.SelectionVersion
-            ? existing.SelectedIndices
-            : state.SelectedIndices();
-        answers[question.Id] = new QuestionDraftItem(selected, state.SelectionVersion, state.CustomText, state.HasUserEdit);
+        answers[question.Id] = new QuestionDraftItem(state.SelectedIndices(), state.SelectionVersion, state.CustomText, state.HasUserEdit);
     }
 
     private void RestoreQuestionDraft(string sessionId, AskUserQuestionRequest request, AskUserQuestionItem question, ChoicePromptState state)
@@ -2606,11 +2655,8 @@ public sealed class ChatPane : ITuiPane
             }
             if (saved is not null && saved.TryGetValue(question.Id, out var draft))
             {
-                var optionLabels = draft.SelectedIndices
-                    .Where(index => index >= 0 && index < options.Count)
-                    .Select(index => options[index].Label)
-                    .ToList();
-                var hasDraft = !string.IsNullOrWhiteSpace(draft.CustomText) || (draft.HasUserEdit && optionLabels.Count > 0);
+                var optionLabels = ChoicePromptState.SelectedOptionLabels(options, draft.SelectedIndices);
+                var hasDraft = ChoicePromptState.HasDraftContent(draft.CustomText, draft.HasUserEdit, optionLabels.Count > 0);
                 entries.Add((label, optionLabels, draft.CustomText, hasDraft));
             }
         }
@@ -2622,12 +2668,52 @@ public sealed class ChatPane : ITuiPane
         var trimmed = text.Trim();
         if (trimmed.Length == 0)
             return;
+        if (_editingQueuedMessageId is not null)
+        {
+            _draftBeforeQueueEdit = _draftBeforeQueueEdit.Length == 0
+                ? trimmed
+                : $"{_draftBeforeQueueEdit.TrimEnd()}\n{trimmed}";
+            _draftCursorBeforeQueueEdit = _draftBeforeQueueEdit.Length;
+            return;
+        }
         Input = Input.Length == 0 ? trimmed : $"{Input.TrimEnd()}\n{trimmed}";
         Cursor = Input.Length;
     }
 
+    private void AppendToSessionDraft(string sessionId, string text)
+    {
+        var trimmed = text.Trim();
+        if (trimmed.Length == 0)
+            return;
+        if (string.Equals(Agent.Session.Id.Value, sessionId, StringComparison.Ordinal))
+        {
+            AppendToComposerDraft(trimmed);
+            return;
+        }
+        var existing = _sessionDrafts.GetValueOrDefault(sessionId);
+        var current = existing?.Input ?? "";
+        var updated = current.Length == 0 ? trimmed : $"{current.TrimEnd()}\n{trimmed}";
+        _sessionDrafts[sessionId] = new SessionDraft(updated, updated.Length, existing?.Attachments ?? []);
+    }
+
+    private void SetSessionStatus(string sessionId, string text)
+    {
+        if (string.Equals(Agent.Session.Id.Value, sessionId, StringComparison.Ordinal))
+            StatusText = text;
+    }
+
     internal void RefreshMenus()
     {
+        if (_editingQueuedMessageId is not null)
+        {
+            if (CommandMenu?.IsActive == true)
+                CommandMenu.Close();
+            _promptText = "";
+            DeleteConfirmSessionId = null;
+            CloseMentionMenu();
+            StatusText = QueueEditStatus;
+            return;
+        }
         var text = Input;
         if (text.StartsWith('/') && !IsImagePath(text))
         {
@@ -3127,19 +3213,6 @@ public sealed class ChatPane : ITuiPane
         if (text.Length > 0)
             _history.Add(text);
         _historyIndex = -1;
-
-        var displayBlocks = new List<ContentBlock>();
-        if (text.Length > 0)
-            displayBlocks.Add(new TextBlock(text));
-        foreach (var attachment in _attachments)
-            displayBlocks.Add(new ImageBlock(attachment));
-        if (displayBlocks.Count == 0)
-            displayBlocks.Add(new TextBlock("[image]"));
-        // 忙碌时这一条只是排进 inbox: 标成"已排队", 别让它看起来已经发出去了。
-        if (Busy || _maintaining)
-            Renderer.ReplaceQueuedMessages([.. QueuedMessages, MessageFactory.CreateUserMessage(displayBlocks)]);
-        else
-            Renderer.AppendUserMessage(MessageFactory.CreateUserMessage(displayBlocks));
         RequestStickToBottom();
 
         SendUserText(text);
@@ -3147,6 +3220,11 @@ public sealed class ChatPane : ITuiPane
 
     public bool BeginEditQueuedMessage(string? messageId = null)
     {
+        if (!_window.Sessions.SupportsInboxEditing)
+        {
+            StatusText = "当前宿主版本不支持编辑排队消息";
+            return false;
+        }
         var target = messageId is { Length: > 0 }
             ? QueuedMessages.FirstOrDefault(message => string.Equals(message.Id.Value, messageId, StringComparison.Ordinal))
             : QueuedMessages.LastOrDefault();
@@ -3157,12 +3235,15 @@ public sealed class ChatPane : ITuiPane
             _draftBeforeQueueEdit = Input;
             _draftCursorBeforeQueueEdit = Cursor;
         }
+        SelectedFoldKey = null;
+        var text = TranscriptRenderer.QueuedTextOf(target);
         _editingQueuedMessageId = target.Id;
-        Input = QueuedTextOf(target);
+        _editingQueuedOriginal = text;
+        Input = text;
         Cursor = Input.Length;
         CloseMentionMenu();
         CommandMenu = null;
-        StatusText = "正在编辑排队消息 - Enter 保存 - Esc 取消";
+        StatusText = QueueEditStatus;
         return true;
     }
 
@@ -3171,6 +3252,7 @@ public sealed class ChatPane : ITuiPane
         if (_editingQueuedMessageId is null)
             return;
         _editingQueuedMessageId = null;
+        _editingQueuedOriginal = "";
         Input = _draftBeforeQueueEdit;
         Cursor = Math.Clamp(_draftCursorBeforeQueueEdit, 0, Input.Length);
         _draftBeforeQueueEdit = "";
@@ -3182,32 +3264,52 @@ public sealed class ChatPane : ITuiPane
     {
         if (_editingQueuedMessageId is not { } messageId)
             return false;
+        if (!_window.Sessions.SupportsInboxEditing)
+        {
+            StatusText = "当前宿主版本不支持编辑排队消息";
+            return false;
+        }
         var editedText = Input.Trim();
         if (editedText.Length == 0)
         {
             StatusText = "排队消息不能为空";
             return false;
         }
+        var sessionId = Agent.Session.Id.Value;
+        var payloadText = MentionResolver.ExpandMentions(editedText, _window.CurrentSessions());
         _editingQueuedMessageId = null;
+        _editingQueuedOriginal = "";
         var priorDraft = _draftBeforeQueueEdit;
         var priorCursor = _draftCursorBeforeQueueEdit;
         _draftBeforeQueueEdit = "";
         _draftCursorBeforeQueueEdit = 0;
         Input = priorDraft;
         Cursor = Math.Clamp(priorCursor, 0, Input.Length);
-        _suppressQueueReclaim = true;
+        var suppressKey = (sessionId, messageId.Value);
+        lock (_reclaimGate)
+            _suppressQueueReclaimIds.Add(suppressKey);
         try
         {
-            var result = await _window.EditQueuedMessageAsync(Agent.Session.Id.Value, messageId.Value, editedText, cancellationToken).ConfigureAwait(false);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _window.LifetimeToken);
+            var result = await _window.EditQueuedMessageAsync(sessionId, messageId.Value, payloadText, linked.Token).ConfigureAwait(false);
             if (result is { Changed: true })
             {
-                _window.QueueAction(() => StatusText = "已更新排队消息");
+                _window.QueueAction(() => SetSessionStatus(sessionId, "已更新排队消息"));
                 return true;
             }
             _window.QueueAction(() =>
             {
-                AppendToComposerDraft(editedText);
-                StatusText = "排队消息已被读取，未提交修改已保留到草稿";
+                AppendToSessionDraft(sessionId, editedText);
+                SetSessionStatus(sessionId, "排队消息已被读取，未提交修改已保留到草稿");
+            });
+            return false;
+        }
+        catch (OperationCanceledException) when (_window.LifetimeToken.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+        {
+            _window.QueueAction(() =>
+            {
+                AppendToSessionDraft(sessionId, editedText);
+                SetSessionStatus(sessionId, "已取消更新排队消息，未提交修改已保留到草稿");
             });
             return false;
         }
@@ -3215,45 +3317,94 @@ public sealed class ChatPane : ITuiPane
         {
             _window.QueueAction(() =>
             {
-                AppendToComposerDraft(editedText);
-                StatusText = $"更新排队消息失败: {error.Message}";
+                AppendToSessionDraft(sessionId, editedText);
+                SetSessionStatus(sessionId, $"更新排队消息失败: {error.Message}");
             });
             return false;
         }
         finally
         {
-            _suppressQueueReclaim = false;
+            lock (_reclaimGate)
+                _suppressQueueReclaimIds.Remove(suppressKey);
         }
     }
 
     public async Task<bool> CancelQueuedMessageAsync(string? messageId = null, CancellationToken cancellationToken = default)
     {
+        if (!_window.Sessions.SupportsInboxEditing)
+        {
+            StatusText = "当前宿主版本不支持取消排队消息";
+            return false;
+        }
         var target = messageId is { Length: > 0 }
             ? QueuedMessages.FirstOrDefault(message => string.Equals(message.Id.Value, messageId, StringComparison.Ordinal))
             : QueuedMessages.LastOrDefault();
         if (target is null)
             return false;
+        var sessionId = Agent.Session.Id.Value;
         if (_editingQueuedMessageId == target.Id)
             CancelQueuedEdit();
-        _suppressQueueReclaim = true;
+        var suppressKey = (sessionId, target.Id.Value);
+        lock (_reclaimGate)
+            _suppressQueueReclaimIds.Add(suppressKey);
         try
         {
-            var result = await _window.CancelQueuedMessageAsync(Agent.Session.Id.Value, target.Id.Value, cancellationToken).ConfigureAwait(false);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _window.LifetimeToken);
+            var result = await _window.CancelQueuedMessageAsync(sessionId, target.Id.Value, linked.Token).ConfigureAwait(false);
             if (result is { Changed: true })
             {
-                _window.QueueAction(() => StatusText = "已取消排队消息");
+                _window.QueueAction(() => SetSessionStatus(sessionId, "已取消排队消息"));
                 return true;
             }
             return false;
         }
+        catch (OperationCanceledException) when (_window.LifetimeToken.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (Exception error)
+        {
+            _window.QueueAction(() => SetSessionStatus(sessionId, $"取消排队消息失败: {error.Message}"));
+            return false;
+        }
         finally
         {
-            _suppressQueueReclaim = false;
+            lock (_reclaimGate)
+                _suppressQueueReclaimIds.Remove(suppressKey);
         }
     }
 
-    private void ApplyInboxSplice(InboxSplicePayload splice, bool replay)
+    private void SyncLocalInbox()
     {
+        if (Agent is not AgentLoopAgent loop)
+            return;
+        _queuedNextTurn.Clear();
+        _queuedNextTurn.AddRange(loop.Inbox.NextTurn);
+        _queuedNextStep.Clear();
+        _queuedNextStep.AddRange(loop.Inbox.NextStep);
+        _appliedInboxSeq = long.MaxValue;
+    }
+
+    private void ReclaimRemovedEditingDraftIfNeeded(MessageId? editingId, InboxSplicePayload splice)
+    {
+        if (editingId is not { } activeId || _editingQueuedMessageId != activeId)
+            return;
+        var sessionId = Agent.Session.Id.Value;
+        bool suppressed;
+        lock (_reclaimGate)
+            suppressed = _suppressQueueReclaimIds.Contains((sessionId, activeId.Value));
+        if (suppressed)
+            return;
+        var stillQueued = QueuedMessages.Any(item => item.Id == activeId)
+            || splice.Inserted.Any(item => item.Id == activeId);
+        if (stillQueued)
+            return;
+        ReclaimEditingDraftToComposer();
+    }
+
+    private void ApplyInboxSplice(InboxSplicePayload splice, long seq, bool replay)
+    {
+        _appliedInboxSeq = Math.Max(_appliedInboxSeq, seq);
         var pending = splice.Target switch
         {
             InboxTargets.NextTurn => _queuedNextTurn,
@@ -3267,33 +3418,43 @@ public sealed class ChatPane : ITuiPane
         var removed = removedCount > 0 ? pending.GetRange(start, removedCount) : [];
         pending.RemoveRange(start, removedCount);
         pending.InsertRange(start, splice.Inserted);
-        if (!replay && !_suppressQueueReclaim && _editingQueuedMessageId is { } editingId
+        if (!replay && _editingQueuedMessageId is { } editingId
             && removed.Any(item => item.Id == editingId)
             && !splice.Inserted.Any(item => item.Id == editingId))
         {
-            var unsubmittedEdit = Input;
-            _editingQueuedMessageId = null;
-            Input = _draftBeforeQueueEdit;
-            Cursor = Math.Clamp(_draftCursorBeforeQueueEdit, 0, Input.Length);
-            _draftBeforeQueueEdit = "";
-            _draftCursorBeforeQueueEdit = 0;
-            AppendToComposerDraft(unsubmittedEdit);
-            StatusText = "排队消息已被读取，未提交修改已保留到草稿";
+            bool suppressed;
+            lock (_reclaimGate)
+                suppressed = _suppressQueueReclaimIds.Contains((Agent.Session.Id.Value, editingId.Value));
+            if (!suppressed)
+                ReclaimEditingDraftToComposer();
         }
         if (!replay)
             RefreshQueuedTranscript();
     }
 
-    private void RefreshQueuedTranscript()
+    private void ReclaimEditingDraftToComposer()
     {
-        if (Busy || _maintaining)
-            Renderer.ReplaceQueuedMessages(QueuedMessages);
+        var unsubmittedEdit = Input;
+        var dirty = !string.Equals(unsubmittedEdit, _editingQueuedOriginal, StringComparison.Ordinal);
+        _editingQueuedMessageId = null;
+        _editingQueuedOriginal = "";
+        Input = _draftBeforeQueueEdit;
+        Cursor = Math.Clamp(_draftCursorBeforeQueueEdit, 0, Input.Length);
+        _draftBeforeQueueEdit = "";
+        _draftCursorBeforeQueueEdit = 0;
+        if (dirty)
+        {
+            AppendToComposerDraft(unsubmittedEdit);
+            StatusText = "排队消息已被读取，未提交修改已保留到草稿";
+        }
         else
-            Renderer.ClearQueuedTail();
+        {
+            SetStatusReady();
+        }
     }
 
-    private static string QueuedTextOf(UserMessage message)
-        => UserFacingText.StripSystemReminders(string.Concat(message.Content.OfType<TextBlock>().Select(block => block.Text)));
+    private void RefreshQueuedTranscript()
+        => Renderer.ReplaceQueuedMessages(QueuedMessages);
 
     /**
      * 消息里可作为附件抽取的图片路径: 要么 `@<相对或绝对路径>`(按会话工作区解析), 要么独立的绝对路径(盘符或 / 开头)。

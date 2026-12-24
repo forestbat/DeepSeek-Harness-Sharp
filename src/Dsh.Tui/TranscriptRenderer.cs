@@ -277,10 +277,14 @@ public sealed class TranscriptRenderer
         }
     }
 
+    /** Extracts plain user text from a queued message without internal system reminders. */
+    internal static string QueuedTextOf(UserMessage message)
+        => UserFacingText.StripSystemReminders(string.Concat(message.Content.OfType<TextBlock>().Select(block => block.Text)));
+
     /** Formats a queued inbox user message for display outside the transcript line buffer. */
     private static string? FormatQueuedEntry(UserMessage message)
     {
-        var text = UserFacingText.StripSystemReminders(string.Concat(message.Content.OfType<TextBlock>().Select(block => block.Text)));
+        var text = QueuedTextOf(message);
         var imageNames = message.Content.OfType<ImageBlock>().Select(block => ImageName(block.Attachment)).ToList();
         if (text.Length == 0 && imageNames.Count == 0)
             return null;

@@ -499,15 +499,6 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     public Task<IReadOnlyList<RemoteSessionSummary>> ListHostSessionsAsync(CancellationToken cancellationToken = default)
         => _rpc.ListRegistryAsync(cancellationToken);
 
-    public Task<RemoteInboxMutationResult> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken = default)
-        => SessionEditing.EditQueuedMessageAsync(sessionId, messageId, text, cancellationToken);
-
-    public Task<RemoteInboxMutationResult> CancelQueuedMessageAsync(string sessionId, string messageId, CancellationToken cancellationToken = default)
-        => SessionEditing.CancelQueuedMessageAsync(sessionId, messageId, cancellationToken);
-
-    public Task<RemoteSessionSummary> SetSessionReadStateAsync(string sessionId, int? acknowledgeThroughTurn = null, bool? manualUnread = null, CancellationToken cancellationToken = default)
-        => SessionEditing.SetSessionReadStateAsync(sessionId, acknowledgeThroughTurn, manualUnread, cancellationToken);
-
     public IAsyncEnumerable<RemoteSessionChange> HostSessionChangesAsync(CancellationToken cancellationToken = default)
         => _sessionChanges.Reader.ReadAllAsync(cancellationToken);
 
