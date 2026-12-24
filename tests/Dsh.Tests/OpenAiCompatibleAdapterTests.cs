@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -173,6 +174,78 @@ public class OpenAiCompatibleAdapterTests
         Assert.Null(relay.ResolveModel("deepseek-flash").InputModalities);
     }
 
+    /** OpenRouter /models 的专用元数据字段: context_length、architecture.input_modalities、reasoning.supported_efforts。 */
+    [Fact]
+    public async Task ResolveModel_Reads_OpenRouter_Model_Metadata()
+    {
+        const string model = "deepseek/deepseek-v4.1-flash-1214";
+        const string payload = """
+            {"data":[{
+              "id":"deepseek/deepseek-v4.1-flash-1214",
+              "context_length":1048576,
+              "top_provider":{"context_length":1048576,"max_completion_tokens":943718},
+              "architecture":{"input_modalities":["text","image"]},
+              "reasoning":{"supported_efforts":["max","high","low","none"],"default_effort":"high","default_enabled":true,"mandatory":false},
+              "supported_parameters":["reasoning_effort"]
+            }]}
+            """;
+        var handler = new StaticJsonHandler(payload);
+        var adapter = new OpenAiCompatibleAdapter(
+            "openrouter-stepfun",
+            "https://openrouter.ai/api/v1",
+            "sk-test",
+            [new ProviderModelSpec(model)],
+            httpClient: new HttpClient(handler));
+
+        Assert.Equal(1048576, await adapter.ProbeContextWindowAsync(model, TestContext.Current.CancellationToken));
+        var info = adapter.ResolveModel(model);
+
+        Assert.Equal(1048576, info.ContextWindow);
+        Assert.Equal(["text", "image"], info.InputModalities);
+        Assert.Equal(["max", "high", "low", "off"], info.Reasoning!.Efforts.Select(effort => effort.Id.Value));
+        Assert.Equal("high", info.Reasoning.DefaultEffort?.ToString());
+    }
+
+    /** requestBody.provider 指定供应商时, 用 OpenRouter /models/{id}/endpoints 的端点级窗口/输出上限。 */
+    [Fact]
+    public async Task ResolveModel_Uses_OpenRouter_Endpoint_Metadata_For_Routed_Provider()
+    {
+        const string model = "deepseek/deepseek-v4.1-flash-1214";
+        const string modelsJson = """
+            {"data":[{
+              "id":"deepseek/deepseek-v4.1-flash-1214",
+              "context_length":1048576,
+              "top_provider":{"context_length":1048576,"max_completion_tokens":943718},
+              "architecture":{"input_modalities":["text","image"]},
+              "reasoning":{"supported_efforts":["max","high","low","none"],"default_effort":"high"}
+            }]}
+            """;
+        const string endpointsJson = """
+            {"data":{"id":"deepseek/deepseek-v4.1-flash-1214","endpoints":[
+              {"provider_name":"StepFun","tag":"stepfun/fp8","context_length":1000000,"max_completion_tokens":384000},
+              {"provider_name":"Morph","tag":"morph/fp8","context_length":1048576,"max_completion_tokens":943718}
+            ]}}
+            """;
+        var handler = new ModelAndEndpointHandler(modelsJson, endpointsJson);
+        var requestBody = System.Text.Json.Nodes.JsonNode.Parse(
+            """{"provider":{"only":["stepfun"],"allow_fallbacks":false}}""")!.AsObject();
+        var adapter = new OpenAiCompatibleAdapter(
+            "openrouter-stepfun",
+            "https://openrouter.ai/api/v1",
+            "sk-test",
+            [new ProviderModelSpec(model)],
+            httpClient: new HttpClient(handler),
+            useResponses: true,
+            requestBody: requestBody);
+
+        Assert.Equal(1000000, await adapter.ProbeContextWindowAsync(model, TestContext.Current.CancellationToken));
+        var info = adapter.ResolveModel(model);
+
+        Assert.Equal(1000000, info.ContextWindow);
+        Assert.Equal(384000, info.DefaultMaxTokens);
+        Assert.Contains(handler.Paths, path => path.EndsWith($"/models/{model}/endpoints", StringComparison.Ordinal));
+    }
+
     /** 上下文窗口是自动压缩的阈值来源: 目录里有 limit.context 就报出来, 中转站两路都命中不了则留未知。 */
     [Fact]
     public void ResolveModel_Reports_ModelsDev_ContextWindow()
@@ -207,6 +280,105 @@ public class OpenAiCompatibleAdapterTests
         var image = input.FindIndex(item => item.GetRawText().Contains(Convert.ToBase64String(png), StringComparison.Ordinal));
         Assert.True(output >= 0 && image > output, body.RootElement.GetRawText());
         Assert.Contains("input_image", input[image].GetRawText());
+    }
+
+    /**
+     * OpenRouter 等 Responses 端点把明文思维链放在 content[].reasoning_text 且没有 encrypted_content;
+     * MEAI 回放只写 summary, 会被服务端忽略 → 这里要把 summary 文本补进 content 才能让思维链回到上游。
+     */
+    [Fact]
+    public async Task Responses_Replays_Plaintext_Reasoning_As_Content_ReasoningText()
+    {
+        var handler = new CapturingHandler();
+        var adapter = new OpenAiCompatibleAdapter(
+            "relay", "https://openrouter.ai/api/v1", "sk-test",
+            httpMessageHandler: handler, useResponses: true,
+            metadataSource: new NoReasoningSource());
+        await CaptureIgnoringFailureAsync(adapter, [
+            MessageFactory.CreateUserText("q1"),
+            MessageFactory.CreateAssistantMessage(
+                [new ReasoningBlock("secret thought", ItemId: "rs_1"), new TextBlock("answer")],
+                "relay",
+                "relay-model"),
+            MessageFactory.CreateUserText("q2"),
+        ]);
+
+        using var document = JsonDocument.Parse(handler.Body!);
+        var reasoning = document.RootElement.GetProperty("input").EnumerateArray()
+            .Single(item => item.TryGetProperty("type", out var type) && type.GetString() == "reasoning");
+        var content = reasoning.GetProperty("content").EnumerateArray().Single();
+        Assert.Equal("reasoning_text", content.GetProperty("type").GetString());
+        Assert.Equal("secret thought", content.GetProperty("text").GetString());
+    }
+
+    /** 带 encrypted_content 的 reasoning item 是官方端点(DeepSeek/OpenAI)的加密回放凭据, 保持原样不补明文 content。 */
+    [Fact]
+    public async Task Responses_Keeps_EncryptedReasoning_Items_Unchanged()
+    {
+        var handler = new CapturingHandler();
+        var adapter = new OpenAiCompatibleAdapter(
+            "relay", "https://openrouter.ai/api/v1", "sk-test",
+            httpMessageHandler: handler, useResponses: true,
+            metadataSource: new NoReasoningSource());
+        await CaptureIgnoringFailureAsync(adapter, [
+            MessageFactory.CreateUserText("q1"),
+            MessageFactory.CreateAssistantMessage(
+                [new ReasoningBlock("secret thought", ProtectedData: "encrypted-blob", ItemId: "rs_2"), new TextBlock("answer")],
+                "relay",
+                "relay-model"),
+            MessageFactory.CreateUserText("q2"),
+        ]);
+
+        using var document = JsonDocument.Parse(handler.Body!);
+        var reasoning = document.RootElement.GetProperty("input").EnumerateArray()
+            .Single(item => item.TryGetProperty("type", out var type) && type.GetString() == "reasoning");
+        Assert.True(reasoning.TryGetProperty("encrypted_content", out _), reasoning.GetRawText());
+        Assert.False(reasoning.TryGetProperty("content", out _), reasoning.GetRawText());
+    }
+
+    /** 非 OpenRouter 的 Responses 端点(如 deepseek-ly)不改写 reasoning item, 避免重复携带思维链造成 token 回归。 */
+    [Fact]
+    public async Task Responses_Leaves_NonOpenRouter_SummaryOnly_Reasoning_Unchanged()
+    {
+        var handler = new CapturingHandler();
+        var adapter = new OpenAiCompatibleAdapter(
+            "deepseek-ly", "https://newapi.celestia.ac.cn/v1", "sk-test",
+            httpMessageHandler: handler, useResponses: true,
+            metadataSource: new NoReasoningSource());
+        await CaptureIgnoringFailureAsync(adapter, [
+            MessageFactory.CreateUserText("q1"),
+            MessageFactory.CreateAssistantMessage(
+                [new ReasoningBlock("secret thought", ItemId: "chatcmpl-1_reasoning_0"), new TextBlock("answer")],
+                "deepseek-ly",
+                "deepseek-flash"),
+            MessageFactory.CreateUserText("q2"),
+        ]);
+
+        using var document = JsonDocument.Parse(handler.Body!);
+        var reasoning = document.RootElement.GetProperty("input").EnumerateArray()
+            .Single(item => item.TryGetProperty("type", out var type) && type.GetString() == "reasoning");
+        Assert.True(reasoning.TryGetProperty("summary", out _), reasoning.GetRawText());
+        Assert.False(reasoning.TryGetProperty("content", out _), reasoning.GetRawText());
+    }
+
+    private static async Task CaptureIgnoringFailureAsync(OpenAiCompatibleAdapter adapter, IReadOnlyList<Message> messages)
+    {
+        var options = new GenerateOptions
+        {
+            Provider = "relay",
+            Model = "relay-model",
+            Messages = messages,
+        };
+        try
+        {
+            await foreach (var _ in adapter.Stream(options, CancellationToken.None))
+            {
+            }
+        }
+        catch (LlmException)
+        {
+            // Scripted response is chat SSE; only the captured request body matters.
+        }
     }
 
     private static async Task<(JsonDocument Body, byte[] Png)> CaptureToolResultImageRequest(bool useResponses)
@@ -329,6 +501,31 @@ public class OpenAiCompatibleAdapterTests
     private sealed class NoReasoningSource : IModelReasoningSource
     {
         public LlmModelReasoningInfo? ReasoningFor(string model) => null;
+    }
+
+    private sealed class StaticJsonHandler(string json) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json"),
+            });
+    }
+
+    private sealed class ModelAndEndpointHandler(string modelsJson, string endpointsJson) : HttpMessageHandler
+    {
+        public ConcurrentBag<string> Paths { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            Paths.Add(path);
+            var json = path.EndsWith("/endpoints", StringComparison.Ordinal) ? endpointsJson : modelsJson;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json"),
+            });
+        }
     }
 
     private sealed class StubReasoningSource(string model, LlmModelReasoningInfo reasoning) : IModelReasoningSource

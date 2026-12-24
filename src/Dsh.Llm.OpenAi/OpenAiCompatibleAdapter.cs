@@ -71,7 +71,9 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
         {
             Endpoint = new Uri(baseUrl),
         };
-        var transportClient = httpClient ?? CreateClient(httpMessageHandler, requestBody);
+        var openRouter = IsOpenRouterEndpoint(baseUrl);
+        var routing = openRouter ? OpenRouterProviderRouting.FromRequestBody(requestBody) : null;
+        var transportClient = httpClient ?? CreateClient(httpMessageHandler, requestBody, useResponses, openRouter);
         options.Transport = new HttpClientPipelineTransport(transportClient);
         _openAi = new OpenAIClient(new ApiKeyCredential(apiKey), options);
         if (metadataSource is not null)
@@ -80,16 +82,29 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
         }
         else
         {
-            var source = new ModelMetadataReasoningSource(baseUrl, apiKey, transportClient);
+            var source = new ModelMetadataReasoningSource(baseUrl, apiKey, transportClient, routing);
             _metadata = source;
             _discoveredModels = source;
             source.RequestRefresh();
+            foreach (var model in _models)
+                source.RequestEndpointRefresh(model.Id);
         }
     }
 
-    private static HttpClient CreateClient(HttpMessageHandler? handler, System.Text.Json.Nodes.JsonObject? requestBody)
+    private static bool IsOpenRouterEndpoint(string baseUrl)
+        => Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
+            && (uri.Host.Equals("openrouter.ai", StringComparison.OrdinalIgnoreCase)
+                || uri.Host.EndsWith(".openrouter.ai", StringComparison.OrdinalIgnoreCase));
+
+    private static HttpClient CreateClient(
+        HttpMessageHandler? handler,
+        System.Text.Json.Nodes.JsonObject? requestBody,
+        bool useResponses,
+        bool openRouter)
     {
         HttpMessageHandler inner = new FinishReasonNormalizingHandler(handler ?? new HttpClientHandler());
+        if (useResponses && openRouter)
+            inner = new ResponsesReasoningContentHandler(inner);
         if (requestBody is { Count: > 0 })
             inner = new JsonRequestBodyHandler(inner, requestBody);
         return new HttpClient(inner);
@@ -119,8 +134,11 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
     private LlmModelInfo Describe(string id)
     {
         var declared = _models.FirstOrDefault(model => model.Id == id);
-        return new LlmModelInfo(_providerId, id, declared?.Name ?? id, null, _modelsDev.InputModalitiesFor(id));
+        return new LlmModelInfo(_providerId, id, declared?.Name ?? id, null, InputModalitiesFor(id));
     }
+
+    private IReadOnlyList<string>? InputModalitiesFor(string model)
+        => _modelsDev.InputModalitiesFor(model) ?? _discoveredModels?.InputModalitiesFor(model);
 
     /**
      * 推理强度解析顺序: 端点 /models 的实时元数据 → 内置 models.dev 快照(baseUrl 主机名命中 provider) → 端点探测结果。
@@ -140,6 +158,7 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
 
     public override LlmResolvedModelInfo ResolveModel(string model)
     {
+        _discoveredModels?.RequestEndpointRefresh(model);
         var reasoning = _metadata.ReasoningFor(model) ?? _modelsDev.ReasoningFor(model) ?? ReasoningForUnknownModel(model);
         var declared = _models.FirstOrDefault(spec => spec.Id == model);
         return new LlmResolvedModelInfo(
@@ -147,9 +166,9 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
             model,
             model,
             null,
-            _modelsDev.InputModalitiesFor(model),
+            InputModalitiesFor(model),
             // 手填的窗口优先于目录: 中转站上同名模型的窗口和上游不一样, 只有用户知道。
-            declared?.ContextWindow ?? _modelsDev.ContextWindowFor(model),
+            declared?.ContextWindow ?? _modelsDev.ContextWindowFor(model) ?? _discoveredModels?.ContextWindowFor(model),
             // 输出上限: 手填 → 廉价探测从报错里读到的 → 目录。
             declared?.MaxOutputTokens ?? _discoveredModels?.OutputLimitFor(model),
             reasoning);

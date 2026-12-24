@@ -4,8 +4,8 @@ using System.Text.Json;
 namespace Dsh.Llm.OpenAi;
 
 /**
- * 从 openai 兼容端点的 /models 响应读取每个模型支持的推理强度: 优先 opencode.variants, 其次 supported_parameters 的 reasoning_effort。
- * 同一份响应里还带着该端点提供的全部模型 id, 一并留作模型清单(中转站的模型只能从这里知道)。
+ * 从 openai 兼容端点的 /models 响应读取每个模型支持的推理强度(openai 兼容网关用 opencode.variants 或
+ * supported_parameters.reasoning_effort, OpenRouter 用 reasoning.supported_efforts), 以及上下文窗口、输入模态和模型 id。
  */
 public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
 {
@@ -14,25 +14,45 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
     private readonly string _baseUrl;
     private readonly string _apiKey;
     private readonly HttpClient _http;
+    private readonly OpenRouterProviderRouting? _routing;
     private readonly BackgroundRefreshGate _gate = new(RefreshCooldown);
+    private readonly Lock _refreshLock = new();
+    private Task? _refreshTask;
     private readonly ConcurrentDictionary<string, LlmModelReasoningInfo> _byModel = new(StringComparer.Ordinal);
     /** 端点自报的上下文窗口: 中转站的模型不在 models.dev 目录里, 自动压缩只能问端点要。 */
     private readonly ConcurrentDictionary<string, int> _contextWindows = new(StringComparer.Ordinal);
+    /** 端点自报的输入模态(如 OpenRouter 的 architecture.input_modalities)。 */
+    private readonly ConcurrentDictionary<string, IReadOnlyList<string>> _inputModalities = new(StringComparer.Ordinal);
+    /** OpenRouter /models/{id}/endpoints 按请求的 provider 筛选算出的上下文窗口与输出上限, 优先于列表里的全局值。 */
+    private readonly ConcurrentDictionary<string, int> _endpointContextWindows = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, int> _endpointOutputLimits = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task> _endpointRefreshes = new(StringComparer.Ordinal);
     /** 端点自报的输出上限: 廉价探测在报错里顺带拿到的, 用于默认输出预算。 */
     private readonly ConcurrentDictionary<string, int> _outputLimits = new(StringComparer.Ordinal);
     /** 上一次探测失败/未声明的时刻(Environment.TickCount64), 0 表示没有记录。 */
     private long _failedAt;
     private volatile IReadOnlyList<string> _modelIds = [];
 
-    public ModelMetadataReasoningSource(string baseUrl, string apiKey, HttpClient http)
+    public ModelMetadataReasoningSource(string baseUrl, string apiKey, HttpClient http, OpenRouterProviderRouting? routing = null)
     {
         _baseUrl = baseUrl.TrimEnd('/');
         _apiKey = apiKey;
         _http = http;
+        _routing = routing;
     }
 
     public LlmModelReasoningInfo? ReasoningFor(string model)
         => _byModel.TryGetValue(model, out var reasoning) ? reasoning : null;
+
+    /** 已从 /models 拉到的上下文窗口(未拉取完成或端点未声明时返回 null)。 */
+    public int? ContextWindowFor(string model)
+        => _endpointContextWindows.TryGetValue(model, out var specific)
+            ? specific
+            : _contextWindows.TryGetValue(model, out var window) ? window : null;
+
+    /** 已从 /models 拉到的输入模态(端点未声明时返回 null)。 */
+    public IReadOnlyList<string>? InputModalitiesFor(string model)
+        => _inputModalities.TryGetValue(model, out var modalities) ? modalities : null;
 
     /** 端点自报的模型清单: 拉取完成前与失败时为空。 */
     public IReadOnlyList<string> ModelIds => _modelIds;
@@ -43,27 +63,20 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
      */
     public async Task<int?> EnsureContextWindowAsync(string model, CancellationToken cancellationToken)
     {
-        if (_contextWindows.TryGetValue(model, out var known))
+        if (ContextWindowFor(model) is { } known)
             return known;
         // 网关挂住/未声明时的静默期: 探测要等满超时, 不能让每一轮都白等一次。
-        if (_failedAt != 0 && Environment.TickCount64 - _failedAt < (long)FailedProbeCooldown.TotalMilliseconds)
+        if (InFailedCooldown())
             return null;
-        if (!_gate.TryBegin())
+        var refresh = RequestRefresh();
+        var endpoint = EnsureEndpointMetadataAsync(model, cancellationToken);
+        if (!refresh.IsCompleted || !endpoint.IsCompleted)
+            await Task.WhenAll(refresh, endpoint).WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (ContextWindowFor(model) is { } knownAfterRefresh)
+            return knownAfterRefresh;
+        if (InFailedCooldown())
             return null;
-        try
-        {
-            await RefreshAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
-        {
-            _failedAt = Environment.TickCount64;
-            return null;
-        }
-        finally
-        {
-            _gate.End();
-        }
-        if (!_contextWindows.TryGetValue(model, out var probed) || probed <= 0)
+        if (ContextWindowFor(model) is not { } probed || probed <= 0)
         {
             // /models 没声明窗口(中转站很常见): 用一次最小请求问出服务端自己的上限。
             // 服务端有时只报**输出**上限(现场: "maximum output length of 393216 tokens"), 那也算收获 ——
@@ -83,8 +96,14 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
         return probed;
     }
 
+    private bool InFailedCooldown()
+        => _failedAt != 0 && Environment.TickCount64 - _failedAt < (long)FailedProbeCooldown.TotalMilliseconds;
+
     /** 端点自报的输出上限(廉价探测顺手拿到的); 没探测到返回 null。 */
-    public int? OutputLimitFor(string model) => _outputLimits.TryGetValue(model, out var limit) ? limit : null;
+    public int? OutputLimitFor(string model)
+        => _endpointOutputLimits.TryGetValue(model, out var specific)
+            ? specific
+            : _outputLimits.TryGetValue(model, out var limit) ? limit : null;
 
     /**
      * 廉价探测: 把 max_tokens 报成离谱的大值, 服务端在**生成之前**就会拒绝, 并在报错里写清自己的上限
@@ -166,24 +185,34 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
     private const int ProbeMaxTokens = 1_000_000_000;
 
     /** 清单还没拿到时补一次后台拉取(冷却窗口内合并): 端点抖动过之后不必重启进程就能恢复。 */
-    public void RequestRefresh()
+    public Task RequestRefresh()
     {
-        if (_modelIds.Count > 0 || !_gate.TryBegin())
-            return;
-        _ = Task.Run(async () =>
+        if (_modelIds.Count > 0)
+            return Task.CompletedTask;
+        lock (_refreshLock)
         {
-            try
+            if (_refreshTask is { IsCompleted: false } pending)
+                return pending;
+            if (!_gate.TryBegin())
+                return _refreshTask ?? Task.CompletedTask;
+            var task = Task.Run(async () =>
             {
-                await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-            }
-            finally
-            {
-                _gate.End();
-            }
-        });
+                try
+                {
+                    await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
+                {
+                    _failedAt = Environment.TickCount64;
+                }
+                finally
+                {
+                    _gate.End();
+                }
+            });
+            _refreshTask = task;
+            return task;
+        }
     }
 
     public async Task RefreshAsync(CancellationToken cancellationToken)
@@ -195,11 +224,143 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
         using var response = await _http.SendAsync(request, timeout.Token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         var json = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
-        foreach (var (model, reasoning) in Parse(json))
-            _byModel[model] = reasoning;
-        foreach (var (model, window) in ParseContextWindows(json))
+        var reasoning = Parse(json);
+        var windows = ParseContextWindows(json);
+        var modalities = ParseInputModalities(json);
+        var ids = EndpointModelList.ParseIds(json);
+        foreach (var (model, info) in reasoning)
+            _byModel[model] = info;
+        foreach (var (model, inputs) in modalities)
+            _inputModalities[model] = inputs;
+        _modelIds = ids;
+        // 上下文窗口最后发布: 它是 EnsureContextWindowAsync 的完成信号。
+        foreach (var (model, window) in windows)
             _contextWindows[model] = window;
-        _modelIds = EndpointModelList.ParseIds(json);
+    }
+
+    /** 后台预取某个模型的 OpenRouter 端点清单(仅配置了 provider 路由筛选时需要)。 */
+    public void RequestEndpointRefresh(string model)
+    {
+        if (_routing is not { HasSelectors: true })
+            return;
+        _ = EnsureEndpointMetadataAsync(model, CancellationToken.None);
+    }
+
+    private Task EnsureEndpointMetadataAsync(string model, CancellationToken cancellationToken)
+    {
+        if (_routing is not { HasSelectors: true })
+            return Task.CompletedTask;
+        var task = _endpointRefreshes.GetOrAdd(model, FetchEndpointMetadataAsync);
+        return task.IsCompleted ? task : task.WaitAsync(cancellationToken);
+    }
+
+    private async Task FetchEndpointMetadataAsync(string model)
+    {
+        try
+        {
+            var path = string.Join('/', model.Trim('/').Split('/').Select(Uri.EscapeDataString));
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/models/{path}/endpoints");
+            request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_apiKey}");
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken.None);
+            timeout.CancelAfter(ProbeTimeout);
+            using var response = await _http.SendAsync(request, timeout.Token).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            var json = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+            if (SelectEndpointLimits(json, _routing!) is not { } limits)
+                return;
+            if (limits.ContextWindow is > 0)
+                _endpointContextWindows[model] = limits.ContextWindow.Value;
+            if (limits.MaxOutputTokens is > 0)
+                _endpointOutputLimits[model] = limits.MaxOutputTokens.Value;
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
+        {
+            // /models/{id}/endpoints 是 OpenRouter 的补充信息: 失败不影响主流程, 继续用 /models 的全局值。
+        }
+    }
+
+    private sealed record EndpointLimits(int? ContextWindow, int? MaxOutputTokens);
+
+    /**
+     * 从 /models/{id}/endpoints 里按 requestBody.provider 筛选候选端点, 取候选里最保守的窗口/输出上限
+     * (多候选时取最小值, 因为请求可能被路由/回退到其中任意一个)。
+     */
+    private static EndpointLimits? SelectEndpointLimits(string json, OpenRouterProviderRouting routing)
+    {
+        using var document = JsonDocument.Parse(json);
+        if (!document.RootElement.TryGetProperty("data", out var data)
+            || data.ValueKind != JsonValueKind.Object
+            || !data.TryGetProperty("endpoints", out var endpoints)
+            || endpoints.ValueKind != JsonValueKind.Array)
+            return null;
+        var candidates = endpoints.EnumerateArray().Where(endpoint => endpoint.ValueKind == JsonValueKind.Object).ToList();
+        if (routing.Only.Count > 0)
+        {
+            candidates = [.. candidates.Where(endpoint => routing.Only.Any(selector => MatchesEndpoint(endpoint, selector)))];
+            if (candidates.Count == 0)
+                return null;
+        }
+        if (routing.Ignore.Count > 0)
+        {
+            candidates = [.. candidates.Where(endpoint => !routing.Ignore.Any(selector => MatchesEndpoint(endpoint, selector)))];
+            if (candidates.Count == 0)
+                return null;
+        }
+        if (!routing.AllowFallbacks && routing.Order.Count > 0)
+        {
+            foreach (var selector in routing.Order)
+            {
+                var ordered = candidates.Where(endpoint => MatchesEndpoint(endpoint, selector)).ToList();
+                if (ordered.Count > 0)
+                {
+                    candidates = ordered;
+                    break;
+                }
+            }
+        }
+        var contexts = candidates.Select(endpoint => FirstPositive(endpoint, "context_length")).OfType<int>().Where(value => value > 0).ToList();
+        var maxOutputs = candidates.Select(endpoint => FirstPositive(endpoint, "max_completion_tokens")).OfType<int>().Where(value => value > 0).ToList();
+        if (contexts.Count == 0 && maxOutputs.Count == 0)
+            return null;
+        return new EndpointLimits(
+            contexts.Count > 0 ? contexts.Min() : null,
+            maxOutputs.Count > 0 ? maxOutputs.Min() : null);
+    }
+
+    private static bool MatchesEndpoint(JsonElement endpoint, string selector)
+    {
+        var wanted = Slug(selector);
+        if (wanted.Length == 0)
+            return false;
+        if (endpoint.TryGetProperty("provider_name", out var provider) && provider.ValueKind == JsonValueKind.String
+            && string.Equals(Slug(provider.GetString() ?? ""), wanted, StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (!endpoint.TryGetProperty("tag", out var tag) || tag.ValueKind != JsonValueKind.String)
+            return false;
+        var text = tag.GetString() ?? "";
+        return string.Equals(Slug(text), wanted, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(Slug(text.Split('/', 2)[0]), wanted, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string Slug(string value)
+    {
+        var builder = new System.Text.StringBuilder(value.Length);
+        var pendingDash = false;
+        foreach (var character in value.Trim())
+        {
+            if (char.IsLetterOrDigit(character))
+            {
+                if (pendingDash && builder.Length > 0)
+                    builder.Append('-');
+                pendingDash = false;
+                builder.Append(char.ToLowerInvariant(character));
+            }
+            else
+            {
+                pendingDash = true;
+            }
+        }
+        return builder.ToString();
     }
 
     /** 端点请求是"有就用"的补充信息, 不能拖住回合: 超时按没声明处理。 */
@@ -263,12 +424,42 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
                 : null;
             if (string.IsNullOrEmpty(id))
                 continue;
-            var efforts = ReadVariants(entry) ?? ReadSupportedEfforts(entry);
-            if (efforts is { Count: > 0 })
-                result[id] = new LlmModelReasoningInfo(efforts, DefaultEffortOf(efforts));
+            if ((ReadVariants(entry) ?? ReadOpenRouterReasoning(entry)) is { Count: > 0 } efforts)
+                result[id] = new LlmModelReasoningInfo(efforts, DefaultEffortOf(efforts, DefaultEffortNameOf(entry)));
+            else if (ReadSupportedEfforts(entry) is { Count: > 0 } generic)
+                result[id] = new LlmModelReasoningInfo(generic, DefaultEffortOf(generic, null));
         }
         return result;
     }
+
+    /** OpenRouter /models 的 reasoning 对象: supported_efforts + default_effort。 */
+    private static List<LlmReasoningEffortInfo>? ReadOpenRouterReasoning(JsonElement entry)
+    {
+        if (!entry.TryGetProperty("reasoning", out var reasoning)
+            || reasoning.ValueKind != JsonValueKind.Object
+            || !reasoning.TryGetProperty("supported_efforts", out var efforts)
+            || efforts.ValueKind != JsonValueKind.Array)
+            return null;
+        var ids = efforts
+            .EnumerateArray()
+            .Where(effort => effort.ValueKind == JsonValueKind.String)
+            .Select(effort => NormalizeEffortId(effort.GetString() ?? ""))
+            .Where(id => id.Length > 0)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        return ids.Count == 0 ? null : ids.Select(ToEffort).ToList();
+    }
+
+    private static string? DefaultEffortNameOf(JsonElement entry)
+        => entry.TryGetProperty("reasoning", out var reasoning)
+            && reasoning.ValueKind == JsonValueKind.Object
+            && reasoning.TryGetProperty("default_effort", out var effort)
+            && effort.ValueKind == JsonValueKind.String
+                ? NormalizeEffortId(effort.GetString() ?? "")
+                : null;
+
+    private static string NormalizeEffortId(string id)
+        => id.Equals("none", StringComparison.OrdinalIgnoreCase) ? "off" : id;
 
     private static List<LlmReasoningEffortInfo>? ReadVariants(JsonElement entry)
     {
@@ -315,7 +506,40 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
     private static LlmReasoningEffortInfo ToEffort(string id)
         => new(ReasoningEffortId.Create(id), $"{char.ToUpperInvariant(id[0])}{id[1..]}");
 
-    private static ReasoningEffortId? DefaultEffortOf(IReadOnlyList<LlmReasoningEffortInfo> efforts)
-        => efforts.FirstOrDefault(effort => effort.Id == ReasoningEffortId.Create("medium"))?.Id
-            ?? efforts.FirstOrDefault(effort => effort.Id == ReasoningEffortId.Create("high"))?.Id;
+    private static ReasoningEffortId? DefaultEffortOf(IReadOnlyList<LlmReasoningEffortInfo> efforts, string? preferred)
+        => (preferred is { Length: > 0 } id ? efforts.FirstOrDefault(effort => effort.Id == ReasoningEffortId.Create(id))?.Id : null)
+            ?? efforts.FirstOrDefault(effort => effort.Id == ReasoningEffortId.Create("medium"))?.Id
+            ?? efforts.FirstOrDefault(effort => effort.Id == ReasoningEffortId.Create("high"))?.Id
+            ?? efforts.FirstOrDefault()?.Id;
+
+    /** 端点自报的输入模态: OpenRouter 放在 architecture.input_modalities, 其它网关偶尔放顶层。 */
+    public static IReadOnlyDictionary<string, IReadOnlyList<string>> ParseInputModalities(string json)
+    {
+        var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        using var document = JsonDocument.Parse(json);
+        if (!document.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+            return result;
+        foreach (var entry in data.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object)
+                continue;
+            var id = entry.TryGetProperty("id", out var idElement) && idElement.ValueKind == JsonValueKind.String
+                ? idElement.GetString()
+                : null;
+            if (string.IsNullOrEmpty(id))
+                continue;
+            if (entry.TryGetProperty("architecture", out var architecture)
+                && architecture.ValueKind == JsonValueKind.Object
+                && ReadStringArray(architecture, "input_modalities") is { Count: > 0 } nested)
+                result[id] = nested;
+            else if (ReadStringArray(entry, "input_modalities") is { Count: > 0 } flat)
+                result[id] = flat;
+        }
+        return result;
+    }
+
+    private static IReadOnlyList<string>? ReadStringArray(JsonElement parent, string name)
+        => parent.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Array
+            ? [.. value.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.String).Select(item => item.GetString() ?? "").Where(text => text.Length > 0)]
+            : null;
 }
