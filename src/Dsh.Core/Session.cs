@@ -271,7 +271,7 @@ public sealed class Session
                 canSaveToolHistory ? _toolHistoryFold.Snapshot() : null,
                 canSaveToolHistory ? _toolHistoryFold.LastEventSeq : null)
             {
-                MetaCache = _metaCache,
+                MetaCache = new(_metaCache),
             };
         }
     }

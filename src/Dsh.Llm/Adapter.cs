@@ -69,8 +69,11 @@ public sealed record ToolSchema(string Name, string Description, JsonObject Para
             return HashDecimal(i);
         if (val.TryGetValue<long>(out var l))
             return HashDecimal(l);
-        if (val.TryGetValue<decimal>(out var dec))
+        if (val.TryGetValue<decimal>(out var dec)
+            && (dec != 0m || (val.TryGetValue<double>(out var dz) ? dz == 0.0 : !val.TryGetValue<float>(out var fz) || fz == 0.0f)))
+        {
             return HashDecimal(dec);
+        }
         if (val.TryGetValue<double>(out var d))
             return HashDouble(d);
         if (val.TryGetValue<float>(out var f))
@@ -87,7 +90,7 @@ public sealed record ToolSchema(string Name, string Description, JsonObject Para
         return !double.IsNaN(value)
             && !double.IsInfinity(value)
             && value.TryFormat(buffer, out var written, provider: CultureInfo.InvariantCulture)
-            && HashFormattedDecimal(buffer[..written]) is { } hash
+            && HashFormattedDecimal(buffer[..written], value == 0.0) is { } hash
                 ? hash
                 : Mix64((ulong)BitConverter.DoubleToInt64Bits(value)) ^ 0x4444444444444444UL;
     }
@@ -99,13 +102,13 @@ public sealed record ToolSchema(string Name, string Description, JsonObject Para
         return !float.IsNaN(value)
             && !float.IsInfinity(value)
             && value.TryFormat(buffer, out var written, provider: CultureInfo.InvariantCulture)
-            && HashFormattedDecimal(buffer[..written]) is { } hash
+            && HashFormattedDecimal(buffer[..written], value == 0.0f) is { } hash
                 ? hash
                 : HashDouble(value);
     }
 
-    private static ulong? HashFormattedDecimal(ReadOnlySpan<char> text)
-        => decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var dec)
+    private static ulong? HashFormattedDecimal(ReadOnlySpan<char> text, bool isZero)
+        => decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var dec) && (dec != 0m || isZero)
             ? HashDecimal(dec)
             : null;
 

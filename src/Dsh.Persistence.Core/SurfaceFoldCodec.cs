@@ -62,7 +62,7 @@ internal static class SurfaceFoldCodec
 
     public static byte[] EncodeMeta(SurfaceFoldSnapshot fold)
     {
-        if (fold.MetaCache is { } cache)
+        if (fold.MetaCache.Value is { } cache)
             return cache.Encode(fold);
         var meta = new SurfaceFoldMeta(fold.RequestHeader, fold.RequestContext, fold.ToolHistory, fold.ToolHistoryLastSeq);
         return JsonSerializer.SerializeToUtf8Bytes(meta, DshCoreJsonContext.Default.SurfaceFoldMeta);
