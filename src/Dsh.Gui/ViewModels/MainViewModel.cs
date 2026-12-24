@@ -2207,8 +2207,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 return;
             var hadPending = _pendingDialogs.ContainsKey(item.RequestId);
             var isQuestionDismissed = decision.Kind == DecisionKind.Question && result is AskUserQuestionAnswer { IsDismissed: true } or null;
-            var isConnected = _chat.Fleet.Find(item.Machine)?.State == MachineConnectionState.Connected;
-            if (hadPending && isQuestionDismissed && !isConnected)
+            var isOffline = IsOfflineOrTransportFailure(item.Machine, error);
+            if (hadPending && isQuestionDismissed && isOffline)
             {
                 _pendingDismissCancels[item.RequestId] = result as AskUserQuestionAnswer ?? AskUserQuestionAnswer.Dismissed;
                 _pendingDialogs[item.RequestId] = null;
@@ -2221,7 +2221,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 {
                     foreach (var question in decision.Questions)
                         UpdateAskUserDraft(draftKey, question);
-                    if (!isConnected)
+                    if (isOffline)
                         FlushUnfinishedQuestionDraft(item.RequestId, item.SessionId, draftKey, decision, clearSavedDraft: false);
                     else
                         _flushedQuestionDrafts.Remove(item.RequestId);
@@ -2230,10 +2230,15 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 _pendingDialogSessions.Remove(item.RequestId);
             }
             StatusText = $"决定提交失败: {error.Message}";
-            if (hadPending && isConnected)
+            if (hadPending && !isOffline)
                 TryRefreshPendingDialogsSafely();
         }
     }
+
+    private bool IsOfflineOrTransportFailure(string machineName, Exception error)
+        => _chat.Fleet.Find(machineName)?.State != MachineConnectionState.Connected
+            || error is OperationCanceledException or TimeoutException or IOException
+                or System.Net.Sockets.SocketException or StreamJsonRpc.ConnectionLostException or ObjectDisposedException;
 
     private CancellationTokenSource CreateMutationTimeout(CancellationToken cancellationToken = default)
     {
@@ -2261,10 +2266,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
         catch (Exception error)
         {
-            if (_disposed)
-                return;
-            var isConnected = _chat.Fleet.Find(item.Machine)?.State == MachineConnectionState.Connected;
-            if (!isConnected)
+            if (_disposed || IsOfflineOrTransportFailure(item.Machine, error))
                 return;
             _pendingDismissCancels.Remove(item.RequestId);
             _pendingDialogs.Remove(item.RequestId);
