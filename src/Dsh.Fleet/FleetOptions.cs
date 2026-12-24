@@ -12,8 +12,8 @@ namespace Dsh.Fleet;
  */
 public sealed record FleetOptions
 {
-    public static readonly TimeSpan DefaultInitialBackoff = TimeSpan.FromMilliseconds(500);
-    public static readonly TimeSpan DefaultMaxBackoff = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan DefaultInitialBackoff = ReconnectSettings.DefaultInitialBackoff;
+    public static readonly TimeSpan DefaultMaxBackoff = ReconnectSettings.DefaultMaxBackoff;
     /** 心跳间隔比 ssh 自己的 ServerAliveInterval(15s) 齐平: 我们不该比 ssh 更早判死。 */
     public static readonly TimeSpan DefaultHeartbeatInterval = TimeSpan.FromSeconds(15);
     public static readonly TimeSpan DefaultHeartbeatTimeout = TimeSpan.FromSeconds(30);
@@ -66,11 +66,5 @@ public sealed record FleetOptions
 
     /** Exponential backoff: the initial delay doubled per consecutive failure, capped at MaxBackoff. */
     public TimeSpan Backoff(int failures)
-    {
-        var factor = Math.Pow(2, Math.Min(failures, MaxDoublings));
-        return TimeSpan.FromTicks((long)Math.Min(MaxBackoff.Ticks, InitialBackoff.Ticks * factor));
-    }
-
-    /** Beyond this many doublings the delay is far above any sensible cap; it also keeps the factor finite. */
-    private const int MaxDoublings = 30;
+        => ReconnectSettings.Backoff(InitialBackoff, MaxBackoff, failures);
 }

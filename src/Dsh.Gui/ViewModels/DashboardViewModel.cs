@@ -56,6 +56,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     private readonly Dictionary<string, DashboardMachineViewModel> _machines = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Machine, string? Project), DashboardProjectViewModel> _projects = [];
     private readonly PendingReadStateTracker<(string Machine, string Session)> _readStateTracker = new();
+    private readonly Dictionary<string, string?> _lastConnectionIds = new(StringComparer.Ordinal);
     private readonly DispatcherTimer _clock;
 
     private int _recentLimit;
@@ -195,6 +196,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     public void Refresh()
     {
         var states = _fleet.Client.Statuses().ToDictionary(status => status.Machine, StringComparer.Ordinal);
+        ResetReconnectedMachines(states);
         AllCards = UpdateCards(states);
         RunningCount = AllCards.Count(card => card.IsRunning);
         AttentionCount = AllCards.Count(card => card.NeedsAttention);
@@ -447,6 +449,25 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             return false;
         ApplyMergedCardState(card, merged);
         return true;
+    }
+
+    private void ResetReconnectedMachines(Dictionary<string, FleetMachineStatus> states)
+    {
+        foreach (var (machine, status) in states)
+        {
+            if (status.State != MachineConnectionState.Connected)
+                continue;
+            var connId = _fleet.Find(machine)?.Hello?.ConnectionId;
+            if (connId is null)
+                continue;
+            if (_lastConnectionIds.TryGetValue(machine, out var previous)
+                && previous is not null
+                && !string.Equals(previous, connId, StringComparison.Ordinal))
+            {
+                _readStateTracker.RemoveWhere(key => string.Equals(key.Machine, machine, StringComparison.Ordinal));
+            }
+            _lastConnectionIds[machine] = connId;
+        }
     }
 
     private void ApplyMergedCardState(SessionCardViewModel card, RemoteSessionSummary merged)

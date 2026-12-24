@@ -442,7 +442,7 @@ public sealed class GuiSessionUxPolishTests
             var dismissChat = await HostChatSession.OpenAsync(dismissFleet, dismissFleetHost.Environment.App.Home.Root, null, Ct);
             await using var dismissVm = new MainViewModel(dismissGui.App, dismissChat);
             dismissVm.QueuedMutationTimeout = TimeSpan.FromMilliseconds(300);
-            dismissVm.DismissRetryDelay = TimeSpan.FromMilliseconds(50);
+            dismissVm.DismissRetryBackoff = _ => TimeSpan.FromMilliseconds(50);
             var dismissOriginSessionId = dismissVm.CurrentSessionId.Value;
             var dismissQuestions = dismissFleetHost.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
 
@@ -532,7 +532,7 @@ public sealed class GuiSessionUxPolishTests
             var slowChat = await HostChatSession.OpenAsync(slowFleet, slowHost.Environment.App.Home.Root, null, Ct);
             await using var slowVm = new MainViewModel(slowGui.App, slowChat);
             slowVm.QueuedMutationTimeout = TimeSpan.FromMilliseconds(120);
-            slowVm.DismissRetryDelay = TimeSpan.FromMilliseconds(80);
+            slowVm.DismissRetryBackoff = _ => TimeSpan.FromMilliseconds(80);
             var slowQuestions = slowHost.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
 
             var slowSubmitAttempt = 0;
@@ -640,8 +640,8 @@ public sealed class GuiSessionUxPolishTests
             Assert.True(caughtUp.ManualUnread);
             tracker.Remove("s1");
 
-            // External client returning ManualUnread back to baseline with higher ReadStateVersion clears pending instead of pinning unread forever.
-            static RemoteSessionSummary VersionedSummary(string id, int completed, int read, bool manualUnread, long readStateVersion) => new()
+            // Same-epoch lower ReadStateVersion holds optimistic state, whereas a new ReadStateEpoch (host restart before flush) or Reset releases pending immediately.
+            static RemoteSessionSummary VersionedSummary(string id, int completed, int read, bool manualUnread, long readStateVersion, string? readStateEpoch = "epoch-1") => new()
             {
                 Header = new SessionHeader { Id = SessionId.Create(id), Version = SessionHeader.SessionFormatVersion, CreatedAt = 1_700_000_000_000, Cwd = "/tmp", IsSeeded = false },
                 Status = "Idle",
@@ -650,6 +650,7 @@ public sealed class GuiSessionUxPolishTests
                 ReadTurn = read,
                 ManualUnread = manualUnread,
                 ReadStateVersion = readStateVersion,
+                ReadStateEpoch = readStateEpoch,
             };
             var vBaseline = VersionedSummary("s2", 1, 1, manualUnread: false, readStateVersion: 5);
             var vMarkUnreadResp = VersionedSummary("s2", 1, 1, manualUnread: true, readStateVersion: 6);
@@ -661,13 +662,22 @@ public sealed class GuiSessionUxPolishTests
             Assert.False(resolvedAfterExternal.ManualUnread);
             Assert.False(tracker.Resolve("s2", externalRevertToBaseline).ManualUnread);
 
-            // Legacy ReadStateVersion == 0 pending entry expires after bounded pendingTimeout instead of locking back to baseline forever.
-            var expiringTracker = new PendingReadStateTracker<string>(StringComparer.Ordinal, pendingTimeout: TimeSpan.FromMilliseconds(30));
-            var (legSeq, legBase) = expiringTracker.BeginRequest("s3", baseline);
-            Assert.True(expiringTracker.TryComplete("s3", legSeq, baseline, markUnreadResp, legBase, baseline, out _));
-            Assert.True(expiringTracker.Resolve("s3", baseline).ManualUnread);
-            await GuiTestEnvironment.PumpAsync(Task.Delay(60, Ct));
-            Assert.False(expiringTracker.Resolve("s3", baseline).ManualUnread);
+            // Simulated crash before FlushAsync: restarted host has a fresh ReadStateEpoch and older persisted version 5 -> pending releases instead of deadlocking optimistic unread.
+            var (crashSeq, crashBase) = tracker.BeginRequest("s3", vBaseline);
+            Assert.True(tracker.TryComplete("s3", crashSeq, vBaseline, vMarkUnreadResp, crashBase, vBaseline, out _));
+            Assert.True(tracker.Resolve("s3", vBaseline).ManualUnread);
+            var rolledBackRestart = VersionedSummary("s3", 1, 1, manualUnread: false, readStateVersion: 5, readStateEpoch: "epoch-2");
+            var resolvedAfterRestart = tracker.Resolve("s3", rolledBackRestart);
+            Assert.False(resolvedAfterRestart.ManualUnread);
+            Assert.Equal(5, resolvedAfterRestart.ReadStateVersion);
+
+            // Legacy ReadStateVersion == 0 does not drop optimistic state via arbitrary timer, and clears cleanly on machine reconnect reset.
+            var legacyTracker = new PendingReadStateTracker<string>(StringComparer.Ordinal);
+            var (legSeq, legBase) = legacyTracker.BeginRequest("s4", baseline);
+            Assert.True(legacyTracker.TryComplete("s4", legSeq, baseline, markUnreadResp, legBase, baseline, out _));
+            Assert.True(legacyTracker.Resolve("s4", baseline).ManualUnread);
+            legacyTracker.Clear();
+            Assert.False(legacyTracker.Resolve("s4", baseline).ManualUnread);
 
             // Newer BeginRequest invalidates earlier response; DashboardViewModel.CompleteReadStateUpdate rejects stale response and does not emit SessionReadStateChanged.
             await using var host = await HarnessHostFixture.CreateAsync("gdashstale", Ct);
@@ -700,8 +710,231 @@ public sealed class GuiSessionUxPolishTests
             Assert.Equal(0, changedEvents);
         });
 
-    private sealed class DelayQuestionWorkspaceServices(IWorkspaceServices inner, Func<CancellationToken, Task> onQuestionRespond) : IWorkspaceServices
+    [Fact]
+    public async Task Gui_AskUser_CrossMachineDismissRetryRoutesToOwningMachine_AndBoundedFalseRetryAndSwitchDraftCleanup()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            var fastReconnect = FleetConnectionTests.TestOptions with
+            {
+                ClientName = "ux-gui-xmachine",
+                InitialBackoff = TimeSpan.FromMilliseconds(50),
+                MaxBackoff = TimeSpan.FromMilliseconds(150),
+            };
+
+            // 1. Offline dismiss on machine-1 while chat is switched to machine-2 must still send retry to machine-1, and retry false responses with backoff.
+            await using var host1 = await HarnessHostFixture.CreateAsync("gxmk1", Ct);
+            await using var host2 = await HarnessHostFixture.CreateAsync("gxmk2", Ct);
+            await using var gui1 = await GuiTestEnvironment.CreateIsolatedAsync();
+            var m1Calls = 0;
+            var m2Calls = 0;
+            var returnFalseOnce = true;
+            await using var xFleet = new FleetWorkspace(new DelayQuestionWorkspaceServices(
+                new FleetWorkspaceServices(
+                    new MachineStore(gui1.App.Home),
+                    fastReconnect,
+                    () => new FleetClient([MachineSpec.Local(host1.Root), MachineSpec.Local(host2.Root, "m2")], fastReconnect)),
+                async (machineName, _, invokeInner) =>
+                {
+                    if (machineName == "m2")
+                    {
+                        Interlocked.Increment(ref m2Calls);
+                        return await invokeInner();
+                    }
+                    var call = Interlocked.Increment(ref m1Calls);
+                    if (call == 1)
+                    {
+                        await host1.PauseListenerAsync();
+                        return await invokeInner();
+                    }
+                    if (call == 2 && returnFalseOnce)
+                    {
+                        returnFalseOnce = false;
+                        return false;
+                    }
+                    return await invokeInner();
+                }));
+            xFleet.Start();
+            var m1Lease = await xFleet.Find(MachineSpec.LocalName)!.WaitConnectedAsync(Ct);
+            var m2Lease = await xFleet.Find("m2")!.WaitConnectedAsync(Ct);
+            var s1 = await m1Lease.Client.CreateSessionAsync(host1.Environment.App.Home.Root, Ct);
+            var s2 = await m2Lease.Client.CreateSessionAsync(host2.Environment.App.Home.Root, Ct);
+            var xChat = await HostChatSession.OpenAsync(xFleet, host1.Environment.App.Home.Root, s1.Id, Ct);
+            await using var xVm = new MainViewModel(gui1.App, xChat);
+            xVm.QueuedMutationTimeout = TimeSpan.FromMilliseconds(300);
+            xVm.DismissRetryBackoff = _ => TimeSpan.FromMilliseconds(40);
+            var q1Svc = host1.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
+
+            var opened1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var dismiss1 = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            xVm.DecisionRequested += decision =>
+            {
+                opened1.TrySetResult();
+                return dismiss1.Task;
+            };
+            var ask1 = q1Svc.Ask(new AskUserQuestionRequest([new("qx", "Cross machine")], RemoteHostMultiClientTests.Agent(host1, s1.Id)), Ct);
+            await GuiTestEnvironment.PumpAsync(opened1.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            dismiss1.TrySetResult(AskUserQuestionAnswer.Dismissed);
+            await GuiTestEnvironment.WaitForAsync(xVm, () => xVm.StatusText.StartsWith("取消请求将在重连后重试", StringComparison.Ordinal));
+
+            await GuiTestEnvironment.PumpAsync(xChat.SwitchToAsync("m2", s2.Id, HostSessionKinds.Harness, Ct));
+            Assert.Equal("m2", xChat.Machine);
+
+            host1.ResumeListener(Ct);
+            var ans1 = await GuiTestEnvironment.PumpAsync(ask1.WaitAsync(TimeSpan.FromSeconds(15), Ct));
+            Assert.True(ans1.IsDismissed);
+            Assert.Equal(0, m2Calls);
+            Assert.True(m1Calls >= 3);
+
+            // 2. Bounded MaxOnlineDismissRetries stops endless retries when host never confirms dismiss.
+            await using var hostBound = await HarnessHostFixture.CreateAsync("gxmkb", Ct);
+            await using var guiBound = await GuiTestEnvironment.CreateIsolatedAsync();
+            var boundCalls = 0;
+            var boundTriggerOfflineFirst = true;
+            await using var boundFleet = new FleetWorkspace(new DelayQuestionWorkspaceServices(
+                new FleetWorkspaceServices(
+                    new MachineStore(guiBound.App.Home),
+                    fastReconnect,
+                    () => new FleetClient([MachineSpec.Local(hostBound.Root)], fastReconnect)),
+                async (_, _, invokeInner) =>
+                {
+                    if (boundTriggerOfflineFirst)
+                    {
+                        boundTriggerOfflineFirst = false;
+                        await hostBound.PauseListenerAsync();
+                        return await invokeInner();
+                    }
+                    Interlocked.Increment(ref boundCalls);
+                    return false;
+                }));
+            boundFleet.Start();
+            var boundChat = await HostChatSession.OpenAsync(boundFleet, hostBound.Environment.App.Home.Root, null, Ct);
+            await using var boundVm = new MainViewModel(guiBound.App, boundChat);
+            boundVm.MaxOnlineDismissRetries = 1;
+            boundVm.DismissRetryBackoff = _ => TimeSpan.FromMilliseconds(30);
+            var boundQ = hostBound.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
+            var boundDialogs = 0;
+            var boundOpened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var boundDismiss = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var boundNextDialog = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            boundVm.DecisionRequested += _ =>
+            {
+                boundOpened.TrySetResult();
+                return Interlocked.Increment(ref boundDialogs) == 1 ? boundDismiss.Task : boundNextDialog.Task;
+            };
+            using var boundCts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+            var boundAsk = boundQ.Ask(new AskUserQuestionRequest([new("qb", "Bounded fail")], RemoteHostMultiClientTests.Agent(hostBound, boundVm.CurrentSessionId.Value)), boundCts.Token);
+            await GuiTestEnvironment.PumpAsync(boundOpened.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            boundDismiss.TrySetResult(AskUserQuestionAnswer.Dismissed);
+            await GuiTestEnvironment.WaitForAsync(boundVm, () => boundVm.StatusText.StartsWith("取消请求将在重连后重试", StringComparison.Ordinal));
+            hostBound.ResumeListener(Ct);
+            await GuiTestEnvironment.WaitForAsync(boundVm, () => boundVm.StatusText.Contains("Retry", StringComparison.OrdinalIgnoreCase) || boundVm.StatusText.Contains("重试上限", StringComparison.Ordinal));
+            Assert.Equal(2, boundCalls);
+            boundNextDialog.TrySetResult(null);
+            boundCts.Cancel();
+            try { await boundAsk; } catch (Exception) when (boundCts.IsCancellationRequested) { }
+
+            // 3. Connected session switch keeps dialog draft intact without premature Composer flush; post-offline flush cleans exact offset without trimming whitespace on post-accept timeout.
+            await using var hostSw = await HarnessHostFixture.CreateAsync("gxmsw", Ct);
+            await using var guiSw = await GuiTestEnvironment.CreateIsolatedAsync();
+            var acceptThenTimeout = false;
+            var acceptGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var swOptions = fastReconnect with
+            {
+                HeartbeatInterval = TimeSpan.FromMilliseconds(80),
+                HeartbeatTimeout = TimeSpan.FromMilliseconds(150),
+            };
+            await using var swFleet = new FleetWorkspace(new DelayQuestionWorkspaceServices(
+                new FleetWorkspaceServices(
+                    new MachineStore(guiSw.App.Home),
+                    swOptions,
+                    () => new FleetClient([MachineSpec.Local(hostSw.Root)], swOptions)),
+                async (_, ct, invokeInner) =>
+                {
+                    if (!acceptThenTimeout)
+                        return await invokeInner();
+                    var accepted = await invokeInner();
+                    await acceptGate.Task.WaitAsync(ct);
+                    return accepted;
+                }));
+            swFleet.Start();
+            var swLease = await swFleet.Find(MachineSpec.LocalName)!.WaitConnectedAsync(Ct);
+            var sessionA = await swLease.Client.CreateSessionAsync(hostSw.Environment.App.Home.Root, Ct);
+            var sessionB = await swLease.Client.CreateSessionAsync(hostSw.Environment.App.Home.Root, Ct);
+            Assert.NotEqual(sessionA.Id, sessionB.Id);
+            var swChat = await HostChatSession.OpenAsync(swFleet, hostSw.Environment.App.Home.Root, sessionA.Id, Ct);
+            await using var swVm = new MainViewModel(guiSw.App, swChat);
+            swVm.QueuedMutationTimeout = TimeSpan.FromMilliseconds(120);
+            swVm.DismissRetryBackoff = _ => TimeSpan.FromMilliseconds(40);
+            var sessionAId = swVm.CurrentSessionId.Value;
+            swVm.Composer.Input = "keep spaces  \n";
+            var swQuestions = hostSw.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
+
+            var swAttempt = 0;
+            var swOpened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var swSecondGate = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var swThirdGate = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reopenedDraft = "";
+            swVm.DecisionRequested += decision =>
+            {
+                var attempt = Interlocked.Increment(ref swAttempt);
+                if (attempt == 1)
+                {
+                    decision.Questions[0].CustomText = "keep dialog draft";
+                    swOpened.TrySetResult();
+                    return swSecondGate.Task;
+                }
+                if (attempt == 2)
+                {
+                    reopenedDraft = decision.Questions[0].CustomText;
+                    swOpened.TrySetResult();
+                    return swThirdGate.Task;
+                }
+                reopenedDraft = decision.Questions[0].CustomText;
+                return Task.FromResult<object?>(new AskUserQuestionAnswer([new AskUserQuestionAnswerItem(decision.Questions[0].Item.Id, [], reopenedDraft)]));
+            };
+            var swAsk = swQuestions.Ask(new AskUserQuestionRequest([new("qs1", "Switch preserve")], RemoteHostMultiClientTests.Agent(hostSw, sessionAId)), Ct);
+            await GuiTestEnvironment.PumpAsync(swOpened.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+
+            // Switch to session B and back to session A while connected: must preserve draft and keep Composer untouched.
+            await GuiTestEnvironment.WaitForAsync(swVm.Workspaces, () => FindNode(swVm, sessionB.Id) is not null);
+            swVm.OpenSessionCommand.Execute(FindNode(swVm, sessionB.Id)!);
+            await GuiTestEnvironment.WaitForAsync(swVm, () => swVm.CurrentSessionId.Value == sessionB.Id);
+            swOpened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            swVm.OpenSessionCommand.Execute(FindNode(swVm, sessionAId)!);
+            await GuiTestEnvironment.WaitForAsync(swVm, () => swVm.CurrentSessionId.Value == sessionAId);
+            await GuiTestEnvironment.PumpAsync(swOpened.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            Assert.Equal("keep dialog draft", reopenedDraft);
+            Assert.Equal("keep spaces  \n", swVm.Composer.Input);
+
+            // Disconnect while dialog is open -> flushes unfinished draft; reconnect + online submit timeout after host accepted cleans summary losslessly.
+            await hostSw.PauseListenerAsync();
+            await GuiTestEnvironment.WaitForAsync(swVm.Composer, () => swVm.Composer.Input.Contains("keep dialog draft", StringComparison.Ordinal));
+            Assert.StartsWith("keep spaces  \n", swVm.Composer.Input, StringComparison.Ordinal);
+
+            acceptThenTimeout = true;
+            hostSw.ResumeListener(Ct);
+            var swAns = await GuiTestEnvironment.PumpAsync(swAsk.WaitAsync(TimeSpan.FromSeconds(15), Ct));
+            Assert.Equal("keep dialog draft", Assert.Single(swAns.Answers).Custom);
+            await GuiTestEnvironment.WaitForAsync(swVm.Composer, () => !swVm.Composer.Input.Contains("keep dialog draft", StringComparison.Ordinal));
+            Assert.Equal("keep spaces  \n", swVm.Composer.Input);
+            swSecondGate.TrySetResult(null);
+            swThirdGate.TrySetResult(null);
+            acceptGate.TrySetResult();
+        });
+
+    private sealed class DelayQuestionWorkspaceServices(
+        IWorkspaceServices inner,
+        Func<string, CancellationToken, Func<Task<bool>>, Task<bool>> onQuestionRespond) : IWorkspaceServices
     {
+        public DelayQuestionWorkspaceServices(IWorkspaceServices inner, Func<CancellationToken, Task> onQuestionRespond)
+            : this(inner, async (_, ct, invokeInner) =>
+            {
+                await onQuestionRespond(ct).ConfigureAwait(false);
+                return await invokeInner().ConfigureAwait(false);
+            })
+        {
+        }
+
         public HarnessHome? LocalHome => inner.LocalHome;
         public IMachineCatalog Store => inner.Store;
         public IMachineAdministration Administration => inner.Administration;
@@ -717,7 +950,7 @@ public sealed class GuiSessionUxPolishTests
         private readonly IReadOnlyList<DelayQuestionWorkspaceMachine> _machines;
         private readonly Action _onChanged;
 
-        public DelayQuestionWorkspaceClient(IWorkspaceClient inner, Func<CancellationToken, Task> onQuestionRespond)
+        public DelayQuestionWorkspaceClient(IWorkspaceClient inner, Func<string, CancellationToken, Func<Task<bool>>, Task<bool>> onQuestionRespond)
         {
             _inner = inner;
             _machines = [.. inner.Machines.Select(machine => new DelayQuestionWorkspaceMachine(machine, onQuestionRespond))];
@@ -746,14 +979,14 @@ public sealed class GuiSessionUxPolishTests
     private sealed class DelayQuestionWorkspaceMachine : IWorkspaceMachine
     {
         private readonly IWorkspaceMachine _inner;
-        private readonly Func<CancellationToken, Task> _onQuestionRespond;
+        private readonly Func<string, CancellationToken, Func<Task<bool>>, Task<bool>> _onQuestionRespond;
         private readonly Action<IWorkspaceMachine> _onStateChanged;
         private readonly Action<IWorkspaceMachine> _onSessionsChanged;
         private readonly Action<IWorkspaceMachine> _onSubagentsChanged;
         private readonly Action<IWorkspaceMachine> _onPendingChanged;
         private readonly Action<IWorkspaceMachine, RemoteNotificationChange?> _onNotificationsChanged;
 
-        public DelayQuestionWorkspaceMachine(IWorkspaceMachine inner, Func<CancellationToken, Task> onQuestionRespond)
+        public DelayQuestionWorkspaceMachine(IWorkspaceMachine inner, Func<string, CancellationToken, Func<Task<bool>>, Task<bool>> onQuestionRespond)
         {
             _inner = inner;
             _onQuestionRespond = onQuestionRespond;
@@ -791,7 +1024,7 @@ public sealed class GuiSessionUxPolishTests
         public async Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
         {
             var lease = await _inner.WaitConnectedAsync(cancellationToken).ConfigureAwait(false);
-            return lease with { Client = new DelayQuestionWorkspaceHost(lease.Client, _onQuestionRespond) };
+            return lease with { Client = new DelayQuestionWorkspaceHost(lease.Client, _inner.Machine.Name, _onQuestionRespond) };
         }
 
         public IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken)
@@ -811,7 +1044,10 @@ public sealed class GuiSessionUxPolishTests
         }
     }
 
-    private sealed class DelayQuestionWorkspaceHost(IWorkspaceHost inner, Func<CancellationToken, Task> onQuestionRespond) : IWorkspaceHost
+    private sealed class DelayQuestionWorkspaceHost(
+        IWorkspaceHost inner,
+        string machineName,
+        Func<string, CancellationToken, Func<Task<bool>>, Task<bool>> onQuestionRespond) : IWorkspaceHost
     {
         public HostHelloResponse Hello => inner.Hello;
         public bool Supports(string capability) => inner.Supports(capability);
@@ -842,11 +1078,8 @@ public sealed class GuiSessionUxPolishTests
         public IAsyncEnumerable<RemotePendingChange> PendingChangesAsync(CancellationToken cancellationToken = default) => inner.PendingChangesAsync(cancellationToken);
         public Task<bool> RespondApprovalAsync(string requestId, bool allow, string? reason = null, CancellationToken cancellationToken = default, bool rememberForSession = false, bool cancelled = false) => inner.RespondApprovalAsync(requestId, allow, reason, cancellationToken, rememberForSession, cancelled);
 
-        public async Task<bool> RespondQuestionAsync(string requestId, IReadOnlyList<RemoteQuestionAnswerItem> answers, CancellationToken cancellationToken = default, string status = "answered", string? reason = null)
-        {
-            await onQuestionRespond(cancellationToken).ConfigureAwait(false);
-            return await inner.RespondQuestionAsync(requestId, answers, cancellationToken, status, reason).ConfigureAwait(false);
-        }
+        public Task<bool> RespondQuestionAsync(string requestId, IReadOnlyList<RemoteQuestionAnswerItem> answers, CancellationToken cancellationToken = default, string status = "answered", string? reason = null)
+            => onQuestionRespond(machineName, cancellationToken, () => inner.RespondQuestionAsync(requestId, answers, cancellationToken, status, reason));
 
         public Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken = default) => inner.ListPendingAsync(cancellationToken);
         public Task<IReadOnlyList<RemoteSessionSummary>> ListHostSessionsAsync(CancellationToken cancellationToken = default) => inner.ListHostSessionsAsync(cancellationToken);

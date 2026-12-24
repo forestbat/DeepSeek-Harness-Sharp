@@ -54,6 +54,16 @@ public sealed class SessionUnreadStateTests : IDisposable
         Assert.Equal(2, autoAckA.ReadTurn);
         Assert.True(autoAckA.ManualUnread);
 
+        // MergeReadState on ListSessionsAsync, CreateSessionAsync, and ResumeSessionAsync must propagate ReadStateVersion and ReadStateEpoch.
+        var initialListed = await client.ListSessionsAsync(Ct);
+        var listedA = Assert.Single(initialListed, item => item.SessionId == sessionA.Id);
+        var resumedA = await client.ResumeSessionAsync(sessionA.Id, Ct);
+        Assert.Equal(autoAckA.ReadStateVersion, listedA.ReadStateVersion);
+        Assert.Equal(autoAckA.ReadStateEpoch, listedA.ReadStateEpoch);
+        Assert.False(string.IsNullOrEmpty(autoAckA.ReadStateEpoch));
+        Assert.Equal(autoAckA.ReadStateVersion, resumedA.ReadStateVersion);
+        Assert.Equal(autoAckA.ReadStateEpoch, resumedA.ReadStateEpoch);
+
         await host.RestartHostAsync(Ct);
         var reconnected = await host.ConnectAsync("reader-after-restart", Ct);
         var listed = await reconnected.ListHostSessionsAsync(Ct);
@@ -65,6 +75,52 @@ public sealed class SessionUnreadStateTests : IDisposable
         Assert.Equal(1, restoredB.CompletedTurn);
         Assert.True(restoredB.LastCompletionFailed);
         Assert.Equal(1, restoredB.ReadTurn);
+        Assert.False(string.IsNullOrEmpty(restoredA.ReadStateEpoch));
+        Assert.NotEqual(autoAckA.ReadStateEpoch, restoredA.ReadStateEpoch);
+    }
+
+    [Fact]
+    public async Task HostSessionRegistry_UnflushedVersionRollbackOnRestart_ReleasesTrackerPendingViaEpoch()
+    {
+        var token = TestContext.Current.CancellationToken;
+        Directory.CreateDirectory(_homeDir);
+        var regPath = Path.Combine(_homeDir, "registry.json");
+        var pending1 = new HostPendingDecisions();
+        await using var reg1 = await HostSessionRegistry.OpenAsync(regPath, pending1, token);
+        var sessionSummary = new RemoteSessionSummary
+        {
+            Header = new SessionHeader { Id = SessionId.Create("unflushed-1"), Version = SessionHeader.SessionFormatVersion, CreatedAt = 1_700_000_000_000, Cwd = _homeDir, IsSeeded = false },
+            Kind = HostSessionKinds.Harness,
+            AgentKind = HostAgentKinds.Dsharp,
+            Status = HostSessionStatuses.Idle,
+            UpdatedAt = 1_700_000_000_000,
+            LastActivityAt = 1_700_000_000_000,
+        };
+        reg1.Register(sessionSummary);
+        var baseline = reg1.SetReadState("unflushed-1", acknowledgeThroughTurn: null, manualUnread: false);
+        reg1.RecordTurnCompleted("unflushed-1", failed: false);
+        baseline = reg1.SetReadState("unflushed-1", acknowledgeThroughTurn: 1, manualUnread: false);
+        await reg1.FlushAsync();
+
+        // Preserve pre-crash disk state at version 1 while client applies version 2 in memory without flushing before crash.
+        var crashSnapshot = Path.Combine(_homeDir, "crash-registry.json");
+        File.Copy(regPath, crashSnapshot, overwrite: true);
+        var tracker = new Dsh.Gui.Services.PendingReadStateTracker<string>(StringComparer.Ordinal);
+        var (reqSeq, capturedBase) = tracker.BeginRequest("unflushed-1", baseline);
+        var unflushedResponse = reg1.SetReadState("unflushed-1", acknowledgeThroughTurn: null, manualUnread: true);
+        Assert.True(unflushedResponse.ReadStateVersion > baseline.ReadStateVersion);
+        Assert.True(tracker.TryComplete("unflushed-1", reqSeq, baseline, unflushedResponse, capturedBase, baseline, out _));
+        Assert.True(tracker.Resolve("unflushed-1", baseline).ManualUnread);
+
+        // Simulated restart reads the earlier disk snapshot (lower version, new ReadStateEpoch).
+        var pending2 = new HostPendingDecisions();
+        await using var reg2 = await HostSessionRegistry.OpenAsync(crashSnapshot, pending2, token);
+        var restarted = Assert.Single(reg2.List(), item => item.SessionId == "unflushed-1");
+        Assert.True(restarted.ReadStateVersion < unflushedResponse.ReadStateVersion);
+        Assert.NotEqual(unflushedResponse.ReadStateEpoch, restarted.ReadStateEpoch);
+        var resolved = tracker.Resolve("unflushed-1", restarted);
+        Assert.False(resolved.ManualUnread);
+        Assert.Equal(restarted.ReadStateVersion, resolved.ReadStateVersion);
     }
 
     [Fact]

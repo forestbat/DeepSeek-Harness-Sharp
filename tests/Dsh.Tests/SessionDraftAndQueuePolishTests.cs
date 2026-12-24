@@ -496,6 +496,78 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
             () => chat.DrainUi());
     }
 
+    [Fact]
+    public async Task Tui_CancelQueuedMessage_FailureUpdatesStatusTextAndTranscript()
+    {
+        var token = TestContext.Current.CancellationToken;
+        await using var host = await HarnessHostFixture.CreateAsync("tuicancelfail", token, decorateBackend: inner => new FailingCancelBackend(inner));
+        var client = await host.ConnectAsync("tui-cancel-fail", token);
+        var created = await client.CreateSessionAsync(host.Environment.App.Home.Root, token);
+        var hostAgent = (AgentLoopAgent)RemoteHostMultiClientTests.Agent(host, created.Id);
+        var queued = MessageFactory.CreateUserText("keep queued on failure");
+        hostAgent.Inbox.Append(InboxTargets.NextTurn, queued);
+
+        var clientCtx = new Context();
+        _ = new SessionStore(clientCtx);
+        CommandsService.Register(clientCtx);
+        using var remoteAgent = await RemoteAgent.OpenAsync(clientCtx, client, created.Id, new AgentOptions("test-provider", "test-model"), token);
+        using var tuiAgents = new RemoteTuiAgents(client, clientCtx);
+        using var tuiSessions = new RemoteTuiSessions(client, clientCtx);
+        using var chat = new ChatWindow(clientCtx, remoteAgent, HarnessHome.Resolve(_homeDir), agents: tuiAgents, sessions: tuiSessions);
+        await TuiTestHarness.WaitUntilAsync(
+            () => chat.InputPane.QueuedMessages.Count == 1,
+            token,
+            () => chat.DrainUi());
+
+        var result = await chat.InputPane.CancelQueuedMessageAsync(queued.Id.Value, token);
+        Assert.Equal(ChatPane.QueuedActionResult.Failed, result);
+        await TuiTestHarness.WaitUntilAsync(
+            () => chat.InputPane.StatusText.Contains("取消排队消息失败:", StringComparison.Ordinal),
+            token,
+            () => chat.DrainUi());
+
+        // `/queue cancel` writes the same failure StatusText into transcript when RPC throws.
+        chat.RunSlashCommand(chat.InputPane, $"/queue cancel {queued.Id.Value}");
+        await TuiTestHarness.WaitUntilAsync(
+            () => chat.InputPane.SnapshotLines().Any(line => line.Contains("取消排队消息失败:", StringComparison.Ordinal)),
+            token,
+            () => chat.DrainUi());
+        Assert.Single(hostAgent.Inbox.NextTurn);
+    }
+
+    private sealed class FailingCancelBackend(IRemoteHostBackend inner) : IRemoteHostBackend
+    {
+        private readonly IRemoteSessionEditingBackend _editing = new FailingCancelSessionEditingBackend(inner.SessionEditing!);
+        public HostPendingDecisions Pending => inner.Pending;
+        public HostSessionRegistry Sessions => inner.Sessions;
+        public IRemoteSessionBackend Session => inner.Session;
+        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken) => inner.InfoAsync(cancellationToken);
+        public IRemoteAgentBackend? Agent => inner.Agent;
+        public IRemotePtyBackend? Pty => inner.Pty;
+        public HostFileSystem? Files => inner.Files;
+        public HostGitService? Git => inner.Git;
+        public HostNotificationCenter? Notifications => inner.Notifications;
+        public IRemoteSessionEditingBackend? SessionEditing => _editing;
+        public IRemotePluginsBackend? Plugins => inner.Plugins;
+        public IRemoteNetworkBackend? Network => inner.Network;
+    }
+
+    private sealed class FailingCancelSessionEditingBackend(IRemoteSessionEditingBackend inner)
+        : IRemoteSessionEditingBackend, IRemoteSessionInboxBackend
+    {
+        private IRemoteSessionInboxBackend InnerInbox => (IRemoteSessionInboxBackend)inner;
+        public Task<RemoteCommandResult> ExecuteSessionCommandAsync(string sessionId, string line, CancellationToken cancellationToken) => inner.ExecuteSessionCommandAsync(sessionId, line, cancellationToken);
+        public Task<IReadOnlyList<RemoteCommandDescriptor>> ListSessionCommandsAsync(string sessionId, CancellationToken cancellationToken) => inner.ListSessionCommandsAsync(sessionId, cancellationToken);
+        public Task RenameSessionAsync(string sessionId, string title, CancellationToken cancellationToken) => inner.RenameSessionAsync(sessionId, title, cancellationToken);
+        public Task DeleteSessionAsync(string sessionId, CancellationToken cancellationToken) => inner.DeleteSessionAsync(sessionId, cancellationToken);
+        public Task SetSessionApprovalPolicyAsync(string sessionId, string policy, CancellationToken cancellationToken) => inner.SetSessionApprovalPolicyAsync(sessionId, policy, cancellationToken);
+        public Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(string rootSessionId, CancellationToken cancellationToken) => inner.ListSubagentsAsync(rootSessionId, cancellationToken);
+        public Task<IReadOnlyList<RemoteTimelineEntry>> ListSessionTimelineAsync(string sessionId, CancellationToken cancellationToken) => inner.ListSessionTimelineAsync(sessionId, cancellationToken);
+        public Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(string query, int limit, CancellationToken cancellationToken) => inner.SearchSessionsAsync(query, limit, cancellationToken);
+        public Task<RemoteInboxMutationResult> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken) => InnerInbox.EditQueuedMessageAsync(sessionId, messageId, text, cancellationToken);
+        public Task<RemoteInboxMutationResult> CancelQueuedMessageAsync(string sessionId, string messageId, CancellationToken cancellationToken) => throw new InvalidOperationException("cancel failed upstream");
+    }
+
     private async Task<(Context Ctx, AgentRegistry Agents, AgentLoopAgent Agent, HarnessHome Home)> CreateTuiEnvironmentAsync()
     {
         var ctx = new Context();

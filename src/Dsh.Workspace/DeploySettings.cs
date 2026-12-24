@@ -40,12 +40,27 @@ public sealed record ReconnectSettings
 {
     public const int DefaultMaxAttempts = 12;
 
+    public static readonly TimeSpan DefaultInitialBackoff = TimeSpan.FromMilliseconds(500);
+
+    public static readonly TimeSpan DefaultMaxBackoff = TimeSpan.FromSeconds(30);
+
+    private const int MaxBackoffDoublings = 30;
+
     /** 触顶后每隔这么久再试一轮(只探可达性), 0 表示就此停下等用户动作。 */
     public static readonly TimeSpan DefaultProbeInterval = TimeSpan.FromSeconds(60);
 
     public int MaxAttempts { get; init; } = DefaultMaxAttempts;
 
     public TimeSpan ProbeInterval { get; init; } = DefaultProbeInterval;
+
+    public static TimeSpan Backoff(int failures)
+        => Backoff(DefaultInitialBackoff, DefaultMaxBackoff, failures);
+
+    public static TimeSpan Backoff(TimeSpan initial, TimeSpan max, int failures)
+    {
+        var factor = Math.Pow(2, Math.Min(Math.Max(0, failures), MaxBackoffDoublings));
+        return TimeSpan.FromTicks((long)Math.Min(max.Ticks, initial.Ticks * factor));
+    }
 }
 
 /** machine_* 工具的阈值: 一台连不上的机器最多等多久, 一次最多列多少会话。 */

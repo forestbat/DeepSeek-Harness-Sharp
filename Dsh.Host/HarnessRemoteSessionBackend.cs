@@ -497,6 +497,8 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             LastCompletionFailed = registered.LastCompletionFailed,
             ReadTurn = registered.ReadTurn,
             ManualUnread = registered.ManualUnread,
+            ReadStateVersion = registered.ReadStateVersion,
+            ReadStateEpoch = registered.ReadStateEpoch,
         };
     }
 

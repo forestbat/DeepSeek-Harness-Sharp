@@ -15,6 +15,7 @@ public sealed class HostSessionRegistry : IAsyncDisposable
     private static readonly TimeSpan AtomicFileRetryDelay = TimeSpan.FromMilliseconds(10);
 
     private readonly Lock _gate = new();
+    private readonly string _readStateEpoch = Guid.NewGuid().ToString("N");
     private readonly HostBroadcast _broadcast = new();
     private readonly OrderedDictionary<string, HostSessionRegistration> _entries = new(StringComparer.Ordinal);
     private readonly HostPendingDecisions _pending;
@@ -253,6 +254,7 @@ public sealed class HostSessionRegistry : IAsyncDisposable
             ReadTurn = record.ReadTurn,
             ManualUnread = record.ManualUnread,
             ReadStateVersion = record.ReadStateVersion,
+            ReadStateEpoch = _readStateEpoch,
         };
     }
 

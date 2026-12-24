@@ -2,14 +2,12 @@ using Dsh.RemoteHost;
 
 namespace Dsh.Gui.Services;
 
-/** Coordinates in-flight read/unread updates with incoming Fleet snapshots using monotonic request and server read-state versions. */
-internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? comparer = null, TimeSpan? pendingTimeout = null)
+/** Coordinates in-flight read/unread updates with incoming Fleet snapshots using monotonic request versions and server epochs. */
+internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? comparer = null)
     where TKey : notnull
 {
-    private const long DefaultPendingTimeoutMs = 5000;
-    private sealed record PendingEntry(RemoteSessionSummary Baseline, RemoteSessionSummary Pending, long CreatedAt);
+    private sealed record PendingEntry(RemoteSessionSummary Baseline, RemoteSessionSummary Pending);
 
-    private readonly long _pendingTimeoutMs = Math.Max(0, (long)(pendingTimeout?.TotalMilliseconds ?? DefaultPendingTimeoutMs));
     private readonly Dictionary<TKey, long> _latestRequestSeq = new(comparer);
     private readonly Dictionary<TKey, PendingEntry> _pending = new(comparer);
     private long _nextSeq;
@@ -43,7 +41,7 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
             return true;
         }
         var fleetBaseline = _pending.TryGetValue(key, out var existing) ? existing.Baseline : capturedBaseline;
-        var pending = new PendingEntry(fleetBaseline, merged, Environment.TickCount64);
+        var pending = new PendingEntry(fleetBaseline, merged);
         var fleetCaughtUp = latestFleet is not null && IsPendingResolved(pending, latestFleet);
         if (fleetCaughtUp || (merged.ReadStateVersion == 0 && MatchesReadState(fleetBaseline, merged)))
             _pending.Remove(key);
@@ -77,6 +75,20 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
         _latestRequestSeq.Remove(key);
     }
 
+    public void Clear()
+    {
+        _pending.Clear();
+        _latestRequestSeq.Clear();
+    }
+
+    public void RemoveWhere(Func<TKey, bool> predicate)
+    {
+        foreach (var key in _pending.Keys.Where(predicate).ToList())
+            _pending.Remove(key);
+        foreach (var key in _latestRequestSeq.Keys.Where(predicate).ToList())
+            _latestRequestSeq.Remove(key);
+    }
+
     public static RemoteSessionSummary MergeReadState(RemoteSessionSummary current, RemoteSessionSummary readStateSource)
         => current with
         {
@@ -87,10 +99,13 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
             ReadTurn = Math.Max(current.ReadTurn, readStateSource.ReadTurn),
             ManualUnread = readStateSource.ManualUnread,
             ReadStateVersion = Math.Max(current.ReadStateVersion, readStateSource.ReadStateVersion),
+            ReadStateEpoch = readStateSource.ReadStateEpoch ?? current.ReadStateEpoch,
         };
 
-    private bool IsPendingResolved(PendingEntry entry, RemoteSessionSummary incoming)
+    private static bool IsPendingResolved(PendingEntry entry, RemoteSessionSummary incoming)
     {
+        if (!string.Equals(entry.Pending.ReadStateEpoch, incoming.ReadStateEpoch, StringComparison.Ordinal))
+            return true;
         if (entry.Pending.ReadStateVersion > 0 && incoming.ReadStateVersion > 0)
         {
             if (incoming.ReadStateVersion > entry.Pending.ReadStateVersion)
@@ -99,8 +114,6 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
                 return false;
             return ReachedPendingTurns(incoming, entry.Pending) && incoming.ManualUnread == entry.Pending.ManualUnread;
         }
-        if (Environment.TickCount64 - entry.CreatedAt >= _pendingTimeoutMs)
-            return true;
         return !MatchesReadState(incoming, entry.Baseline)
             && ReachedPendingTurns(incoming, entry.Pending)
             && incoming.ManualUnread == entry.Pending.ManualUnread;
