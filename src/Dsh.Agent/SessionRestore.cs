@@ -29,10 +29,10 @@ public static class SessionRestore
                 handle.Header, handle.InheritedEventCount, adopted);
             // 旧检查点里没有请求头/请求上下文(那时还不进快照): 从日志尾部往前找最近的那两条补上,
             // 而不是"缺这两项就整份恢复"—— 那会把 2 秒的冷启动变成 5 秒, 换来一个后台就能补的字段。
-            if (adopted.RequestHeader is null || adopted.RequestContext is null)
+            if (adopted.RequestHeader is null || adopted.RequestContext is null || !adopted.OffloadTracked)
             {
-                // 后台补: 这段扫描可能读到巨型帧(单页 3~5s), 放在同步路径上等于把窗口化的收益全吃掉。
-                _ = Task.Run(() => BackfillFoldMetaAsync(persistence, id, windowed), CancellationToken.None);
+                // Backfill missing header/context or legacy offload tracking off the synchronous open path.
+                _ = Task.Run(() => BackfillFoldMetaAsync(persistence, id, windowed, adopted.OffloadTracked), CancellationToken.None);
             }
             return windowed;
         }
@@ -77,11 +77,13 @@ public static class SessionRestore
     }
 
     /** 从日志里补回请求头/上下文(后台): 从尾部往前按页找, 找到就停; 有上限, 找不到就算了(按 Options 走)。 */
-    private static async Task BackfillFoldMetaAsync(ISessionPersistence persistence, SessionId id, Session session)
+    private static async Task BackfillFoldMetaAsync(ISessionPersistence persistence, SessionId id, Session session, bool offloadTracked)
     {
         const int page = 4096;
         const int maxPages = 16;
         await Task.Yield();
+        if (!offloadTracked)
+            session.SurfaceManager.OffloadedIndexesFor(0);
         ISessionHandle handle;
         try
         {

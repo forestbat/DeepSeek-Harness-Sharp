@@ -28,7 +28,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
     {
         TokenMeter => [],
         CompactionToolResultPruner => [Dsh.Compaction.TokenMeter.ServiceName],
-        CompactionImageOffload => [SessionStore.ServiceName],
+        CompactionImageOffload => [],
         CompactionBasic => [LlmRuntime.ServiceName, Dsh.Compaction.TokenMeter.ServiceName, SessionStore.ServiceName],
         CommandCompact => [CommandsService.ServiceName, CompactionEngine.ServiceName],
         ToolCompact => [ToolRuntime.ServiceName, SystemPrompt.ServiceName, CompactionEngine.ServiceName],

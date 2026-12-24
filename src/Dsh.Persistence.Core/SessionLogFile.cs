@@ -311,11 +311,17 @@ public static class SessionLogFile
             var payload = scan.Frames[1];
             plain.AddRange(ZstdFrames.DecompressFrame(bytes, payload.Start, payload.End - payload.Start, payload.Start));
             var nodes = SurfaceFoldCodec.DecodeNodes([.. plain], count);
-            // 第三帧(如果有)是 request/header 与 request/context 的折叠值: 老检查点没有这一帧, 读到就是没有。
-            var meta = scan.Frames.Count > 2
-                ? SurfaceFoldCodec.DecodeMeta(ZstdFrames.DecompressFrame(bytes,
-                    scan.Frames[2].Start, scan.Frames[2].End - scan.Frames[2].Start, scan.Frames[2].Start))
-                : null;
+            SurfaceFoldMeta? meta = null;
+            if (scan.Frames.Count > 2)
+            {
+                meta = SurfaceFoldCodec.DecodeMeta(ZstdFrames.DecompressFrame(bytes,
+                    scan.Frames[2].Start, scan.Frames[2].End - scan.Frames[2].Start, scan.Frames[2].Start));
+                if (meta is null)
+                {
+                    warn?.Invoke("the surface fold cache metadata could not be decoded; folding the log instead");
+                    return null;
+                }
+            }
             return new SurfaceFoldSnapshot(
                 nodes,
                 length,
@@ -325,7 +331,8 @@ public static class SessionLogFile
                 meta?.RequestContext,
                 meta?.ToolHistory,
                 meta?.ToolHistoryLastSeq,
-                meta?.OffloadedImages);
+                meta?.OffloadedImages,
+                OffloadTracked: meta?.OffloadTracked ?? false);
         }
         catch (Exception error) when (error is IOException or FormatException or UnauthorizedAccessException)
         {

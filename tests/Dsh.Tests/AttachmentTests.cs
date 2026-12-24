@@ -36,7 +36,22 @@ public sealed class AttachmentTests : IDisposable
         }
     }
 
-    private static byte[] PngBytes() => [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0x03];
+    internal static byte[] PngBytes(int totalBytes = 12)
+    {
+        var bytes = new byte[Math.Max(12, totalBytes)];
+        bytes[0] = 0x89;
+        bytes[1] = 0x50;
+        bytes[2] = 0x4E;
+        bytes[3] = 0x47;
+        bytes[4] = 0x0D;
+        bytes[5] = 0x0A;
+        bytes[6] = 0x1A;
+        bytes[7] = 0x0A;
+        bytes[9] = 0x01;
+        bytes[10] = 0x02;
+        bytes[11] = 0x03;
+        return bytes;
+    }
 
     [Fact]
     public void Put_IsContentAddressedAndRoundTrips()
@@ -291,9 +306,9 @@ public sealed class AttachmentTests : IDisposable
         });
     }
 
-    private sealed class DeepSeekCapture : HttpMessageHandler
+    internal static HttpResponseMessage OkSseResponse()
     {
-        private const string Sse = """
+        const string sse = """
             event: message_start
             data: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}
 
@@ -310,16 +325,20 @@ public sealed class AttachmentTests : IDisposable
             data: {"type":"message_stop"}
 
             """;
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent($"{sse}\n", Encoding.UTF8, "text/event-stream"),
+        };
+    }
 
+    private sealed class DeepSeekCapture : HttpMessageHandler
+    {
         public string? Body { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Body = await request.Content!.ReadAsStringAsync(cancellationToken);
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent($"{Sse}\n", Encoding.UTF8, "text/event-stream"),
-            };
+            return OkSseResponse();
         }
     }
 

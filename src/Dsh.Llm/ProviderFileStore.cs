@@ -54,14 +54,16 @@ public sealed class ProviderFileStore
         public string Reason = "";
     }
 
-    private sealed class SharedUpload
+    private sealed class SharedUpload(string scope, UploadBackoff? previousBackoff)
     {
         public readonly CancellationTokenSource Cancellation = new();
         public readonly Lock Gate = new();
+        public readonly string Scope = scope;
+        public readonly UploadBackoff? PreviousBackoff = previousBackoff;
         public int Waiters;
         public bool Settled;
+        public bool TimeoutRecorded;
         public bool CancellationDisposed;
-        public Action<string>? OnUploadTimeout;
         public Task<ProviderUploadRecord>? Task;
 
         public void TryDisposeCancellationLocked()
@@ -76,7 +78,15 @@ public sealed class ProviderFileStore
 
     private sealed class QuotaRecoveryState
     {
-        public Task<int>? InflightTask;
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public int AvailableSlots;
+    }
+
+    private enum QuotaReservation
+    {
+        None,
+        CachedSlot,
+        FreshReclaim,
     }
 
     private readonly ProviderUploadIndex _index;
@@ -86,7 +96,10 @@ public sealed class ProviderFileStore
         {
             AllowAutoRedirect = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-        }));
+        })
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+        });
     private readonly Lock _stateGate = new();
     private readonly Dictionary<string, UploadBackoff> _backoffs = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SharedUpload> _inflight = new(StringComparer.Ordinal);
@@ -107,12 +120,7 @@ public sealed class ProviderFileStore
         FileRequestBackoff? requestBackoff = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (bytes.Length > ProviderFilesClient.MaxImageUploadBytes)
-        {
-            throw new LlmException(new LlmFailure(
-                $"Image exceeds the {ProviderFilesClient.MaxImageUploadBytes / (1024 * 1024)} MiB per-image limit.",
-                LlmFailureCodes.InvalidRequest));
-        }
+        ImageAttachments.EnsureWithinRequestLimit(bytes.Length, attachment.Name ?? attachment.AttachmentId);
 
         var rootUrl = Endpoint.VersionedRoot(connection.BaseUrl);
         var scope = ProviderUploadIndex.ComputeScope(rootUrl, connection.Credential);
@@ -124,6 +132,19 @@ public sealed class ProviderFileStore
         var cached = await _index.GetAsync(scope, variantId, startedAt, marginMs, cancellationToken).ConfigureAwait(false);
         if (cached is not null)
             return cached;
+
+        using var timeoutCts = policy.UploadTimeoutMs > 0
+            ? new CancellationTokenSource(TimeSpan.FromMilliseconds(policy.UploadTimeoutMs))
+            : null;
+        using var linked = timeoutCts is null
+            ? null
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+        var waitToken = linked?.Token ?? cancellationToken;
+
+        var inflightKey = $"{scope}\0{variantId}";
+        var existingInflight = TryAcquireExistingInflight(inflightKey);
+        if (existingInflight is not null)
+            return await WaitForSharedAsync(existingInflight, waitToken, () => timeoutCts is { IsCancellationRequested: true } && !cancellationToken.IsCancellationRequested).ConfigureAwait(false);
 
         requestBackoff ??= new FileRequestBackoff();
         string? skippedReason;
@@ -150,15 +171,6 @@ public sealed class ProviderFileStore
                 LlmFailureCodes.FilesApiSkipped));
         }
 
-        using var timeoutCts = policy.UploadTimeoutMs > 0
-            ? new CancellationTokenSource(TimeSpan.FromMilliseconds(policy.UploadTimeoutMs))
-            : null;
-        using var linked = timeoutCts is null
-            ? null
-            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
-        var waitToken = linked?.Token ?? cancellationToken;
-
-        var inflightKey = $"{scope}\0{variantId}";
         var shared = AcquireSharedUpload(inflightKey, attachment, normalizedAttachmentId, variantId, bytes, connection, policy, scope, startedAt + policy.UploadTimeoutMs);
         return await WaitForSharedAsync(shared, waitToken, () => timeoutCts is { IsCancellationRequested: true } && !cancellationToken.IsCancellationRequested).ConfigureAwait(false);
     }
@@ -168,7 +180,7 @@ public sealed class ProviderFileStore
         ProviderFileConnection connection,
         CancellationToken cancellationToken = default)
     {
-        var rootUrl = ProviderFilesClient.VersionedRoot(connection.BaseUrl);
+        var rootUrl = Endpoint.VersionedRoot(connection.BaseUrl);
         var scope = ProviderUploadIndex.ComputeScope(rootUrl, connection.Credential);
         var pairs = generations
             .Select(generation => (ProviderUploadIndex.ComputeVariantId(connection.Spec, generation.Attachment), generation.FileId))
@@ -211,21 +223,55 @@ public sealed class ProviderFileStore
             owned.Sort(static (left, right) => left.CreatedAtSeconds.CompareTo(right.CreatedAtSeconds));
             owned.RemoveRange(count, owned.Count - count);
         }
-        var deletedIds = new List<string>(owned.Count);
+        var deletedCount = 0;
+        var pruneIndexIds = new List<string>(owned.Count);
         try
         {
             foreach (var file in owned)
             {
-                await client.DeleteAsync(file.Id, cancellationToken).ConfigureAwait(false);
-                deletedIds.Add(file.Id);
+                try
+                {
+                    await client.DeleteAsync(file.Id, cancellationToken).ConfigureAwait(false);
+                    deletedCount += 1;
+                    pruneIndexIds.Add(file.Id);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (ProviderFilesException error) when (error.Failure.Status == 404)
+                {
+                    // File already expired or was removed by another process; prune stale local index entries cleanly.
+                    pruneIndexIds.Add(file.Id);
+                }
+                catch (Exception)
+                {
+                    // Continue deleting remaining owned files so one failed deletion cannot abort quota recovery.
+                }
             }
         }
         finally
         {
-            if (deletedIds.Count > 0)
-                await _index.RemoveByFileIdsAsync(deletedIds, CancellationToken.None).ConfigureAwait(false);
+            if (pruneIndexIds.Count > 0)
+                await _index.RemoveByFileIdsAsync(pruneIndexIds, CancellationToken.None).ConfigureAwait(false);
         }
-        return deletedIds.Count;
+        return deletedCount;
+    }
+
+    private SharedUpload? TryAcquireExistingInflight(string inflightKey)
+    {
+        if (!_inflight.TryGetValue(inflightKey, out var existing))
+            return null;
+        lock (existing.Gate)
+        {
+            if (!existing.Settled && !existing.CancellationDisposed && !existing.Cancellation.IsCancellationRequested)
+            {
+                existing.Waiters += 1;
+                return existing;
+            }
+        }
+        _inflight.TryRemove(KeyValuePair.Create(inflightKey, existing));
+        return null;
     }
 
     private SharedUpload AcquireSharedUpload(
@@ -241,21 +287,14 @@ public sealed class ProviderFileStore
     {
         while (true)
         {
-            if (_inflight.TryGetValue(inflightKey, out var existing))
-            {
-                lock (existing.Gate)
-                {
-                    if (!existing.Settled && !existing.CancellationDisposed && !existing.Cancellation.IsCancellationRequested)
-                    {
-                        existing.Waiters += 1;
-                        return existing;
-                    }
-                }
-                _inflight.TryRemove(KeyValuePair.Create(inflightKey, existing));
-                continue;
-            }
+            if (TryAcquireExistingInflight(inflightKey) is { } existing)
+                return existing;
 
-            var created = new SharedUpload();
+            UploadBackoff? previous;
+            lock (_stateGate)
+                previous = _backoffs.GetValueOrDefault(scope);
+
+            var created = new SharedUpload(scope, previous);
             lock (created.Gate)
             {
                 if (!_inflight.TryAdd(inflightKey, created))
@@ -281,8 +320,11 @@ public sealed class ProviderFileStore
                     return;
                 released = true;
                 shared.Waiters -= 1;
-                if (timedOut)
-                    shared.OnUploadTimeout?.Invoke(TimeoutMarker);
+                if (timedOut && !shared.TimeoutRecorded)
+                {
+                    shared.TimeoutRecorded = true;
+                    RecordTimeoutBackoff(shared.Scope, shared.PreviousBackoff, TimeoutMarker);
+                }
                 if (cancelOnEmpty && shared.Waiters == 0 && !shared.Settled && !shared.CancellationDisposed)
                     shared.Cancellation.Cancel();
                 shared.TryDisposeCancellationLocked();
@@ -308,6 +350,17 @@ public sealed class ProviderFileStore
         }
     }
 
+    private void RecordTimeoutBackoff(string scope, UploadBackoff? previous, string reason)
+    {
+        lock (_stateGate)
+        {
+            if (_backoffs.TryGetValue(scope, out var current) && !ReferenceEquals(current, previous))
+                return;
+            var interval = current is not null ? current.Interval * 2 : 1;
+            _backoffs[scope] = new UploadBackoff { Interval = interval, Remaining = interval, Reason = reason };
+        }
+    }
+
     private async Task<ProviderUploadRecord> RunUploadOnceAsync(
         string inflightKey,
         SharedUpload shared,
@@ -324,21 +377,21 @@ public sealed class ProviderFileStore
         {
             var token = shared.Cancellation.Token;
             using var client = CreateClient(connection, policy);
-            var candidate = await UploadWithRetriesAsync(client, shared, attachment, normalizedAttachmentId, variantId, bytes, connection, policy, scope, retryUntilMs, token)
+            var candidate = await UploadWithRetriesAsync(client, attachment, normalizedAttachmentId, variantId, bytes, connection, policy, scope, retryUntilMs, token)
                 .ConfigureAwait(false);
-            var commit = await _index.CommitAsync(candidate, _nowMs(), policy.RefreshMarginSeconds * 1_000L, CancellationToken.None)
-                .ConfigureAwait(false);
-            if (!commit.Accepted)
+            UploadIndexCommit commit;
+            try
             {
-                try
-                {
-                    await client.DeleteAsync(candidate.FileId, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Duplicate remote cleanup failures only affect quota and are reclaimed on demand.
-                }
+                commit = await _index.CommitAsync(candidate, _nowMs(), policy.RefreshMarginSeconds * 1_000L, CancellationToken.None)
+                    .ConfigureAwait(false);
             }
+            catch
+            {
+                await DeleteQuietlyAsync(client, candidate.FileId).ConfigureAwait(false);
+                throw;
+            }
+            if (!commit.Accepted)
+                await DeleteQuietlyAsync(client, candidate.FileId).ConfigureAwait(false);
             return commit.Record;
         }
         finally
@@ -352,9 +405,20 @@ public sealed class ProviderFileStore
         }
     }
 
+    private static async Task DeleteQuietlyAsync(ProviderFilesClient client, string fileId)
+    {
+        try
+        {
+            await client.DeleteAsync(fileId, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Cleanup failures only affect remote quota and are reclaimed on demand.
+        }
+    }
+
     private async Task<ProviderUploadRecord> UploadWithRetriesAsync(
         ProviderFilesClient client,
-        SharedUpload shared,
         ImageAttachmentRef attachment,
         string normalizedAttachmentId,
         string variantId,
@@ -365,54 +429,48 @@ public sealed class ProviderFileStore
         long retryUntilMs,
         CancellationToken token)
     {
-        var reclaimed = false;
-        for (var attempt = 0; ; attempt++)
+        var reclaimedFresh = false;
+        var usedCachedSlot = false;
+        var transientAttempts = 0;
+        while (true)
         {
             token.ThrowIfCancellationRequested();
-            UploadBackoff? previous;
-            lock (_stateGate)
-                previous = _backoffs.GetValueOrDefault(scope);
-
-            shared.OnUploadTimeout = reason =>
-            {
-                lock (_stateGate)
-                {
-                    if (_backoffs.TryGetValue(scope, out var current) && !ReferenceEquals(current, previous))
-                        return;
-                    var interval = current is not null ? current.Interval * 2 : 1;
-                    _backoffs[scope] = new UploadBackoff { Interval = interval, Remaining = interval, Reason = reason };
-                }
-            };
-
             ProviderFileObject remote;
             try
             {
                 remote = await client.UploadAsync(bytes, attachment.MediaType, OwnedFilename(attachment, variantId), policy.ExpiresAfterSeconds, token)
                     .ConfigureAwait(false);
             }
-            catch (Exception error) when (attempt < policy.UploadMaxRetries)
+            catch (Exception error) when (!token.IsCancellationRequested)
             {
-                shared.OnUploadTimeout = null;
                 if (error is ProviderFilesException filesError && filesError.IsQuotaError)
                 {
-                    if (reclaimed || !await ReserveQuotaSlotAsync(scope, connection, policy, token).ConfigureAwait(false))
+                    if (reclaimedFresh)
                         throw;
-                    reclaimed = true;
-                    continue;
+                    var reservation = await ReserveQuotaSlotAsync(scope, connection, policy, forceFresh: usedCachedSlot, token).ConfigureAwait(false);
+                    if (reservation == QuotaReservation.CachedSlot)
+                    {
+                        usedCachedSlot = true;
+                        continue;
+                    }
+                    if (reservation == QuotaReservation.FreshReclaim)
+                    {
+                        reclaimedFresh = true;
+                        continue;
+                    }
+                    throw;
                 }
-                if (error is ProviderFilesException rateLimit && rateLimit.Failure.Code == LlmFailureCodes.RateLimit)
+                if (error is LlmException { Failure.Code: LlmFailureCodes.RateLimit or LlmFailureCodes.Server or LlmFailureCodes.Transport or LlmFailureCodes.InvalidResponse } retryable
+                    && transientAttempts < policy.UploadMaxRetries)
                 {
-                    var waitMs = Math.Max(rateLimit.Failure.ProviderRetryAfterMs ?? 0L, policy.UploadRetryDelayMs);
-                    if (waitMs >= retryUntilMs - _nowMs())
+                    var waitMs = Math.Max(retryable.Failure.ProviderRetryAfterMs ?? 0L, policy.UploadRetryDelayMs);
+                    if (policy.UploadTimeoutMs > 0 && waitMs >= retryUntilMs - _nowMs())
                         throw;
+                    transientAttempts += 1;
                     await Task.Delay(TimeSpan.FromMilliseconds(waitMs), token).ConfigureAwait(false);
                     continue;
                 }
                 throw;
-            }
-            finally
-            {
-                shared.OnUploadTimeout = null;
             }
 
             if (remote.Bytes != bytes.Length)
@@ -432,43 +490,41 @@ public sealed class ProviderFileStore
         }
     }
 
-    private async Task<bool> ReserveQuotaSlotAsync(
+    private async Task<QuotaReservation> ReserveQuotaSlotAsync(
         string scope,
         ProviderFileConnection connection,
         ProviderFilePolicy policy,
+        bool forceFresh,
         CancellationToken cancellationToken)
     {
-        Task<int>? previous;
-        var completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        QuotaRecoveryState state;
         lock (_stateGate)
         {
-            _quotaRecoveries.TryGetValue(scope, out var state);
-            previous = state?.InflightTask;
-            _quotaRecoveries[scope] = new QuotaRecoveryState { InflightTask = completion.Task };
+            if (!_quotaRecoveries.TryGetValue(scope, out state!))
+            {
+                state = new QuotaRecoveryState();
+                _quotaRecoveries[scope] = state;
+            }
         }
 
-        var available = 0;
+        await state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            available = previous is null ? 0 : await previous.ConfigureAwait(false);
-            cancellationToken.ThrowIfCancellationRequested();
-            if (available > 0)
+            if (!forceFresh && state.AvailableSlots > 0)
             {
-                available -= 1;
-                return true;
+                state.AvailableSlots -= 1;
+                return QuotaReservation.CachedSlot;
             }
+            state.AvailableSlots = 0;
             var deleted = await ReclaimOldestOwnedAsync(connection, policy, policy.QuotaCleanupBatch, cancellationToken).ConfigureAwait(false);
-            available = Math.Max(0, deleted - 1);
-            return deleted > 0;
+            if (deleted <= 0)
+                return QuotaReservation.None;
+            state.AvailableSlots = deleted - 1;
+            return QuotaReservation.FreshReclaim;
         }
         finally
         {
-            completion.TrySetResult(available);
-            lock (_stateGate)
-            {
-                if (_quotaRecoveries.TryGetValue(scope, out var current) && ReferenceEquals(current.InflightTask, completion.Task))
-                    _quotaRecoveries.Remove(scope);
-            }
+            state.Gate.Release();
         }
     }
 

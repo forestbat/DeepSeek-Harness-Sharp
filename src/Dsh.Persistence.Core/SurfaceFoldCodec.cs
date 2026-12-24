@@ -69,7 +69,8 @@ internal static class SurfaceFoldCodec
             fold.RequestContext,
             fold.ToolHistory,
             fold.ToolHistoryLastSeq,
-            fold.OffloadedImages);
+            fold.OffloadedImages,
+            OffloadTracked: true);
         return JsonSerializer.SerializeToUtf8Bytes(meta, DshCoreJsonContext.Default.SurfaceFoldMeta);
     }
 

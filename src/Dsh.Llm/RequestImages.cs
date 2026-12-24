@@ -20,18 +20,6 @@ public static class OffloadedImages
 {
     private const int DigestPrefixLength = 8;
 
-    public static bool HasAnyImage(IReadOnlyList<ContentBlock> blocks)
-    {
-        foreach (var block in blocks)
-        {
-            if (block is ImageBlock)
-                return true;
-            if (block is ToolResultBlock result && HasAnyImage(result.Content))
-                return true;
-        }
-        return false;
-    }
-
     public static IEnumerable<ImageBlock> EnumerateImages(IReadOnlyList<ContentBlock> blocks)
     {
         foreach (var block in blocks)

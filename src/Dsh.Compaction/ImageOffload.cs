@@ -69,7 +69,7 @@ public sealed class CompactionImageOffload : Service, IDisposable
             {
                 return next();
             }
-            if (!ImageOffload.OffloadOldestImages(payload.Agent.Session, payload.Agent.Session.SurfaceManager.Nodes, offloadCount))
+            if (!ImageOffload.OffloadOldestImages(payload.Agent.Session, payload.Agent.Session.TakeSurfaceSnapshot().Nodes, offloadCount))
                 return next();
             return new ValueTask<object?>(new RequestErrorAction.Retry());
         }, new EventOptions { Global = true });

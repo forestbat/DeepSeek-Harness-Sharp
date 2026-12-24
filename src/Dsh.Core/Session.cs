@@ -259,7 +259,7 @@ public sealed class Session
             {
                 return null;
             }
-            var (nodes, foldedThrough, generation, offloadedImages) = _surfaceManager.TakeFoldSnapshot();
+            var (nodes, foldedThrough, generation, offloadedImages, offloadTracked) = _surfaceManager.TakeFoldSnapshot();
             var folded = foldedThrough + 1;
             if (folded <= 0 || folded < total)
                 return null;
@@ -273,7 +273,8 @@ public sealed class Session
                 Volatile.Read(ref _contextFold),
                 canSaveToolHistory ? _toolHistoryFold.Snapshot() : null,
                 canSaveToolHistory ? _toolHistoryFold.LastEventSeq : null,
-                offloadedImages)
+                offloadedImages,
+                OffloadTracked: offloadTracked)
             {
                 MetaCache = new(_metaCache),
             };
@@ -836,7 +837,7 @@ public sealed class Session
     }
 
     public Message? DeriveEventMessage(SessionEvent sessionEvent)
-        => Surface.DeriveEventMessage(sessionEvent, _surfaceManager.OffloadedIndexesFor(sessionEvent.Seq));
+        => Surface.DeriveEventMessage(sessionEvent, _surfaceManager.OffloadedIndexesFor(sessionEvent));
 
     public IReadOnlyList<Message> DeriveMessages()
     {

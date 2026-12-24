@@ -30,6 +30,7 @@ public abstract record ResolvedRetryPolicy
         LlmFailureCodes.RateLimit,
         LlmFailureCodes.Server,
         LlmFailureCodes.Timeout,
+        LlmFailureCodes.FilesApiSkipped,
         LlmFailureCodes.Transport,
         LlmFailureCodes.StreamClosed,
         LlmFailureCodes.IncompleteStream,

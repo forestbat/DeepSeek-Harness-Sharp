@@ -6,9 +6,9 @@ namespace Dsh.Llm.DeepSeek;
 public static class MessagesApi
 {
     public const string PublicBaseUrl = "https://api.deepseek.com/anthropic";
-    public const string AnthropicVersion = "2023-06-01";
+    public const string AnthropicVersion = ProviderFilesClient.AnthropicVersion;
     public const string ToolChangesBeta = "mid-conversation-tool-changes-2026-07-01";
-    public const string FilesBeta = "files-api-2025-04-14";
+    public const string FilesBeta = ProviderFilesClient.AnthropicFilesBeta;
 
     private const string OfficialHost = "api.deepseek.com";
 
@@ -25,10 +25,7 @@ public static class MessagesApi
         return new UriBuilder(uri) { Path = "/anthropic" }.Uri.AbsoluteUri.TrimEnd('/');
     }
 
-    /** Append /v1 unless the configured root already ends with an explicit version path. */
-    public static string Root(string baseUrl) => Endpoint.VersionedRoot(baseUrl);
-
-    public static string MessagesUrl(string baseUrl) => $"{Root(baseUrl)}/messages";
+    public static string MessagesUrl(string baseUrl) => $"{Endpoint.VersionedRoot(baseUrl)}/messages";
 
     public static string ListingUrl(string baseUrl)
         => Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)

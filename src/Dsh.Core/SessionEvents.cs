@@ -241,7 +241,10 @@ public static class SessionEventTypes
     };
 }
 
-public sealed record ImageOffloadTarget(long Seq, IReadOnlyList<int> ImageIndexes);
+public sealed record ImageOffloadTarget(
+    long Seq,
+    IReadOnlyList<int> ImageIndexes,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? SourceSeq = null);
 
 public sealed record ImageOffloadPayload(IReadOnlyList<ImageOffloadTarget> Targets) : SessionEventPayload
 {

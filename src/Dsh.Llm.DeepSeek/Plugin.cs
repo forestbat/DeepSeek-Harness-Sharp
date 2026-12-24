@@ -109,7 +109,10 @@ internal sealed class DeepSeekAdapterFactory(string homeRoot, Context ctx, DeepS
     public LlmAdapter Create(ResolvedLlmProvider provider)
     {
         var baseUrl = MessagesApi.NormalizeBaseUrl(provider.BaseUrl);
-        var http = new HttpClient(OutboundProxy.FromContext(ctx).CreateHandler(allowAutoRedirect: false));
+        var http = new HttpClient(OutboundProxy.FromContext(ctx).CreateHandler(allowAutoRedirect: false))
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
         var credential = CredentialResolver(provider, baseUrl);
         var extensions = ctx.Get<DeepSeekRequestExtensionRegistry>(DeepSeekRequestExtensionRegistry.ServiceName, false);
         var logger = ctx.LoggerFor("llm-deepseek");
@@ -138,7 +141,6 @@ internal sealed class DeepSeekAdapterFactory(string homeRoot, Context ctx, DeepS
             LogWarning = message => logger.Warn("%s", message),
             HttpClient = http,
             FileStore = _fileStore,
-            ResolveAttachmentPath = attachment => ctx.Get<IAttachmentStore>("attachments", false)?.TryResolveReadPath(attachment.AttachmentId),
         });
     }
 

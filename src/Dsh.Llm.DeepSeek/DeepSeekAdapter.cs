@@ -40,7 +40,6 @@ public sealed class DeepSeekAdapterOptions
     public Action<string>? LogWarning { get; init; }
     public HttpClient? HttpClient { get; init; }
     public ProviderFileStore? FileStore { get; init; }
-    public Func<ImageAttachmentRef, string?>? ResolveAttachmentPath { get; init; }
 }
 
 /**
@@ -77,7 +76,10 @@ public sealed class DeepSeekAdapter : LlmAdapter
     {
         ProviderInfo = new LlmProviderInfo(providerId, "DeepSeek");
         _config = config;
-        _http = config.HttpClient ?? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }, disposeHandler: true);
+        _http = config.HttpClient ?? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }, disposeHandler: true)
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
         _fileStore = config.FileStore ?? new ProviderFileStore(ProviderUploadIndex.CreateInMemory());
     }
 
@@ -204,11 +206,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
         DeepSeekConnectionOptions connection,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var preparedImages = DeepSeekImages.Prepare(
-            options,
-            connection,
-            InputModalitiesOf(connection, options.Model),
-            _config.ResolveAttachmentPath);
+        var preparedImages = DeepSeekImages.Prepare(options, connection, InputModalitiesOf(connection, options.Model));
 
         var credential = await _config.ResolveCredential(connection, cancellationToken).ConfigureAwait(false);
         using var watchdog = new IdleWatchdog(cancellationToken, connection.StreamIdleTimeoutMs);
@@ -216,7 +214,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
         IAsyncEnumerator<StreamChunk> iterator;
         try
         {
-            iterator = Request(preparedImages, watchdog.Token, connection, credential, watchdog.Pulse)
+            iterator = Request(preparedImages, watchdog, cancellationToken, connection, credential)
                 .GetAsyncEnumerator(watchdog.Token);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -284,11 +282,14 @@ public sealed class DeepSeekAdapter : LlmAdapter
 
     private async IAsyncEnumerable<StreamChunk> Request(
         DeepSeekPreparedImages preparedImages,
-        [EnumeratorCancellation] CancellationToken cancellationToken,
+        IdleWatchdog watchdog,
+        CancellationToken callerToken,
         DeepSeekConnectionOptions connection,
         LlmCredential credential,
-        Action onActivity)
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        var requestToken = watchdog.Token;
+        Action onActivity = watchdog.Pulse;
         var options = preparedImages.Options;
         var configured = connection.DeclaredModels.FirstOrDefault(entry => entry.Id == options.Model);
         var listed = connection.Listing.Find(options.Model);
@@ -320,17 +321,19 @@ public sealed class DeepSeekAdapter : LlmAdapter
             _fileStore,
             fileConnection,
             connection.FilePolicy,
-            cancellationToken,
+            requestToken,
             onActivity);
 
         var inline = false;
         while (true)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            requestToken.ThrowIfCancellationRequested();
             requestFiles.BeginAttempt();
             Dictionary<string, string>? fileIds = null;
             if (!inline && preparedImages.RetainedRefs.Count > 0)
             {
+                if (connection.FilePolicy.UploadTimeoutMs > 0)
+                    watchdog.Suspend();
                 try
                 {
                     fileIds = await requestFiles.ResolveAllAsync(
@@ -340,10 +343,16 @@ public sealed class DeepSeekAdapter : LlmAdapter
                 }
                 catch (FileResolutionException error)
                 {
+                    if (error.InnerException is OperationCanceledException && callerToken.IsCancellationRequested)
+                        throw error.InnerException;
                     if (ShouldRetryFilesInsteadOfOffload(error.InnerException, effectiveOptions, connection))
                         throw UnwrapFileResolutionFailure(error.InnerException, connection);
                     inline = true;
                     continue;
+                }
+                finally
+                {
+                    watchdog.Pulse();
                 }
             }
             if (inline && preparedImages.RetainedRefs.Count > 0)
@@ -360,7 +369,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
                 (attachment, fileId, location) => requestFiles.Record(attachment, fileId, location));
 
             var (payload, acceptAsync) = await PreparePayloadWithExtensionsAsync(
-                body, connection.RequestBody, hostname, effectiveOptions, cancellationToken).ConfigureAwait(false);
+                body, connection.RequestBody, hostname, effectiveOptions, requestToken).ConfigureAwait(false);
 
             using var request = new HttpRequestMessage(HttpMethod.Post, messagesUrl);
             var identity = connection.ClientIdentity ?? AppIdentity.Default;
@@ -389,12 +398,12 @@ public sealed class DeepSeekAdapter : LlmAdapter
             HttpResponseMessage response;
             try
             {
-                response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestToken)
                     .ConfigureAwait(false);
             }
             catch (Exception error) when (error is not LlmException)
             {
-                if (cancellationToken.IsCancellationRequested)
+                if (requestToken.IsCancellationRequested)
                     throw;
                 throw new LlmException(new LlmFailure(
                     $"DeepSeek API request to {connection.BaseUrl} failed: {error.Message}",
@@ -405,12 +414,11 @@ public sealed class DeepSeekAdapter : LlmAdapter
             {
                 if (!response.IsSuccessStatusCode)
                 {
-                    var rawResponse = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                    var detail = WireTranslate.ExtractDetail(rawResponse);
-                    if (await requestFiles.TryPrepareStaleRetryAsync(detail, cancellationToken).ConfigureAwait(false))
+                    var rawResponse = await response.Content.ReadAsStringAsync(requestToken).ConfigureAwait(false);
+                    var (failure, detail) = BuildHttpFailure(response, rawResponse, credential);
+                    if (await requestFiles.TryPrepareStaleRetryAsync(detail, requestToken).ConfigureAwait(false))
                         continue;
 
-                    var failure = BuildHttpFailure(response, rawResponse, credential);
                     var message = requestFiles.FormatImageErrorMessage((int)response.StatusCode, failure.Message, detail);
                     throw new LlmException(
                         failure with { Message = message },
@@ -428,11 +436,11 @@ public sealed class DeepSeekAdapter : LlmAdapter
                 }
 
                 onActivity();
-                var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+                var stream = await response.Content.ReadAsStreamAsync(requestToken).ConfigureAwait(false);
                 await foreach (var chunk in WireTranslate.Translate(
-                    SseParser.Parse(stream, onActivity, cancellationToken),
+                    SseParser.Parse(stream, onActivity, requestToken),
                     options.Model,
-                    cancellationToken).ConfigureAwait(false))
+                    requestToken).ConfigureAwait(false))
                 {
                     yield return chunk;
                 }
@@ -548,20 +556,20 @@ public sealed class DeepSeekAdapter : LlmAdapter
         return buffer.WrittenMemory;
     }
 
-    private LlmFailure BuildHttpFailure(HttpResponseMessage response, string rawResponse, LlmCredential credential)
+    private (LlmFailure Failure, string Detail) BuildHttpFailure(HttpResponseMessage response, string rawResponse, LlmCredential credential)
     {
         var status = (int)response.StatusCode;
-        var failure = WireTranslate.BuildError(rawResponse, status, response.Headers);
+        var (failure, detail) = WireTranslate.BuildErrorWithDetail(rawResponse, status, response.Headers);
         if (status is 401 or 403 && credential.Scheme == LlmCredentialScheme.DshAuthToken)
         {
             _config.RejectCredential?.Invoke(credential);
-            return failure with
+            failure = failure with
             {
                 Message = $"{failure.Message}（DeepSeek 账号登录态已失效，请重新登录）",
                 Code = LlmFailureCodes.AccountTokenInvalid,
             };
         }
-        return failure;
+        return (failure, detail);
     }
 
     private static bool ShouldRetryFilesInsteadOfOffload(
@@ -569,16 +577,12 @@ public sealed class DeepSeekAdapter : LlmAdapter
         GenerateOptions options,
         DeepSeekConnectionOptions connection)
     {
+        if (inner is LlmException { Failure.Code: LlmFailureCodes.InvalidRequest })
+            return true;
         if (DeepSeekImages.FitsInlineBudget(options, connection))
             return false;
-        return inner is OperationCanceledException
-            or LlmException
-            {
-                Failure.Code: LlmFailureCodes.Timeout
-                    or LlmFailureCodes.FilesApiSkipped
-                    or LlmFailureCodes.RateLimit
-                    or LlmFailureCodes.Transport,
-            };
+        // Over-inline-budget requests must surface transient, invalid, I/O, or auth failures instead of permanently offloading user images.
+        return inner is not ProviderFilesException { Failure.Code: LlmFailureCodes.FilesApi };
     }
 
     private static LlmException UnwrapFileResolutionFailure(Exception? inner, DeepSeekConnectionOptions connection)
@@ -588,6 +592,9 @@ public sealed class DeepSeekAdapter : LlmAdapter
             OperationCanceledException canceled => new LlmException(
                 new LlmFailure($"Files API upload timed out after {connection.FilePolicy.UploadTimeoutMs}ms.", LlmFailureCodes.Timeout),
                 canceled),
+            IOException io => new LlmException(
+                new LlmFailure($"Files API upload index I/O failed: {io.Message}", LlmFailureCodes.Transport),
+                io),
             _ => new LlmException(
                 new LlmFailure($"Files API upload failed: {inner?.Message ?? "unknown error"}", LlmFailureCodes.FilesApi),
                 inner),
@@ -605,9 +612,11 @@ public sealed class DeepSeekAdapter : LlmAdapter
 
     private sealed class IdleWatchdog : IDisposable
     {
+        private readonly Lock _gate = new();
         private readonly CancellationTokenSource _source;
         private readonly Timer _timer;
         private readonly long _timeoutMs;
+        private bool _disposed;
 
         public IdleWatchdog(CancellationToken upstream, long timeoutMs)
         {
@@ -615,8 +624,13 @@ public sealed class DeepSeekAdapter : LlmAdapter
             _timeoutMs = timeoutMs;
             _timer = new Timer(_ =>
             {
-                TimedOut = true;
-                _source.Cancel();
+                lock (_gate)
+                {
+                    if (_disposed)
+                        return;
+                    TimedOut = true;
+                    _source.Cancel();
+                }
             }, null, timeoutMs, Timeout.Infinite);
         }
 
@@ -624,12 +638,34 @@ public sealed class DeepSeekAdapter : LlmAdapter
 
         public bool TimedOut { get; private set; }
 
-        public void Pulse() => _timer.Change(_timeoutMs, Timeout.Infinite);
+        public void Suspend()
+        {
+            lock (_gate)
+            {
+                if (!_disposed)
+                    _timer.Change(Timeout.Infinite, Timeout.Infinite);
+            }
+        }
+
+        public void Pulse()
+        {
+            lock (_gate)
+            {
+                if (!_disposed)
+                    _timer.Change(_timeoutMs, Timeout.Infinite);
+            }
+        }
 
         public void Dispose()
         {
-            _timer.Dispose();
-            _source.Dispose();
+            lock (_gate)
+            {
+                if (_disposed)
+                    return;
+                _disposed = true;
+                _timer.Dispose();
+                _source.Dispose();
+            }
         }
     }
 }

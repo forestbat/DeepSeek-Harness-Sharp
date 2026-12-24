@@ -21,7 +21,6 @@ public sealed record ProviderFileObject(
 
 public sealed record ProviderFilePage(
     IReadOnlyList<ProviderFileObject> Data,
-    string? FirstId,
     string? LastId,
     bool HasMore);
 
@@ -72,8 +71,6 @@ public sealed class ProviderFilesClient : IDisposable
     public const string DefaultOpenAiPurpose = "user_data";
     public const string AnthropicVersion = "2023-06-01";
     public const string AnthropicFilesBeta = "files-api-2025-04-14";
-    public const long MaxImageUploadBytes = 64L * 1024 * 1024;
-    public const long MaxUploadBytes = 128L * 1024 * 1024;
     public const int MinExpirySeconds = 3_600;
     public const int MaxExpirySeconds = 2_592_000;
 
@@ -83,12 +80,10 @@ public sealed class ProviderFilesClient : IDisposable
 
     public string RootUrl { get; }
 
-    public FilesApiSpec Spec => _options.Spec;
-
     public ProviderFilesClient(ProviderFilesClientOptions options)
     {
         _options = options;
-        RootUrl = VersionedRoot(options.BaseUrl);
+        RootUrl = Endpoint.VersionedRoot(options.BaseUrl);
         if (options.HttpClient is { } provided)
         {
             _http = provided;
@@ -96,7 +91,10 @@ public sealed class ProviderFilesClient : IDisposable
         }
         else
         {
-            _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+            _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+            {
+                Timeout = Timeout.InfiniteTimeSpan,
+            };
             _ownsHttpClient = true;
         }
     }
@@ -107,9 +105,6 @@ public sealed class ProviderFilesClient : IDisposable
             _http.Dispose();
     }
 
-    public static string VersionedRoot(string baseUrl)
-        => Endpoint.VersionedRoot(baseUrl);
-
     public async Task<ProviderFileObject> UploadAsync(
         ReadOnlyMemory<byte> data,
         string mediaType,
@@ -117,8 +112,6 @@ public sealed class ProviderFilesClient : IDisposable
         int? expiresAfterSeconds,
         CancellationToken cancellationToken = default)
     {
-        if (data.Length > MaxUploadBytes)
-            throw new LlmException(new LlmFailure("Files API upload exceeds 128 MiB.", LlmFailureCodes.InvalidRequest));
         if (expiresAfterSeconds is { } expiry && (expiry < MinExpirySeconds || expiry > MaxExpirySeconds))
         {
             throw new LlmException(new LlmFailure(
@@ -177,13 +170,12 @@ public sealed class ProviderFilesClient : IDisposable
         if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("data", out var dataProp) || dataProp.ValueKind != JsonValueKind.Array)
             throw InvalidResponse("list");
 
-        var firstId = OptionalString(root, "first_id", "list");
         var lastId = OptionalString(root, "last_id", "list");
         var hasMore = ReadHasMore(root);
         var items = new List<ProviderFileObject>(dataProp.GetArrayLength());
         foreach (var item in dataProp.EnumerateArray())
             items.Add(ParseFileObject(item, "list"));
-        return new ProviderFilePage(items, firstId, lastId, hasMore);
+        return new ProviderFilePage(items, lastId, hasMore);
     }
 
     public async Task DeleteAsync(string fileId, CancellationToken cancellationToken = default)
@@ -240,7 +232,7 @@ public sealed class ProviderFilesClient : IDisposable
         HttpResponseMessage response;
         try
         {
-            response = await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -262,11 +254,11 @@ public sealed class ProviderFilesClient : IDisposable
             return response;
 
         var rawBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        var (message, detail) = ParseProviderError(rawBody);
+        var parsed = ProviderJsonError.Parse(rawBody);
         var errorHeaders = response.Headers;
         var status = (int)response.StatusCode;
         response.Dispose();
-        throw new ProviderFilesException(message ?? $"Files API error (HTTP {status})", status, detail, errorHeaders);
+        throw new ProviderFilesException(parsed.Message ?? $"Files API error (HTTP {status})", status, parsed.Detail, errorHeaders);
     }
 
     private ProviderFileObject ParseFileObject(JsonElement element, string operation)
@@ -369,37 +361,6 @@ public sealed class ProviderFilesClient : IDisposable
         }
     }
 
-    private static (string? Message, string Detail) ParseProviderError(string rawBody)
-    {
-        if (string.IsNullOrWhiteSpace(rawBody))
-            return (null, "");
-        try
-        {
-            using var document = JsonDocument.Parse(rawBody);
-            if (document.RootElement.ValueKind != JsonValueKind.Object
-                || !document.RootElement.TryGetProperty("error", out var error)
-                || error.ValueKind != JsonValueKind.Object)
-            {
-                return (null, "");
-            }
-            var message = error.TryGetProperty("message", out var msgProp) && msgProp.ValueKind == JsonValueKind.String
-                ? msgProp.GetString()
-                : null;
-            var code = error.TryGetProperty("code", out var codeProp) && codeProp.ValueKind == JsonValueKind.String
-                ? codeProp.GetString()
-                : null;
-            var type = error.TryGetProperty("type", out var typeProp) && typeProp.ValueKind == JsonValueKind.String
-                ? typeProp.GetString()
-                : null;
-            var detail = string.Join(' ', new[] { code, type, message }.Where(part => !string.IsNullOrEmpty(part)));
-            return (message, detail);
-        }
-        catch (JsonException)
-        {
-            return (null, "");
-        }
-    }
-
     private static LlmException InvalidResponse(string operation)
         => new(new LlmFailure($"Files API returned an invalid {operation} response.", LlmFailureCodes.InvalidResponse));
 
@@ -421,4 +382,38 @@ public sealed class ProviderFilesClient : IDisposable
 
     private static string SanitizeHeaderFilename(string filename)
         => filename.Replace("\"", "", StringComparison.Ordinal).Replace("\r", "", StringComparison.Ordinal).Replace("\n", "", StringComparison.Ordinal);
+}
+
+/** Shared parser for Anthropic/OpenAI-style JSON error envelopes (`error.{message,type,code}`). */
+public static class ProviderJsonError
+{
+    public static (string? Message, string? ErrorType, string? ErrorCode, string Detail) Parse(string rawBody)
+    {
+        if (string.IsNullOrWhiteSpace(rawBody))
+            return (null, null, null, "");
+        try
+        {
+            using var document = JsonDocument.Parse(rawBody);
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("error", out var error)
+                || error.ValueKind != JsonValueKind.Object)
+            {
+                return (null, null, null, "");
+            }
+            var message = OptionalString(error, "message");
+            var code = OptionalString(error, "code");
+            var type = OptionalString(error, "type");
+            var detail = string.Join(' ', new[] { type, code, message }.Where(static part => !string.IsNullOrEmpty(part)));
+            return (message, type, code, detail);
+        }
+        catch (JsonException)
+        {
+            return (null, null, null, "");
+        }
+    }
+
+    private static string? OptionalString(JsonElement obj, string name)
+        => obj.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString()
+            : null;
 }

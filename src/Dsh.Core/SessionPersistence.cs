@@ -232,7 +232,8 @@ public sealed record SurfaceFoldSnapshot(
     RequestContextPayload? RequestContext = null,
     ToolHistory? ToolHistory = null,
     long? ToolHistoryLastSeq = null,
-    IReadOnlyList<ImageOffloadTarget>? OffloadedImages = null)
+    IReadOnlyList<ImageOffloadTarget>? OffloadedImages = null,
+    bool OffloadTracked = true)
 {
     /** 快照只对"日志没变短、事件没变少"的日志有效。 */
     public bool Fits(long logLength, long totalEvents)
@@ -257,7 +258,9 @@ public sealed record SurfaceFoldSnapshot(
             return null;
         var keepToolHistory = ToolHistory is not null
             && (totalEvents >= TotalEvents || (ToolHistoryLastSeq is { } lastSeq && lastSeq < totalEvents));
-        var offloaded = OffloadedImages?.Where(target => target.Seq < totalEvents).ToList();
+        var offloaded = OffloadedImages?.Where(target =>
+            target.Seq < totalEvents
+            && (target.SourceSeq is { } sourceSeq ? sourceSeq < totalEvents : totalEvents >= TotalEvents)).ToList();
         return this with
         {
             Nodes = nodes,
@@ -300,7 +303,8 @@ internal sealed class SurfaceFoldMetaCache
             fold.RequestContext,
             CloneHistory(fold.ToolHistory),
             fold.ToolHistoryLastSeq,
-            CloneOffloaded(fold.OffloadedImages));
+            CloneOffloaded(fold.OffloadedImages),
+            OffloadTracked: true);
         var encoded = JsonSerializer.SerializeToUtf8Bytes(snapshot, DshCoreJsonContext.Default.SurfaceFoldMeta);
         lock (_gate)
             _cached = (snapshot, encoded);
@@ -309,6 +313,7 @@ internal sealed class SurfaceFoldMetaCache
 
     private static bool Matches(SurfaceFoldMeta c, SurfaceFoldSnapshot f)
         => c.ToolHistoryLastSeq == f.ToolHistoryLastSeq
+            && c.OffloadTracked == f.OffloadTracked
             && Equals(c.RequestContext, f.RequestContext)
             && HeaderMatches(c.RequestHeader, f.RequestHeader)
             && HistoryMatches(c.ToolHistory, f.ToolHistory)
@@ -347,7 +352,7 @@ internal sealed class SurfaceFoldMetaCache
         for (var i = 0; i < a.Count; i++)
         {
             var (oa, ob) = (a[i], b[i]);
-            if (oa.Seq != ob.Seq || oa.ImageIndexes.Count != ob.ImageIndexes.Count) return false;
+            if (oa.Seq != ob.Seq || oa.SourceSeq != ob.SourceSeq || oa.ImageIndexes.Count != ob.ImageIndexes.Count) return false;
             for (var k = 0; k < oa.ImageIndexes.Count; k++)
             {
                 if (oa.ImageIndexes[k] != ob.ImageIndexes[k]) return false;
@@ -385,7 +390,7 @@ internal sealed class SurfaceFoldMetaCache
         if (items is null) return null;
         var clone = new ImageOffloadTarget[items.Count];
         for (var i = 0; i < clone.Length; i++)
-            clone[i] = new(items[i].Seq, [.. items[i].ImageIndexes]);
+            clone[i] = new(items[i].Seq, [.. items[i].ImageIndexes], items[i].SourceSeq);
         return clone;
     }
 }
@@ -396,7 +401,8 @@ public sealed record SurfaceFoldMeta(
     RequestContextPayload? RequestContext,
     ToolHistory? ToolHistory = null,
     long? ToolHistoryLastSeq = null,
-    IReadOnlyList<ImageOffloadTarget>? OffloadedImages = null);
+    IReadOnlyList<ImageOffloadTarget>? OffloadedImages = null,
+    bool OffloadTracked = false);
 
 public static class SessionPersistenceMetadata
 {

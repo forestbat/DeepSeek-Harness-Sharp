@@ -198,44 +198,21 @@ public static class WireTranslate
     }
 
     public static LlmFailure BuildError(string rawJson, int? status, HttpResponseHeaders? headers)
-    {
-        WireErrorBody? providerError = null;
-        var message = $"DeepSeek Messages request failed ({status?.ToString() ?? "stream error"})";
-        try
-        {
-            providerError = JsonSerializer.Deserialize<WireError>(rawJson, DeepSeekJson.Options)?.Error;
-            if (!string.IsNullOrEmpty(providerError?.Message))
-                message = providerError.Message;
-        }
-        catch (JsonException)
-        {
-            // HTTP status remains authoritative when gateway JSON is malformed.
-        }
+        => BuildErrorWithDetail(rawJson, status, headers).Failure;
 
-        var errorType = providerError?.Type ?? "";
-        var detail = string.Join(' ', new[] { errorType, providerError?.Code, providerError?.Message }
-            .Where(part => !string.IsNullOrEmpty(part)));
-        var code = ResolveFailureCode(status, errorType, detail);
+    public static (LlmFailure Failure, string Detail) BuildErrorWithDetail(string rawJson, int? status, HttpResponseHeaders? headers)
+    {
+        var parsed = ProviderJsonError.Parse(rawJson);
+        var message = !string.IsNullOrEmpty(parsed.Message)
+            ? parsed.Message
+            : $"DeepSeek Messages request failed ({status?.ToString() ?? "stream error"})";
+        var errorType = parsed.ErrorType ?? "";
+        var code = ResolveFailureCode(status, errorType, parsed.Detail);
         var delay = headers is not null && headers.TryGetValues("retry-after", out var values)
             ? RetryAfterHeader.ParseMs(values.FirstOrDefault(), DateTimeOffset.UtcNow)
             : null;
         var requestId = ExtractRequestId(headers);
-        return new LlmFailure(message, code, status, delay, requestId);
-    }
-
-    public static string ExtractDetail(string rawJson)
-    {
-        try
-        {
-            var err = JsonSerializer.Deserialize<WireError>(rawJson, DeepSeekJson.Options)?.Error;
-            if (err is null)
-                return "";
-            return string.Join(' ', new[] { err.Code, err.Type, err.Message }.Where(part => !string.IsNullOrEmpty(part)));
-        }
-        catch (JsonException)
-        {
-            return "";
-        }
+        return (new LlmFailure(message, code, status, delay, requestId), parsed.Detail);
     }
 
     private static string ResolveFailureCode(int? status, string errorType, string detail)

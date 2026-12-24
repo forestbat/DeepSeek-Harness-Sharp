@@ -80,13 +80,16 @@ public sealed class DeepSeekModelListing
 
     public async Task RefreshAsync(CancellationToken cancellationToken)
     {
-        var credential = await _resolveCredential(cancellationToken).ConfigureAwait(false);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(100));
+        var token = timeout.Token;
+        var credential = await _resolveCredential(token).ConfigureAwait(false);
         using var request = new HttpRequestMessage(HttpMethod.Get, _listingUrl);
         credential.Apply(request);
         request.Headers.TryAddWithoutValidation("user-agent", _userAgent);
-        using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        using var response = await _http.SendAsync(request, token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
-        var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var json = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
         var entries = Parse(json);
         foreach (var entry in entries)
             _byId[entry.Id] = entry;

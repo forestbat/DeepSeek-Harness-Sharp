@@ -49,17 +49,6 @@ public static class WireSerialize
         }
     }
 
-    public static (IReadOnlyList<WireMessage> Messages, string? HistorySystem) SerializeMessagesWithSystem(
-        GenerateOptions options,
-        bool inHistory = true,
-        Action<string>? onReplayDegrade = null,
-        IReadOnlyDictionary<string, string>? fileIds = null,
-        Action<ImageAttachmentRef, string, ImageWireLocation>? onFileImage = null)
-    {
-        var (messages, historySystem, _) = SerializeMessagesCore(options, inHistory, onReplayDegrade, fileIds, onFileImage);
-        return (messages, historySystem);
-    }
-
     private static (IReadOnlyList<WireMessage> Messages, string? HistorySystem, bool HasToolChanges) SerializeMessagesCore(
         GenerateOptions options,
         bool inHistory,
@@ -71,6 +60,9 @@ public static class WireSerialize
         var systemParts = new List<string>();
         var systemUpdates = new List<WireMessage>();
         var hasToolChanges = false;
+        var trackedFileNodes = onFileImage is null
+            ? null
+            : new Dictionary<JsonNode, (ImageAttachmentRef Attachment, string FileId)>(ReferenceEqualityComparer.Instance);
 
         void FlushSystemUpdates()
         {
@@ -132,16 +124,7 @@ public static class WireSerialize
                 continue;
             }
 
-            var messageNumber = messages.Count + 1;
-            var imageCounter = 0;
-            Action<ImageAttachmentRef, string>? trackImage = onFileImage is null
-                ? null
-                : (attachment, fileId) =>
-                {
-                    imageCounter += 1;
-                    onFileImage(attachment, fileId, new ImageWireLocation(messageNumber, imageCounter));
-                };
-            var userContent = SerializeUserTurnBlocks(options, message.Content, fileIds, trackImage);
+            var userContent = SerializeUserTurnBlocks(options, message.Content, fileIds, trackedFileNodes);
             if (userContent.Count == 0)
                 continue;
             AppendMerged(messages, "user", userContent);
@@ -149,8 +132,40 @@ public static class WireSerialize
 
         FlushSystemUpdates();
         ReorderUserToolResults(messages);
+        if (trackedFileNodes is { Count: > 0 } && onFileImage is not null)
+            EmitWireImageLocations(messages, trackedFileNodes, onFileImage);
         var historySystem = systemParts.Count == 0 ? null : string.Join("\n\n", systemParts);
         return (messages, historySystem, hasToolChanges);
+    }
+
+    private static void EmitWireImageLocations(
+        IReadOnlyList<WireMessage> messages,
+        Dictionary<JsonNode, (ImageAttachmentRef Attachment, string FileId)> trackedFileNodes,
+        Action<ImageAttachmentRef, string, ImageWireLocation> onFileImage)
+    {
+        for (var messageIndex = 0; messageIndex < messages.Count; messageIndex++)
+            _ = ScanWireNodes(messages[messageIndex].Content, messageIndex + 1, 0);
+
+        int ScanWireNodes(JsonArray nodes, int messageNumber, int imageCounter)
+        {
+            foreach (var node in nodes)
+            {
+                if (node is not JsonObject obj)
+                    continue;
+                var type = obj["type"]?.GetValue<string>();
+                if (type == "image")
+                {
+                    imageCounter += 1;
+                    if (trackedFileNodes.TryGetValue(obj, out var entry))
+                        onFileImage(entry.Attachment, entry.FileId, new ImageWireLocation(messageNumber, imageCounter));
+                }
+                else if (type == "tool_result" && obj["content"] is JsonArray inner)
+                {
+                    imageCounter = ScanWireNodes(inner, messageNumber, imageCounter);
+                }
+            }
+            return imageCounter;
+        }
     }
 
     public static IReadOnlyList<WireMessage> SerializeMessages(GenerateOptions options)
@@ -283,7 +298,7 @@ public static class WireSerialize
         GenerateOptions options,
         IReadOnlyList<ContentBlock> blocks,
         IReadOnlyDictionary<string, string>? fileIds,
-        Action<ImageAttachmentRef, string>? trackImage)
+        Dictionary<JsonNode, (ImageAttachmentRef Attachment, string FileId)>? trackedFileNodes)
     {
         var content = new JsonArray();
         foreach (var block in blocks)
@@ -291,7 +306,7 @@ public static class WireSerialize
             if (block is ToolResultBlock result)
             {
                 var inner = new JsonArray();
-                AppendUserBlocks(inner, options, result.Content, fileIds, trackImage);
+                AppendUserBlocks(inner, options, result.Content, fileIds, trackedFileNodes);
                 var obj = new JsonObject
                 {
                     ["type"] = "tool_result",
@@ -303,7 +318,7 @@ public static class WireSerialize
                 content.Add(obj);
                 continue;
             }
-            AppendUserBlock(content, options, block, fileIds, trackImage);
+            AppendUserBlock(content, options, block, fileIds, trackedFileNodes);
         }
         return content;
     }
@@ -313,10 +328,10 @@ public static class WireSerialize
         GenerateOptions options,
         IReadOnlyList<ContentBlock> blocks,
         IReadOnlyDictionary<string, string>? fileIds,
-        Action<ImageAttachmentRef, string>? trackImage)
+        Dictionary<JsonNode, (ImageAttachmentRef Attachment, string FileId)>? trackedFileNodes)
     {
         foreach (var block in blocks)
-            AppendUserBlock(target, options, block, fileIds, trackImage);
+            AppendUserBlock(target, options, block, fileIds, trackedFileNodes);
     }
 
     private static void AppendUserBlock(
@@ -324,7 +339,7 @@ public static class WireSerialize
         GenerateOptions options,
         ContentBlock block,
         IReadOnlyDictionary<string, string>? fileIds,
-        Action<ImageAttachmentRef, string>? trackImage)
+        Dictionary<JsonNode, (ImageAttachmentRef Attachment, string FileId)>? trackedFileNodes)
     {
         switch (block)
         {
@@ -335,12 +350,8 @@ public static class WireSerialize
             case ReasoningBlock:
             case ToolCallBlock:
                 break;
-            case ImageBlock { Offloaded: true } offloaded:
-                target.Add(new JsonObject { ["type"] = "text", ["text"] = OffloadedImages.OmittedText(offloaded.Attachment) });
-                break;
             case ImageBlock image when fileIds is not null && fileIds.TryGetValue(image.Attachment.AttachmentId, out var fileId):
-                trackImage?.Invoke(image.Attachment, fileId);
-                target.Add(new JsonObject
+                var imageObj = new JsonObject
                 {
                     ["type"] = "image",
                     ["source"] = new JsonObject
@@ -348,7 +359,9 @@ public static class WireSerialize
                         ["type"] = "file",
                         ["file_id"] = fileId,
                     },
-                });
+                };
+                trackedFileNodes?.Add(imageObj, (image.Attachment, fileId));
+                target.Add(imageObj);
                 break;
             case ImageBlock image:
                 var data = Convert.ToBase64String(AttachmentResolution.Resolve(options, image.Attachment).Span);

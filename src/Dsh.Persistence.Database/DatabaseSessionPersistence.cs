@@ -809,11 +809,17 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                 try
                 {
                     var nodes = SurfaceFoldCodec.DecodeAll(statement.Bytes(2) ?? []);
-                    // 尾部信息(request/header 与 request/context 的折叠值)随检查点一起存: 尾窗里常常没有这两条,
-                    // 没有它们就得从日志尾部往前扫一遍(单页 3~5s), 窗口化的收益会被吃掉。
-                    var meta = statement.Bytes(3) is { Length: > 0 } rawMeta
-                        ? SurfaceFoldCodec.DecodeMeta(rawMeta)
-                        : null;
+                    SurfaceFoldMeta? meta = null;
+                    if (statement.Bytes(3) is { Length: > 0 } rawMeta)
+                    {
+                        meta = SurfaceFoldCodec.DecodeMeta(rawMeta);
+                        if (meta is null)
+                        {
+                            Warn?.Invoke($"session \"{id}\": 折叠检查点元数据损坏，这次整份打开");
+                            snapshot = null;
+                            return;
+                        }
+                    }
                     var written = statement.Int(0);
                     snapshot = new SurfaceFoldSnapshot(
                         nodes,
@@ -824,7 +830,8 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                         meta?.RequestContext,
                         meta?.ToolHistory,
                         meta?.ToolHistoryLastSeq,
-                        meta?.OffloadedImages);
+                        meta?.OffloadedImages,
+                        OffloadTracked: meta?.OffloadTracked ?? false);
                 }
                 catch (FormatException)
                 {

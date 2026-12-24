@@ -59,7 +59,16 @@ public static class ImageAttachments
         };
     }
 
+    public static void EnsureWithinRequestLimit(long byteCount, string? label = null)
+    {
+        if (byteCount <= MaxBytes)
+            return;
+        var target = string.IsNullOrWhiteSpace(label) ? "Image" : $"Image \"{label}\"";
+        throw new LlmException(new LlmFailure(
+            $"{target} exceeds the {MaxBytes / (1024 * 1024)} MiB per-image limit.",
+            LlmFailureCodes.InvalidRequest));
     }
+}
 
 /** 请求期把 ImageBlock 的引用解析为真实字节; 缺字节时给出可读错误。 */
 public static class AttachmentResolution

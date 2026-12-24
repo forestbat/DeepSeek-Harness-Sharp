@@ -120,9 +120,18 @@ public sealed class ProviderUploadIndex
     }
 
     public static string NormalizeAttachmentDigest(string attachmentId)
-        => attachmentId.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
-            ? $"sha256:{attachmentId["sha256:".Length..].ToLowerInvariant()}"
-            : $"sha256:{attachmentId.ToLowerInvariant()}";
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(attachmentId);
+        var trimmed = attachmentId.Trim();
+        var raw = trimmed.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
+            ? trimmed["sha256:".Length..]
+            : trimmed;
+        if (raw.Length == 0 || raw.Any(char.IsWhiteSpace))
+            throw new ArgumentException("AttachmentId must not be empty or contain whitespace.", nameof(attachmentId));
+        return IsHex64IgnoreCase(raw)
+            ? $"sha256:{raw.ToLowerInvariant()}"
+            : $"sha256:{raw}";
+    }
 
     public async Task<ProviderUploadRecord?> GetAsync(
         string scope,
@@ -160,7 +169,21 @@ public sealed class ProviderUploadIndex
             }
             if (!state.Loaded || info.LastWriteTimeUtc.Ticks != state.LastWriteUtcTicks || info.Length != state.Length)
             {
-                var text = await File.ReadAllTextAsync(IndexPath, cancellationToken).ConfigureAwait(false);
+                var dir = System.IO.Path.GetDirectoryName(IndexPath);
+                if (dir is null || !Directory.Exists(dir))
+                {
+                    state.Clear();
+                    return null;
+                }
+                EnsurePrivateDirectory(dir);
+                await using var lockStream = await AcquireFileLockAsync($"{IndexPath}.lock", cancellationToken).ConfigureAwait(false);
+                info.Refresh();
+                if (!info.Exists)
+                {
+                    state.Clear();
+                    return null;
+                }
+                var text = await ReadAllTextSharedAsync(IndexPath, cancellationToken).ConfigureAwait(false);
                 var loaded = ParseIndex(text);
                 state.SetSnapshot(info.LastWriteTimeUtc.Ticks, info.Length, loaded);
             }
@@ -179,6 +202,8 @@ public sealed class ProviderUploadIndex
         long refreshMarginMs,
         CancellationToken cancellationToken = default)
     {
+        if (!IsValidRecord(candidate))
+            throw new ArgumentException("Invalid upload record.", nameof(candidate));
         return await WithLockAsync(records =>
         {
             var existing = records.FirstOrDefault(record =>
@@ -263,7 +288,7 @@ public sealed class ProviderUploadIndex
             EnsurePrivateDirectory(System.IO.Path.GetDirectoryName(IndexPath)!);
             await using var lockStream = await AcquireFileLockAsync($"{IndexPath}.lock", cancellationToken).ConfigureAwait(false);
             var existing = File.Exists(IndexPath)
-                ? ParseIndex(await File.ReadAllTextAsync(IndexPath, cancellationToken).ConfigureAwait(false))
+                ? ParseIndex(await ReadAllTextSharedAsync(IndexPath, cancellationToken).ConfigureAwait(false))
                 : [];
             var (result, changed, updated) = update(existing);
             if (changed)
@@ -298,6 +323,13 @@ public sealed class ProviderUploadIndex
         }
     }
 
+    private static async Task<string> ReadAllTextSharedAsync(string path, CancellationToken cancellationToken)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     private static async Task SaveFileAsync(
         string path,
         IReadOnlyList<ProviderUploadRecord> records,
@@ -305,10 +337,26 @@ public sealed class ProviderUploadIndex
     {
         var temp = $"{path}.{Guid.NewGuid():N}.tmp";
         var bytes = SerializeIndex(records);
-        await File.WriteAllBytesAsync(temp, bytes, cancellationToken).ConfigureAwait(false);
-        if (!OperatingSystem.IsWindows())
-            File.SetUnixFileMode(temp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        File.Move(temp, path, overwrite: true);
+        try
+        {
+            await File.WriteAllBytesAsync(temp, bytes, cancellationToken).ConfigureAwait(false);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(temp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            File.Move(temp, path, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(temp))
+                    File.Delete(temp);
+            }
+            catch
+            {
+                // Ignore temp cleanup failure; the primary exception is already propagating.
+            }
+            throw;
+        }
     }
 
     private static void EnsurePrivateDirectory(string directory)
@@ -368,7 +416,7 @@ public sealed class ProviderUploadIndex
             {
                 var record = ParseRecord(item);
                 if (record is null || !keys.Add($"{record.Scope}\0{record.VariantId}"))
-                    return [];
+                    continue;
                 records.Add(record);
             }
             return records;
@@ -383,18 +431,28 @@ public sealed class ProviderUploadIndex
     {
         if (item.ValueKind != JsonValueKind.Object)
             return null;
-        if (!TryGetString(item, "scope", out var scope) || !IsHex64(scope)
-            || !TryGetString(item, "attachmentId", out var attachmentId) || !IsPrefixedHex64(attachmentId)
-            || !TryGetString(item, "variantId", out var variantId) || !IsPrefixedHex64(variantId)
-            || !TryGetString(item, "fileId", out var fileId) || fileId.Length == 0
+        if (!TryGetString(item, "scope", out var scope)
+            || !TryGetString(item, "attachmentId", out var attachmentId)
+            || !TryGetString(item, "variantId", out var variantId)
+            || !TryGetString(item, "fileId", out var fileId)
             || !TryGetNonNegativeLong(item, "bytes", out var bytes)
             || !TryGetNonNegativeLong(item, "createdAt", out var createdAt)
             || !TryGetNonNegativeLong(item, "expiresAt", out var expiresAt))
         {
             return null;
         }
-        return new ProviderUploadRecord(scope, attachmentId, variantId, fileId, bytes, createdAt, expiresAt);
+        var record = new ProviderUploadRecord(scope, attachmentId, variantId, fileId, bytes, createdAt, expiresAt);
+        return IsValidRecord(record) ? record : null;
     }
+
+    private static bool IsValidRecord(ProviderUploadRecord record)
+        => IsHex64(record.Scope)
+            && IsValidAttachmentDigest(record.AttachmentId)
+            && IsPrefixedHex64(record.VariantId)
+            && record.FileId.Length > 0
+            && record.Bytes >= 0
+            && record.CreatedAtMs >= 0
+            && record.ExpiresAtMs >= 0;
 
     private static bool TryGetString(JsonElement element, string name, out string value)
     {
@@ -416,6 +474,14 @@ public sealed class ProviderUploadIndex
 
     private static bool IsHex64(string value)
         => value.Length == 64 && value.All(static ch => (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'));
+
+    private static bool IsHex64IgnoreCase(string value)
+        => value.Length == 64 && value.All(static ch => (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'));
+
+    private static bool IsValidAttachmentDigest(string value)
+        => value.StartsWith("sha256:", StringComparison.Ordinal)
+            && value.Length > "sha256:".Length
+            && !value["sha256:".Length..].Any(char.IsWhiteSpace);
 
     private static bool IsPrefixedHex64(string value)
         => value.StartsWith("sha256:", StringComparison.Ordinal) && IsHex64(value["sha256:".Length..]);
