@@ -81,11 +81,12 @@ public sealed class HarnessPluginManager : IDisposable
 
     public IReadOnlyList<string> PackageNames => GetSummarySnapshot().PackageNames;
 
+    internal Action? BeforeSnapshotCacheCommitTestHook { get; set; }
+
     /** Returns cached active plugin package identities (name and optional version) sorted deterministically. */
     public IReadOnlyList<(string Name, string? Version)> ActivePackageIdentities()
     {
-        const int maxCacheAttempts = 3;
-        for (var attempt = 0; attempt < maxCacheAttempts; attempt++)
+        while (true)
         {
             long versionBefore;
             lock (_stateGate)
@@ -96,6 +97,7 @@ public sealed class HarnessPluginManager : IDisposable
             }
 
             var computed = BuildActivePackageIdentities();
+            BeforeSnapshotCacheCommitTestHook?.Invoke();
 
             lock (_stateGate)
             {
@@ -108,7 +110,6 @@ public sealed class HarnessPluginManager : IDisposable
                 }
             }
         }
-        return BuildActivePackageIdentities();
     }
 
     private IReadOnlyList<(string Name, string? Version)> BuildActivePackageIdentities()
@@ -303,16 +304,12 @@ public sealed class HarnessPluginManager : IDisposable
 
     private SummarySnapshot GetSummarySnapshot()
     {
-        const int maxCacheAttempts = 3;
-        SummarySnapshot? fallback = null;
-        for (var attempt = 0; attempt < maxCacheAttempts; attempt++)
+        while (true)
         {
             var (coherent, candidate) = TryBuildSummarySnapshot();
-            fallback = candidate;
             if (coherent)
                 return candidate;
         }
-        return fallback!;
     }
 
     private (bool Coherent, SummarySnapshot Snapshot) TryBuildSummarySnapshot()
@@ -324,7 +321,8 @@ public sealed class HarnessPluginManager : IDisposable
         string[] leakedKeys;
         lock (_stateGate)
         {
-            _ = dynamic.SyncLocked(this);
+            if (!dynamic.SyncLocked(this))
+                return (false, default!);
             if (_cachedSummarySnapshot is { } cached)
                 return (true, cached);
             versionBefore = _pluginStateVersion;
@@ -339,6 +337,7 @@ public sealed class HarnessPluginManager : IDisposable
         }
 
         var computed = BuildSummarySnapshot(settings, installedKeys, leakedKeys, dynamic.FaultedNative);
+        BeforeSnapshotCacheCommitTestHook?.Invoke();
         if (!dynamic.Matches(this))
             return (false, computed);
 

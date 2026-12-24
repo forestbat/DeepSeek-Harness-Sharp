@@ -25,6 +25,16 @@ public sealed class PluginCommandTests
     public void MutationParser_RejectsInputThatWillNotChangePlugins(string input)
         => Assert.Null(PluginCommand.ParseMutationCommand(input));
 
+    [Theory]
+    [InlineData("/plugins ban_read sample", "ban_read", "sample")]
+    [InlineData("/plugins enable_read sample", "enable_read", "sample")]
+    [InlineData("/plugins ban_write sample", "ban_write", "sample")]
+    [InlineData("/plugins enable_write sample", "enable_write", "sample")]
+    [InlineData("/plugins ban_network sample", "ban_network", "sample")]
+    [InlineData("/plugins enable_network sample", "enable_network", "sample")]
+    public void MutationParser_RecognizesPermissionSubcommands(string input, string subcommand, string target)
+        => Assert.Equal(new PluginCommand.Mutation(subcommand, target), PluginCommand.ParseMutationCommand(input));
+
     [Fact]
     public async Task PluginsList_ShowsLoadFailureGroup_AndDoctorExplainsIt()
     {

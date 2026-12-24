@@ -39,7 +39,8 @@ public sealed partial class ChatWindow : IDisposable
     private readonly List<SubagentNode> _agentItems = [];
     private readonly MentionPluginCache _pluginCache = new();
     private IReadOnlyList<MentionSessionInfo>? _sessionInfos;
-    private bool _pluginInfosRefreshing;
+    private long _pluginInfosRefreshGeneration;
+    private long _activePluginInfosGeneration;
     private bool _pluginInfosInvalidated;
     private bool _disposed;
     private IReadOnlyList<string> _skillCandidates = [];
@@ -210,7 +211,7 @@ public sealed partial class ChatWindow : IDisposable
         // 会话持有者(本地运行时或宿主)报"子代理树变了": 清目录缓存并重画列表,
         // 于是别人开的子代理、跑完收尾的子代理都不必等用户按一次键才看得到。
         _sessions.SubagentsChanged += OnSubagentsChanged;
-        if (UsesHostPluginSource)
+        if (HostPluginSource is not null)
             TriggerPluginInfosRefresh();
     }
 
@@ -1263,13 +1264,17 @@ public sealed partial class ChatWindow : IDisposable
     internal void InvalidateSessionInfos()
         => _sessionInfos = null;
 
-    private bool UsesHostPluginSource
-        => _ctx.GetProp(Dsh.Workspace.WorkspaceHostProp.Name) is Dsh.Workspace.IWorkspaceHost
-            && _ctx.GetProp("hostBackendInProcess") is not true;
+    private Dsh.Workspace.IWorkspaceHost? HostPluginSource
+        => _ctx.GetProp("hostBackendInProcess") is not true
+            && _ctx.GetProp(Dsh.Workspace.WorkspaceHostProp.Name) is Dsh.Workspace.IWorkspaceHost host
+            && host.Supports(Dsh.RemoteHost.PluginsProtocol.Capability)
+            && host.Supports(Dsh.RemoteHost.SessionEditingProtocol.Capability)
+            ? host
+            : null;
 
     internal IReadOnlyList<MentionPluginInfo> CurrentPlugins()
     {
-        if (!UsesHostPluginSource)
+        if (HostPluginSource is null)
         {
             return _ctx.Get<HarnessPluginManager>("pluginManager", false) is { } manager
                 ? _pluginCache.GetOrRefresh(manager)
@@ -1286,7 +1291,7 @@ public sealed partial class ChatWindow : IDisposable
         lock (_gate)
         {
             _pluginCache.Invalidate();
-            if (!UsesHostPluginSource)
+            if (HostPluginSource is null)
                 return;
             _pluginInfosInvalidated = true;
             StartPluginInfosRefreshLocked();
@@ -1301,14 +1306,15 @@ public sealed partial class ChatWindow : IDisposable
 
     private void StartPluginInfosRefreshLocked()
     {
-        if (_disposed || _lifetime.IsCancellationRequested || _pluginInfosRefreshing)
+        if (_disposed || _lifetime.IsCancellationRequested || _activePluginInfosGeneration != 0)
             return;
-        _pluginInfosRefreshing = true;
         _pluginInfosInvalidated = false;
-        _pluginInfosRefresh = RefreshPluginInfosAsync();
+        var generation = ++_pluginInfosRefreshGeneration;
+        _activePluginInfosGeneration = generation;
+        _pluginInfosRefresh = RefreshPluginInfosAsync(generation);
     }
 
-    private async Task RefreshPluginInfosAsync()
+    private async Task RefreshPluginInfosAsync(long generation)
     {
         try
         {
@@ -1318,11 +1324,11 @@ public sealed partial class ChatWindow : IDisposable
                 Dsh.Workspace.IWorkspaceHost? host;
                 lock (_gate)
                 {
-                    if (_disposed || _lifetime.IsCancellationRequested)
+                    if (_disposed || _lifetime.IsCancellationRequested || generation != _activePluginInfosGeneration)
                         return;
                     epochBefore = _pluginCache.Read(enforceTtl: false).Epoch;
                     _pluginInfosInvalidated = false;
-                    host = _ctx.GetProp(Dsh.Workspace.WorkspaceHostProp.Name) as Dsh.Workspace.IWorkspaceHost;
+                    host = HostPluginSource;
                 }
                 try
                 {
@@ -1333,18 +1339,7 @@ public sealed partial class ChatWindow : IDisposable
                             var remote = await host.Plugins.ListPluginsAsync(_lifetime.Token).ConfigureAwait(false);
                             return [.. remote.Select(MentionPluginInfo.FromRemote)];
                         }, _lifetime.Token).ConfigureAwait(false);
-                    QueueAction(() =>
-                    {
-                        bool invalidated;
-                        lock (_gate)
-                            invalidated = _disposed || _lifetime.IsCancellationRequested || _pluginInfosInvalidated;
-                        if (_disposed || _lifetime.IsCancellationRequested)
-                            return;
-                        if (!invalidated)
-                            _pluginCache.Store(loaded, epoch: epochBefore);
-                        RefreshMentionMenusIfActive();
-                        Invalidate();
-                    });
+                    FinishPluginRefreshAttempt(generation, epochBefore, loaded, error: null);
                 }
                 catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
                 {
@@ -1352,26 +1347,12 @@ public sealed partial class ChatWindow : IDisposable
                 }
                 catch (Exception error)
                 {
-                    bool invalidated;
-                    lock (_gate)
-                        invalidated = _disposed || _lifetime.IsCancellationRequested || _pluginInfosInvalidated;
-                    if (!invalidated && _pluginCache.RecordFailure(epoch: epochBefore))
-                        _ctx.LoggerFor("tui").Warn($"failed to list plugins: {error.Message}");
-                    QueueAction(() =>
-                    {
-                        if (_disposed || _lifetime.IsCancellationRequested)
-                            return;
-                        RefreshMentionMenusIfActive();
-                        Invalidate();
-                    });
+                    FinishPluginRefreshAttempt(generation, epochBefore, loaded: null, error);
                 }
                 lock (_gate)
                 {
-                    if (_disposed || _lifetime.IsCancellationRequested || !_pluginInfosInvalidated)
-                    {
-                        _pluginInfosRefreshing = false;
+                    if (_disposed || _lifetime.IsCancellationRequested || generation != _activePluginInfosGeneration || !_pluginInfosInvalidated)
                         return;
-                    }
                 }
             }
         }
@@ -1386,15 +1367,37 @@ public sealed partial class ChatWindow : IDisposable
         {
             lock (_gate)
             {
-                if (_disposed || _lifetime.IsCancellationRequested || !_pluginInfosInvalidated)
-                    _pluginInfosRefreshing = false;
-                else
+                if (generation == _activePluginInfosGeneration)
                 {
-                    _pluginInfosInvalidated = false;
-                    _pluginInfosRefresh = RefreshPluginInfosAsync();
+                    _activePluginInfosGeneration = 0;
+                    if (_pluginInfosInvalidated && !_disposed && !_lifetime.IsCancellationRequested)
+                        StartPluginInfosRefreshLocked();
+                    else
+                        _pluginInfosRefresh = Task.CompletedTask;
                 }
             }
         }
+    }
+
+    private void FinishPluginRefreshAttempt(long generation, long epochBefore, IReadOnlyList<MentionPluginInfo>? loaded, Exception? error)
+    {
+        bool invalidated;
+        lock (_gate)
+            invalidated = _disposed || _lifetime.IsCancellationRequested || generation != _activePluginInfosGeneration || _pluginInfosInvalidated;
+        if (!invalidated)
+        {
+            if (error is null)
+                _pluginCache.Store(loaded!, epoch: epochBefore);
+            else if (_pluginCache.RecordFailure(epoch: epochBefore))
+                _ctx.LoggerFor("tui").Warn($"failed to list plugins: {error.Message}");
+        }
+        QueueAction(() =>
+        {
+            if (_disposed || _lifetime.IsCancellationRequested)
+                return;
+            RefreshMentionMenusIfActive();
+            Invalidate();
+        });
     }
 
     private void RefreshMentionMenusIfActive()
@@ -1550,9 +1553,7 @@ public sealed partial class ChatWindow : IDisposable
         {
             CommandResult? performed = null;
             var executedOnHost = false;
-            if (UsesHostPluginSource
-                && _ctx.GetProp(Dsh.Workspace.WorkspaceHostProp.Name) is Dsh.Workspace.IWorkspaceHost host
-                && host.Supports(Dsh.RemoteHost.SessionEditingProtocol.Capability)
+            if (HostPluginSource is { } host
                 && CommandsService.ParseCommand(text) is { Name: "plugins" })
             {
                 var remote = await PluginCommand.ExecuteWithLocalManagerSyncAsync(
@@ -1577,7 +1578,8 @@ public sealed partial class ChatWindow : IDisposable
                 }
                 performed = execution.Result;
             }
-            QueueAction(InvalidatePluginInfos);
+            if (PluginCommand.ParseMutationCommand(text) is not null)
+                QueueAction(InvalidatePluginInfos);
 
             // 命令结果按展示意图落地: Info 进结果浮层(单行进状态行), Silent 最多在状态行留一句。
             // 绝不写转录 —— 命令输出与对话消息混在一起, 用户分不清哪句是自己说过的。

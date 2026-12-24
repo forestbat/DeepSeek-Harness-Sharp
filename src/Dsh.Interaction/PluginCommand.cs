@@ -55,6 +55,7 @@ public static class PluginCommand
                 => new("remove", package, Force: tokens.Contains("--force", StringComparer.Ordinal)),
             "enable" or "disable" => new(tokens[0], tokens[1]),
             "reload" => new("reload", tokens[1], tokens.Length > 2 ? string.Join(' ', tokens.Skip(2)).Trim() : null),
+            BanRead or EnableRead or BanWrite or EnableWrite or BanNetwork or EnableNetwork => new(tokens[0], tokens[1]),
             _ => null,
         };
     }
@@ -103,18 +104,8 @@ public static class PluginCommand
                 }
                 if (ParseMutation(tokens) is { } mutation)
                     return ExecuteMutationAsync(manager, mutation);
-                switch (tokens[0])
-                {
-                    case BanRead or EnableRead when tokens.Length > 1:
-                        return RunAsync(manager.SetPermissionAsync(tokens[1], PluginPermission.Read, allowed: tokens[0] == EnableRead));
-                    case BanWrite or EnableWrite when tokens.Length > 1:
-                        return RunAsync(manager.SetPermissionAsync(tokens[1], PluginPermission.Write, allowed: tokens[0] == EnableWrite));
-                    case BanNetwork or EnableNetwork when tokens.Length > 1:
-                        return RunAsync(manager.SetPermissionAsync(tokens[1], PluginPermission.Network, allowed: tokens[0] == EnableNetwork));
-                    default:
-                        return Task.FromResult<CommandResult>(
-                            new CommandResult.Error($"usage: /plugins list | doctor | add <pkg|path> | {PackageOps}"));
-                }
+                return Task.FromResult<CommandResult>(
+                    new CommandResult.Error($"usage: /plugins list | doctor | add <pkg|path> | {PackageOps}"));
             },
         });
     }
@@ -127,6 +118,12 @@ public static class PluginCommand
             "disable" => manager.DisableAsync(mutation.Target),
             "enable" => manager.EnableAsync(mutation.Target),
             "reload" => manager.ReloadAsync(mutation.Target, mutation.ArtifactPath),
+            BanRead => manager.SetPermissionAsync(mutation.Target, PluginPermission.Read, allowed: false),
+            EnableRead => manager.SetPermissionAsync(mutation.Target, PluginPermission.Read, allowed: true),
+            BanWrite => manager.SetPermissionAsync(mutation.Target, PluginPermission.Write, allowed: false),
+            EnableWrite => manager.SetPermissionAsync(mutation.Target, PluginPermission.Write, allowed: true),
+            BanNetwork => manager.SetPermissionAsync(mutation.Target, PluginPermission.Network, allowed: false),
+            EnableNetwork => manager.SetPermissionAsync(mutation.Target, PluginPermission.Network, allowed: true),
             _ => throw new ArgumentOutOfRangeException(nameof(mutation)),
         });
 

@@ -316,7 +316,7 @@ public sealed class PluginMentionTests
 
         const string secretError = "FixtureActivationSecret=sk-secret-activation-999";
         const string failingPkg = "@acme/failing-plugin";
-        await using var failScope = await LightweightManagerScope.CreateAsync(
+        await using var failScope = await MentionTestScope.CreateLightweightAsync(
             "plugin-fail-recall",
             ct,
             (host, _) => host.Catalog.Register(PluginDescriptor.For(failingPkg, PluginForm.CompiledIn), () => new ThrowingActivationPlugin(secretError)),
@@ -393,7 +393,7 @@ public sealed class PluginMentionTests
     {
         var ct = TestContext.Current.CancellationToken;
         const string sandboxPkg = "@acme/sandbox-fault";
-        await using var sandboxScope = await LightweightManagerScope.CreateAsync(
+        await using var sandboxScope = await MentionTestScope.CreateLightweightAsync(
             "plugin-fault-sandbox",
             ct,
             (host, sandbox) =>
@@ -415,7 +415,7 @@ public sealed class PluginMentionTests
         Assert.DoesNotContain(sandboxScope.Manager.GetPluginSummaries(), item => item.Package == sandboxPkg && item.Description!.Contains("faulted [sandbox]", StringComparison.Ordinal));
 
         var native = new FaultingNativePlugin();
-        await using var nativeScope = await LightweightManagerScope.CreateAsync(
+        await using var nativeScope = await MentionTestScope.CreateLightweightAsync(
             "plugin-fault-native",
             ct,
             (host, _) => host.Catalog.Register(PluginDescriptor.For(native.Package, PluginForm.NativeLibrary), () => new NoopPlugin()),
@@ -475,10 +475,71 @@ public sealed class PluginMentionTests
     }
 
     [Fact]
+    public async Task HarnessPluginManager_SnapshotBuilders_RetryPastConcurrentVersionChangesUntilCoherent()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var natives = Enumerable.Range(1, 4).Select(i => new FaultingNativePlugin($"@acme/native-fault-{i}")).ToArray();
+        await using var scope = await MentionTestScope.CreateLightweightAsync(
+            "plugin-concurrent-coherent",
+            ct,
+            (host, _) =>
+            {
+                foreach (var item in natives)
+                    host.Catalog.Register(PluginDescriptor.For(item.Package, PluginForm.NativeLibrary), () => new NoopPlugin());
+            },
+            nativePlugins: natives);
+        var manager = scope.Manager;
+
+        // Clear initial cached identities and inject 4 consecutive native fault transitions at commit time (more than any fixed 3-retry cap).
+        _ = manager.ActivePackageIdentities();
+        var flips = 0;
+        manager.BeforeSnapshotCacheCommitTestHook = () =>
+        {
+            var step = Interlocked.Increment(ref flips);
+            if (step <= natives.Length)
+                natives[step - 1].RecordFault($"flip-{step}");
+        };
+        try
+        {
+            var summaries = manager.GetPluginSummaries();
+            Assert.Contains(summaries, item => item.Package == natives[^1].Package && item.Description!.Contains("faulted", StringComparison.Ordinal));
+            Assert.Equal(5, flips);
+            Assert.Same(summaries, manager.GetPluginSummaries());
+        }
+        finally
+        {
+            manager.BeforeSnapshotCacheCommitTestHook = null;
+        }
+
+        // Same coherent retry guarantee on ActivePackageIdentities() across >3 catalog version bumps.
+        flips = 0;
+        await using var identScope = await MentionTestScope.CreateAsync("plugin-ident-coherent", ct);
+        var identManager = identScope.Manager;
+        await identManager.DisableAsync(TodoPackage);
+        var toggleFlips = 0;
+        identManager.BeforeSnapshotCacheCommitTestHook = () =>
+        {
+            var step = Interlocked.Increment(ref toggleFlips);
+            if (step <= 4)
+                ((PluginCatalog)identScope.App.Ctx.GetProp("pluginCatalog")!).Register(PluginDescriptor.For($"@acme/flip-{step}", PluginForm.CompiledIn), () => new NoopPlugin());
+        };
+        try
+        {
+            var identities = identManager.ActivePackageIdentities();
+            Assert.Equal(5, toggleFlips);
+            Assert.Same(identities, identManager.ActivePackageIdentities());
+        }
+        finally
+        {
+            identManager.BeforeSnapshotCacheCommitTestHook = null;
+        }
+    }
+
+    [Fact]
     public async Task TuiChatWindow_UsesHostPluginState_InvalidatesPrefetchCleanly_AndHandlesFailures()
     {
         var ct = TestContext.Current.CancellationToken;
-        // 1. Composed TUI app with its own local pluginManager must prefer the connected WorkspaceHost and sync /plugins mutations to Host.
+        // 1. Composed TUI app with its own local pluginManager must prefer the connected WorkspaceHost and sync /plugins enable, disable, and permission mutations.
         await using var hostFixture = await HarnessHostFixture.CreateAsync("tui-host-plugins", ct);
         var hostManager = hostFixture.Environment.App.Ctx.Get<HarnessPluginManager>("pluginManager")!;
         await hostManager.DisableAsync(TodoPackage);
@@ -500,19 +561,25 @@ public sealed class PluginMentionTests
             ct);
         Assert.Contains("disabled", hostDisabledFrame);
 
-        // /plugins enable through TUI must mutate the Host manager and invalidate TUI mention cache.
-        hostBackedChat.InputPane.Input = "";
-        hostBackedChat.InputPane.Cursor = 0;
-        Type(hostBackedChat, $"/plugins enable {TodoPackage}");
-        hostBackedChat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
-        var enabledDeadline = DateTime.UtcNow.AddSeconds(10);
-        while (DateTime.UtcNow < enabledDeadline)
+        async Task RunTuiCommandAndWaitAsync(ChatWindow targetChat, string cmd, Func<Task<bool>> predicate)
         {
-            hostBackedChat.DrainUi();
-            if ((await hostClient.Plugins.ListPluginsAsync(ct)).Any(p => p.Package == TodoPackage && p.Enabled))
-                break;
-            await Task.Delay(20, ct);
+            targetChat.InputPane.Input = "";
+            targetChat.InputPane.Cursor = 0;
+            Type(targetChat, cmd);
+            targetChat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+            var cmdDeadline = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < cmdDeadline)
+            {
+                targetChat.DrainUi();
+                if (await predicate())
+                    break;
+                await Task.Delay(20, ct);
+            }
         }
+
+        // /plugins enable through TUI must mutate the Host manager and invalidate TUI mention cache.
+        await RunTuiCommandAndWaitAsync(hostBackedChat, $"/plugins enable {TodoPackage}",
+            async () => (await hostClient.Plugins.ListPluginsAsync(ct)).Any(p => p.Package == TodoPackage && p.Enabled));
         Assert.True(Assert.Single(await hostClient.Plugins.ListPluginsAsync(ct), p => p.Package == TodoPackage).Enabled);
         hostBackedChat.InputPane.Input = "";
         hostBackedChat.InputPane.Cursor = 0;
@@ -523,10 +590,54 @@ public sealed class PluginMentionTests
             ct);
         Assert.Contains("enabled", hostEnabledFrame);
 
-        // 2. Async prefetch non-blocking UI, mid-flight InvalidatePluginInfos re-run, bounded Dispose, and async failure settlement.
+        // /plugins ban_read, enable_read, and disable on a TUI sharing Home with Host must detach and synchronize local manager state via SynchronizeWithDiskAsync.
+        await using var sharedTuiScope = await MentionTestScope.CreateAsync("tui-shared-plugins", ct, isTui: true, sharedHome: hostFixture.Environment.App.Home);
+        sharedTuiScope.App.Ctx.SetOwn(WorkspaceHostProp.Name, hostClient);
+        using var sharedHostChat = new ChatWindow(sharedTuiScope.App.Ctx, remoteAgent, sharedTuiScope.Home, sessions: new RemoteTuiSessions(hostClient, sharedTuiScope.App.Ctx));
+
+        await RunTuiCommandAndWaitAsync(sharedHostChat, $"/plugins ban_read {TodoPackage}",
+            async () => (await hostClient.Plugins.ListPluginsAsync(ct)).Any(p => p.Package == TodoPackage && !p.ReadAllowed)
+                && sharedTuiScope.Manager.GetPluginSummaries().Any(p => p.Package == TodoPackage && p.Permissions?.Read == false));
+        Assert.False(HarnessSettings.Load(hostFixture.Environment.App.Home).Plugins.GetValueOrDefault(TodoPackage)?.Permissions?.Read ?? true);
+        Assert.False(Assert.Single(sharedTuiScope.Manager.GetPluginSummaries(), p => p.Package == TodoPackage).Permissions?.Read ?? true);
+
+        await RunTuiCommandAndWaitAsync(sharedHostChat, $"/plugins enable_read {TodoPackage}",
+            async () => (await hostClient.Plugins.ListPluginsAsync(ct)).Any(p => p.Package == TodoPackage && p.ReadAllowed)
+                && sharedTuiScope.Manager.GetPluginSummaries().Any(p => p.Package == TodoPackage && (p.Permissions?.Read ?? true)));
+        Assert.True(HarnessSettings.Load(hostFixture.Environment.App.Home).Plugins.GetValueOrDefault(TodoPackage)?.Permissions?.Read ?? true);
+        Assert.True(Assert.Single(sharedTuiScope.Manager.GetPluginSummaries(), p => p.Package == TodoPackage).Permissions?.Read ?? true);
+
+        await RunTuiCommandAndWaitAsync(sharedHostChat, $"/plugins disable {TodoPackage}",
+            async () => (await hostClient.Plugins.ListPluginsAsync(ct)).Any(p => p.Package == TodoPackage && !p.Enabled)
+                && sharedTuiScope.Manager.GetPluginSummaries().Any(p => p.Package == TodoPackage && !p.Enabled));
+        Assert.False(Assert.Single(sharedTuiScope.Manager.GetPluginSummaries(), p => p.Package == TodoPackage).Enabled);
+
+        // Non-plugin commands must not invalidate Host plugin mention cache, and missing SessionEditing capability must keep @ and /plugins aligned locally.
+        await using var limitedHost = await HarnessHostFixture.CreateAsync("tui-no-editing", ct, hiddenCapabilities: [SessionEditingProtocol.Capability]);
+        var limitedHostMgr = limitedHost.Environment.App.Ctx.Get<HarnessPluginManager>("pluginManager")!;
+        await limitedHostMgr.DisableAsync(TodoPackage);
+        await using var limitedTui = await MentionTestScope.CreateAsync("tui-limited-local", ct, isTui: true);
+        var limitedClient = await limitedHost.ConnectAsync("tui-limited-client", ct);
+        limitedTui.App.Ctx.SetOwn(WorkspaceHostProp.Name, limitedClient);
+        var limitedAgents = new RemoteTuiAgents(limitedClient, limitedTui.App.Ctx);
+        var limitedRemoteAgent = await limitedAgents.CreateAsync(limitedTui.Home.Root, new AgentOptions("test", "test-model"), ct);
+        await limitedRemoteAgent.WhenIdle();
+        using var limitedChat = new ChatWindow(limitedTui.App.Ctx, limitedRemoteAgent, limitedTui.Home, sessions: new RemoteTuiSessions(limitedClient, limitedTui.App.Ctx));
+        Assert.True(Assert.Single(limitedChat.CurrentPlugins(), p => p.Package == TodoPackage).Enabled);
+        Type(limitedChat, $"/plugins disable {TodoPackage}");
+        limitedChat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+        var localDisableDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < localDisableDeadline && Assert.Single(limitedChat.CurrentPlugins(), p => p.Package == TodoPackage).Enabled)
+        {
+            limitedChat.DrainUi();
+            await Task.Delay(20, ct);
+        }
+        Assert.False(Assert.Single(limitedChat.CurrentPlugins(), p => p.Package == TodoPackage).Enabled);
+
+        // 2. Async prefetch non-blocking UI, mid-flight InvalidatePluginInfos re-run, finally concurrency guard, non-mutating command skip, bounded Dispose, and cooldown settlement.
         await using var scope = await MentionTestScope.CreateAsync("tui-plugin-prefetch", ct);
         var gate = new TaskCompletionSource<IReadOnlyList<RemotePluginInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using (var chat = CreatePrefetchWindow(scope, await scope.CreateAgentAsync(ct), new DelayedPluginsWorkspaceHost(gate.Task)))
+        using (var chat = CreatePrefetchWindowWithCtx(scope, await scope.CreateAgentAsync(ct), new DelayedPluginsWorkspaceHost(gate.Task)).Chat)
         {
             var elapsed = System.Diagnostics.Stopwatch.StartNew();
             Type(chat, "@dsh-tool-todo");
@@ -541,22 +652,43 @@ public sealed class PluginMentionTests
         // Mid-flight invalidation during a failing fetch must re-fetch rather than storing stale/empty cache into the new epoch.
         var firstFetchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFailingFetch = new TaskCompletionSource<IReadOnlyList<RemotePluginInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondFetchGate = new TaskCompletionSource<IReadOnlyList<RemotePluginInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var sequencingHost = new SequencePluginsWorkspaceHost([
             _ =>
             {
                 firstFetchStarted.TrySetResult();
                 return releaseFailingFetch.Task;
             },
+            _ => secondFetchGate.Task,
             _ => Task.FromResult<IReadOnlyList<RemotePluginInfo>>([new RemotePluginInfo(TodoPackage, "active", Enabled: true, true, true, true, null)]),
         ]);
-        using (var seqChat = CreatePrefetchWindow(scope, await scope.CreateAgentAsync(ct), sequencingHost))
+        using (var seqChat = CreatePrefetchWindowWithCtx(scope, await scope.CreateAgentAsync(ct), sequencingHost).Chat)
         {
             await firstFetchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
             seqChat.InvalidatePluginInfos();
             releaseFailingFetch.TrySetException(new InvalidOperationException("transient error"));
+            // Wait briefly for step 2 to start, then call InvalidatePluginInfos + CurrentPlugins concurrently: must NOT launch a 3rd overlapping RPC while step 2 is active, and runs step 3 sequentially once step 2 settles.
+            var start2Deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < start2Deadline && sequencingHost.Calls < 2)
+                await Task.Delay(10, ct);
+            seqChat.InvalidatePluginInfos();
+            _ = seqChat.CurrentPlugins();
+            await Task.Delay(30, ct);
+            Assert.Equal(2, sequencingHost.Calls);
+            secondFetchGate.TrySetResult([new RemotePluginInfo(TodoPackage, "disabled", Enabled: false, true, true, true, null)]);
             Type(seqChat, "@dsh-tool-todo");
             var recovered = await WaitForFrameAsync(seqChat, f => f.Contains(TodoPackage, StringComparison.Ordinal) && f.Contains("enabled", StringComparison.Ordinal), ct);
             Assert.Contains("enabled", recovered);
+            Assert.Equal(3, sequencingHost.Calls);
+
+            // Non-plugin commands must not invalidate cached Host plugin list or emit extra ListPluginsAsync RPCs.
+            seqChat.InputPane.Input = "";
+            seqChat.InputPane.Cursor = 0;
+            Type(seqChat, "/help");
+            seqChat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+            await Task.Delay(50, ct);
+            seqChat.DrainUi();
+            Assert.Equal(3, sequencingHost.Calls);
         }
 
         // Bounded Dispose when host RPC ignores cancellation; the detached RPC task itself stays uncancelled externally.
@@ -574,16 +706,21 @@ public sealed class PluginMentionTests
         Assert.True(disposeWatch.Elapsed < TimeSpan.FromSeconds(6), $"Dispose blocked too long: {disposeWatch.Elapsed}");
         Assert.True(Assert.IsType<AskUserQuestionAnswer>(await askTask.WaitAsync(TimeSpan.FromSeconds(2), ct)).IsDismissed);
 
-        // Failure branch must settle and enter cooldown before Dispose without crashing or throwing.
+        // Failure branch must settle cooldown before returning empty list so repeated lookups stay at Calls == 1.
         var failingHost = new SequencePluginsWorkspaceHost([_ => Task.FromException<IReadOnlyList<RemotePluginInfo>>(new InvalidOperationException("remote down"))]);
-        using var failingChat = CreatePrefetchWindow(scope, await scope.CreateAgentAsync(ct), failingHost);
+        using var failingChat = CreatePrefetchWindowWithCtx(scope, await scope.CreateAgentAsync(ct), failingHost).Chat;
         var failDeadline = DateTime.UtcNow.AddSeconds(5);
         while (DateTime.UtcNow < failDeadline && failingHost.Calls == 0)
             await Task.Delay(10, ct);
         Type(failingChat, "@dsh");
-        failingChat.DrainUi();
-        Assert.Equal(1, failingHost.Calls);
+        for (var i = 0; i < 10; i++)
+        {
+            failingChat.DrainUi();
+            _ = failingChat.CurrentPlugins();
+            await Task.Delay(15, ct);
+        }
         Assert.Empty(failingChat.CurrentPlugins());
+        Assert.Equal(1, failingHost.Calls);
     }
 
     [Fact]
@@ -649,6 +786,60 @@ public sealed class PluginMentionTests
         finally
         {
             chat.Dispose();
+        }
+
+        // Offline remote machine capped at ReconnectMaxAttempts must NOT trigger RequestReconnect() or hang on @ mention, and must record cooldown.
+        var totalOfflineCalls = 0;
+        await using var offlineHost = await HarnessHostFixture.CreateAsync("rpm-off", ct, decorateBackend: inner => new FailingPluginsBackend(inner, () => Interlocked.Increment(ref totalOfflineCalls)) { ThrowOnList = false });
+        var offSessionId = SessionId.Create($"dsh-off-{Guid.NewGuid():N}");
+        var offHandle = await offlineHost.Environment.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!.Create(new CreateAgentOptions(offSessionId, offlineHost.Environment.App.Home.Root, new AgentOptions("test", "test-model")), ct);
+        await offHandle.Agent.WhenIdle();
+        await offlineHost.Environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(offHandle.Agent.Session);
+        var cappedOptions = FleetConnectionTests.TestOptions with
+        {
+            ClientName = "rpm-offline-gui",
+            InitialBackoff = TimeSpan.FromMilliseconds(15),
+            MaxBackoff = TimeSpan.FromMilliseconds(30),
+            ReconnectMaxAttempts = 1,
+            ReconnectProbeInterval = TimeSpan.Zero,
+        };
+        await using var cappedFleet = new FleetWorkspace(new FleetWorkspaceServices(
+            new MachineStore(localHost.Environment.App.Home), cappedOptions,
+            () => new FleetClient([MachineSpec.Local(localHost.Root), MachineSpec.Local(offlineHost.Root, "remote-off")], cappedOptions)));
+        var offChat = await HostChatSession.OpenAsync(cappedFleet, localHost.Environment.App.Home.Root, null, ct);
+        try
+        {
+            await offChat.SwitchToAsync("remote-off", offSessionId.Value, HostSessionKinds.Harness, ct);
+            await using var offVm = new MainViewModel(localHost.Environment.App, offChat);
+            await offlineHost.StopHostAsync();
+            var offWaitDeadline = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < offWaitDeadline && cappedFleet.Find("remote-off")!.State != MachineConnectionState.Offline)
+                await GuiTestEnvironment.PumpAsync(Task.Delay(20, ct));
+            Assert.Equal(MachineConnectionState.Offline, cappedFleet.Find("remote-off")!.State);
+
+            var callsBeforeOfflineMention = Volatile.Read(ref totalOfflineCalls);
+            offVm.Composer.Input = "@dsh";
+            offVm.Composer.CaretIndex = offVm.Composer.Input.Length;
+            await GuiTestEnvironment.WaitForAsync(offVm.Suggestions, () => offVm.Suggestions.Any(item => item.Label == $"@{offSessionId.Value}"));
+            Assert.Equal(MachineConnectionState.Offline, cappedFleet.Find("remote-off")!.State);
+
+            // Second keystroke keeps machine Offline; after restarting host within cooldown, cooldown still suppresses immediate ListPluginsAsync hammering.
+            offVm.Composer.Input = "@dsh-o";
+            offVm.Composer.CaretIndex = offVm.Composer.Input.Length;
+            await GuiTestEnvironment.PumpAsync(Task.Delay(120, ct));
+            Assert.Equal(MachineConnectionState.Offline, cappedFleet.Find("remote-off")!.State);
+
+            await offlineHost.StartHostAsync(ct);
+            cappedFleet.Find("remote-off")!.RequestReconnect();
+            _ = await cappedFleet.Find("remote-off")!.WaitConnectedAsync(ct);
+            offVm.Composer.Input = "@dsh-off";
+            offVm.Composer.CaretIndex = offVm.Composer.Input.Length;
+            await GuiTestEnvironment.PumpAsync(Task.Delay(120, ct));
+            Assert.Equal(callsBeforeOfflineMention, Volatile.Read(ref totalOfflineCalls));
+        }
+        finally
+        {
+            offChat.Dispose();
         }
     });
 
@@ -733,125 +924,48 @@ public sealed class PluginMentionTests
             new string([.. Enumerable.Range(0, grid.Width).Select(x => grid[x, y].Character)]).Replace("\0", "")));
     }
 
-    private sealed class MentionTestScope(string dir, HarnessHome home, HarnessApp app) : IAsyncDisposable
-    {
-        private readonly List<IDisposable> _disposables = [];
-        public HarnessHome Home { get; } = home;
-        public HarnessApp App { get; } = app;
-        public HarnessPluginManager Manager => App.Ctx.Get<HarnessPluginManager>("pluginManager")!;
-
-        public static async Task<MentionTestScope> CreateAsync(string prefix, CancellationToken ct, string? settingsYaml = null, bool isTui = false)
-        {
-            var dir = TempTree.CreateDirectory(prefix);
-            try
-            {
-                var home = HarnessHome.Resolve(dir);
-                await File.WriteAllTextAsync(home.SettingsFile, settingsYaml ?? GuiTestEnvironment.HomeSettings, ct);
-                return new(dir, home, await ConfigBoot.Compose(
-                    new HarnessOptions(
-                        home,
-                        Cwd: dir,
-                        PluginsDirectory: Path.Combine(dir, "plugins"),
-                        IsTui: isTui,
-                        OwnsSessions: !isTui,
-                        Client: isTui ? HarnessClientKinds.Tui : null),
-                    global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime));
-            }
-            catch { TempTree.Delete(dir); throw; }
-        }
-
-        public async Task<AgentLoopAgent> CreateAgentAsync(CancellationToken ct)
-        {
-            var handle = await App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!.Create(new CreateAgentOptions(SessionId.Create($"session-{Guid.NewGuid():N}"), dir, new AgentOptions("test", "test-model")), ct);
-            var agent = (AgentLoopAgent)handle.Agent;
-            _disposables.Add(handle.Dispose);
-            _disposables.Add(agent);
-            await agent.WhenIdle();
-            return agent;
-        }
-
-        public ValueTask DisposeAsync()
-        {
-            for (var i = _disposables.Count - 1; i >= 0; i--) _disposables[i].Dispose();
-            App.Dispose();
-            TempTree.Delete(dir);
-            return ValueTask.CompletedTask;
-        }
-    }
-
-    private sealed class DelayedPluginsWorkspaceHost(
-        Task<IReadOnlyList<RemotePluginInfo>> pending,
-        bool honorCancellation = true) : InMemoryWorkspaceHost, IWorkspacePlugins
-    {
-        public override IWorkspacePlugins Plugins => this;
-        public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken = default)
-            => honorCancellation ? pending.WaitAsync(cancellationToken) : pending;
-        public Task<string> SetPluginPermissionAsync(string package, string permission, bool allowed, CancellationToken cancellationToken = default) => Task.FromResult("ok");
-    }
-
-    private sealed class NoopPlugin : IDshPlugin
-    {
-        public string[] Inject => [];
-        public IDisposable Apply(Context ctx, object? config) => new DelegateDisposable(() => true);
-    }
-
-    private sealed class ThrowingActivationPlugin(string secretMessage) : IDshPlugin
-    {
-        public string[] Inject => [];
-        public IDisposable Apply(Context ctx, object? config) => throw new InvalidOperationException(secretMessage);
-    }
-
-    private sealed class FaultingNativePlugin : INativePlugin
-    {
-        public string Package => "@acme/native-fault";
-        public NativePluginState State { get; private set; } = NativePluginState.Active;
-        public string ConfigJson => "";
-        public void Configure(string configJson) { }
-        public void Activate(INativePluginHost host) { }
-        public void Deactivate() { }
-        public void RecordFault(string reason) => State = NativePluginState.Faulted;
-        public void Dispose() { }
-    }
-
-    private static ChatWindow CreatePrefetchWindow(MentionTestScope scope, IAgent agent, IWorkspaceHost host)
-        => CreatePrefetchWindowWithCtx(scope, agent, host).Chat;
-
-    private static (ChatWindow Chat, Context Ctx) CreatePrefetchWindowWithCtx(MentionTestScope scope, IAgent agent, IWorkspaceHost host)
-    {
-        var tuiCtx = new Context();
-        tuiCtx.Provide(AgentRegistry.ServiceName, scope.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
-        tuiCtx.Provide(ISessionPersistence.ServiceName, scope.App.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!);
-        tuiCtx.SetOwn(WorkspaceHostProp.Name, host);
-        return (new ChatWindow(tuiCtx, agent, scope.Home), tuiCtx);
-    }
-
-    private static async Task<string> WaitForFrameAsync(ChatWindow chat, Func<string, bool> predicate, CancellationToken ct)
-    {
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-        var frame = "";
-        while (DateTime.UtcNow < deadline)
-        {
-            chat.DrainUi();
-            frame = DrawFrame(chat);
-            if (predicate(frame))
-                return frame;
-            await Task.Delay(10, ct);
-        }
-        return frame;
-    }
-
-    private sealed class LightweightManagerScope(
-        string dir,
+    private sealed class MentionTestScope(
+        string? ownedDir,
+        HarnessHome home,
+        HarnessApp? app,
         HarnessPluginManager manager,
         PluginSandboxHost? sandbox,
         AgentRegistry? agents,
-        Action disposeAll) : IAsyncDisposable
+        Action? disposeLightweight) : IAsyncDisposable
     {
         private readonly List<IDisposable> _disposables = [];
+        public HarnessHome Home { get; } = home;
+        public HarnessApp App => app ?? throw new InvalidOperationException("Scope was created in lightweight mode without HarnessApp.");
         public HarnessPluginManager Manager { get; } = manager;
         public PluginSandboxHost? Sandbox { get; } = sandbox;
 
-        public static async Task<LightweightManagerScope> CreateAsync(
+        public static async Task<MentionTestScope> CreateAsync(string prefix, CancellationToken ct, string? settingsYaml = null, bool isTui = false, HarnessHome? sharedHome = null)
+        {
+            var createdDir = sharedHome is null ? TempTree.CreateDirectory(prefix) : null;
+            try
+            {
+                var home = sharedHome ?? HarnessHome.Resolve(createdDir!);
+                if (sharedHome is null)
+                    await File.WriteAllTextAsync(home.SettingsFile, settingsYaml ?? GuiTestEnvironment.HomeSettings, ct);
+                var app = await ConfigBoot.Compose(
+                    new HarnessOptions(
+                        home,
+                        Cwd: home.Root,
+                        PluginsDirectory: Path.Combine(home.Root, "plugins"),
+                        IsTui: isTui,
+                        OwnsSessions: !isTui,
+                        Client: isTui ? HarnessClientKinds.Tui : null),
+                    global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+                return new(createdDir, home, app, app.Ctx.Get<HarnessPluginManager>("pluginManager")!, null, app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!, null);
+            }
+            catch
+            {
+                if (createdDir is not null) TempTree.Delete(createdDir);
+                throw;
+            }
+        }
+
+        public static async Task<MentionTestScope> CreateLightweightAsync(
             string prefix,
             CancellationToken ct,
             Action<PluginHost, PluginSandboxHost?>? configure = null,
@@ -884,12 +998,11 @@ public sealed class PluginMentionTests
                 var composition = await Composition.StartAsync(ctx, []);
                 var manager = new HarnessPluginManager(host, composition, home, settings, [], nativePlugins ?? [], [], null, pluginsDir, sandbox);
                 ctx.Provide("pluginManager", manager);
-                return new(dir, manager, sandbox, agents, () =>
+                return new(dir, home, null, manager, sandbox, agents, () =>
                 {
                     manager.Dispose();
                     sandbox?.Dispose();
                     caps?.Dispose();
-                    TempTree.Delete(dir);
                 });
             }
             catch { TempTree.Delete(dir); throw; }
@@ -897,7 +1010,7 @@ public sealed class PluginMentionTests
 
         public async Task<AgentLoopAgent> CreateAgentAsync(CancellationToken ct)
         {
-            var handle = await agents!.Create(new CreateAgentOptions(SessionId.Create($"session-{Guid.NewGuid():N}"), dir, new AgentOptions("test", "test-model")), ct);
+            var handle = await agents!.Create(new CreateAgentOptions(SessionId.Create($"session-{Guid.NewGuid():N}"), Home.Root, new AgentOptions("test", "test-model")), ct);
             var agent = (AgentLoopAgent)handle.Agent;
             _disposables.Add(handle.Dispose);
             _disposables.Add(agent);
@@ -907,17 +1020,78 @@ public sealed class PluginMentionTests
 
         public ValueTask DisposeAsync()
         {
-            for (var i = _disposables.Count - 1; i >= 0; i--)
-                _disposables[i].Dispose();
-            disposeAll();
+            for (var i = _disposables.Count - 1; i >= 0; i--) _disposables[i].Dispose();
+            app?.Dispose();
+            disposeLightweight?.Invoke();
+            if (ownedDir is not null) TempTree.Delete(ownedDir);
             return ValueTask.CompletedTask;
         }
+    }
+
+    private sealed class DelayedPluginsWorkspaceHost(
+        Task<IReadOnlyList<RemotePluginInfo>> pending,
+        bool honorCancellation = true) : InMemoryWorkspaceHost, IWorkspacePlugins
+    {
+        public override bool Supports(string capability) => capability is PluginsProtocol.Capability or SessionEditingProtocol.Capability;
+        public override IWorkspacePlugins Plugins => this;
+        public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken = default)
+            => honorCancellation ? pending.WaitAsync(cancellationToken) : pending;
+        public Task<string> SetPluginPermissionAsync(string package, string permission, bool allowed, CancellationToken cancellationToken = default) => Task.FromResult("ok");
+    }
+
+    private sealed class NoopPlugin : IDshPlugin
+    {
+        public string[] Inject => [];
+        public IDisposable Apply(Context ctx, object? config) => new DelegateDisposable(() => true);
+    }
+
+    private sealed class ThrowingActivationPlugin(string secretMessage) : IDshPlugin
+    {
+        public string[] Inject => [];
+        public IDisposable Apply(Context ctx, object? config) => throw new InvalidOperationException(secretMessage);
+    }
+
+    private sealed class FaultingNativePlugin(string package = "@acme/native-fault") : INativePlugin
+    {
+        public string Package { get; } = package;
+        public NativePluginState State { get; private set; } = NativePluginState.Active;
+        public string ConfigJson => "";
+        public void Configure(string configJson) { }
+        public void Activate(INativePluginHost host) { }
+        public void Deactivate() { }
+        public void RecordFault(string reason) => State = NativePluginState.Faulted;
+        public void Dispose() { }
+    }
+
+    private static (ChatWindow Chat, Context Ctx) CreatePrefetchWindowWithCtx(MentionTestScope scope, IAgent agent, IWorkspaceHost host)
+    {
+        var tuiCtx = new Context();
+        tuiCtx.Provide(AgentRegistry.ServiceName, scope.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
+        tuiCtx.Provide(ISessionPersistence.ServiceName, scope.App.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!);
+        tuiCtx.SetOwn(WorkspaceHostProp.Name, host);
+        return (new ChatWindow(tuiCtx, agent, scope.Home), tuiCtx);
+    }
+
+    private static async Task<string> WaitForFrameAsync(ChatWindow chat, Func<string, bool> predicate, CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        var frame = "";
+        while (DateTime.UtcNow < deadline)
+        {
+            chat.DrainUi();
+            frame = DrawFrame(chat);
+            if (predicate(frame))
+                return frame;
+            await Task.Delay(10, ct);
+        }
+        return frame;
     }
 
     private sealed class SequencePluginsWorkspaceHost(IReadOnlyList<Func<CancellationToken, Task<IReadOnlyList<RemotePluginInfo>>>> steps)
         : InMemoryWorkspaceHost, IWorkspacePlugins
     {
         public int Calls { get; private set; }
+        public override bool Supports(string capability) => capability is PluginsProtocol.Capability or SessionEditingProtocol.Capability;
         public override IWorkspacePlugins Plugins => this;
         public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken = default)
         {
@@ -927,39 +1101,23 @@ public sealed class PluginMentionTests
         public Task<string> SetPluginPermissionAsync(string package, string permission, bool allowed, CancellationToken cancellationToken = default) => Task.FromResult("ok");
     }
 
-    private sealed class FailingPluginsBackend(IRemoteHostBackend inner) : IRemoteHostBackend, IRemotePluginsBackend
+    private sealed class FailingPluginsBackend(IRemoteHostBackend inner, Action? onList = null) : DelegatingRemoteHostBackend(inner), IRemotePluginsBackend
     {
         public bool ThrowOnList { get; set; } = true;
         public int ListCalls { get; private set; }
-        public HostPendingDecisions Pending => inner.Pending;
-        public HostSessionRegistry Sessions => inner.Sessions;
-        public IRemoteSessionBackend Session => inner.Session;
-        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken) => inner.InfoAsync(cancellationToken);
-        public IRemoteAgentBackend? Agent => inner.Agent;
-        public IRemotePtyBackend? Pty => inner.Pty;
-        public HostFileSystem? Files => inner.Files;
-        public HostGitService? Git => inner.Git;
-        public HostNotificationCenter? Notifications => inner.Notifications;
-        public IRemoteSessionEditingBackend? SessionEditing => inner.SessionEditing;
-        public IRemotePluginsBackend? Plugins => this;
-        public IRepairBackend? Repair => inner.Repair;
-        public IRemoteNetworkBackend? Network => inner.Network;
-        public IRemoteEditorBackend? Editor => inner.Editor;
-        public IRemotePaneBackend? Panes => inner.Panes;
-        public IRemoteShareBackend? Share => inner.Share;
-        public IRemoteSoftwareBackend? Software => inner.Software;
-        public IRemoteMeshBackend? Mesh => inner.Mesh;
+        public override IRemotePluginsBackend? Plugins => this;
         public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken)
         {
             ListCalls++;
+            onList?.Invoke();
             return ThrowOnList
                 ? throw new InvalidOperationException("plugins rpc offline")
-                : inner.Plugins!.ListPluginsAsync(cancellationToken);
+                : Inner.Plugins!.ListPluginsAsync(cancellationToken);
         }
         public Task<string> SetPluginPermissionAsync(string package, string permission, bool allowed, CancellationToken cancellationToken)
             => ThrowOnList
                 ? throw new InvalidOperationException("plugins rpc offline")
-                : inner.Plugins!.SetPluginPermissionAsync(package, permission, allowed, cancellationToken);
+                : Inner.Plugins!.SetPluginPermissionAsync(package, permission, allowed, cancellationToken);
     }
 
     private sealed class DelegateDisposable(Func<bool> unregister) : IDisposable { public void Dispose() => unregister(); }

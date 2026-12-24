@@ -113,3 +113,27 @@ internal sealed class HarnessHostFixture : IAsyncDisposable
         (_serving, _listener, _backend) = (null, null, null);
     }
 }
+
+internal abstract class DelegatingRemoteHostBackend(IRemoteHostBackend inner) : IRemoteHostBackend
+{
+    protected IRemoteHostBackend Inner { get; } = inner;
+
+    public virtual HostPendingDecisions Pending => Inner.Pending;
+    public virtual HostSessionRegistry Sessions => Inner.Sessions;
+    public virtual IRemoteSessionBackend Session => Inner.Session;
+    public virtual Task<HostInfo> InfoAsync(CancellationToken cancellationToken) => Inner.InfoAsync(cancellationToken);
+    public virtual IRemoteAgentBackend? Agent => Inner.Agent;
+    public virtual IRemotePtyBackend? Pty => Inner.Pty;
+    public virtual HostFileSystem? Files => Inner.Files;
+    public virtual HostGitService? Git => Inner.Git;
+    public virtual HostNotificationCenter? Notifications => Inner.Notifications;
+    public virtual IRemoteSessionEditingBackend? SessionEditing => Inner.SessionEditing;
+    public virtual IRemotePluginsBackend? Plugins => Inner.Plugins;
+    public virtual IRepairBackend? Repair => Inner.Repair;
+    public virtual IRemoteNetworkBackend? Network => Inner.Network;
+    public virtual IRemoteEditorBackend? Editor => Inner.Editor;
+    public virtual IRemotePaneBackend? Panes => Inner.Panes;
+    public virtual IRemoteShareBackend? Share => Inner.Share;
+    public virtual IRemoteSoftwareBackend? Software => Inner.Software;
+    public virtual IRemoteMeshBackend? Mesh => Inner.Mesh;
+}

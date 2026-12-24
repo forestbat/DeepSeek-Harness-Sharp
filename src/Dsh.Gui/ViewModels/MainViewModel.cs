@@ -3143,6 +3143,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private IReadOnlyList<MentionSessionInfo> CurrentMentionSessions()
         => [.. _catalog.Load(_chat.Machine).Select(node => new MentionSessionInfo(node.SessionId.Value, node.Title, null))];
 
+    private static readonly TimeSpan MentionRpcTimeout = TimeSpan.FromSeconds(2);
+
     private async Task<IReadOnlyList<MentionPluginInfo>> CurrentMentionPluginsAsync(CancellationToken cancellationToken)
     {
         var machine = _chat.Machine;
@@ -3158,14 +3160,30 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (!isLocal && coolingDown)
             return staleItems ?? [];
 
+        var connection = _chat.Fleet.Find(machine);
+        if (connection is not { State: MachineConnectionState.Connected })
+        {
+            if (!isLocal)
+            {
+                if (_mentionPluginCache.RecordFailure(machine, epochBefore))
+                    _ctx.LoggerFor("gui").Warn($"failed to list plugins on {machine}: machine is {connection?.State ?? MachineConnectionState.Offline}");
+                return staleItems ?? [];
+            }
+            var offlineLocal = await CurrentMentionPluginsFallbackAsync(manager, cancellationToken);
+            _mentionPluginCache.Store(offlineLocal, machine, managerVersion, epochBefore);
+            return offlineLocal;
+        }
+
         IReadOnlyList<MentionPluginInfo> loaded;
         try
         {
-            var client = await _chat.ClientAsync(cancellationToken);
-            var plugins = await client.Plugins.ListPluginsAsync(cancellationToken);
+            using var rpcTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            rpcTimeout.CancelAfter(MentionRpcTimeout);
+            var client = await _chat.ClientAsync(rpcTimeout.Token);
+            var plugins = await client.Plugins.ListPluginsAsync(rpcTimeout.Token);
             loaded = [.. plugins.Select(MentionPluginInfo.FromRemote)];
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
@@ -3229,10 +3247,28 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             IReadOnlyList<MentionCandidate> candidates;
             if (_chat.Machine != MachineSpec.LocalName)
             {
-                var client = await _chat.ClientAsync(cancellationToken);
-                var style = RemotePaths.StyleFor(_chat.Fleet.Find(_chat.Machine)?.Info?.Platform);
-                var remoteFiles = await RemoteMentions.ResolveFileCandidatesAsync(
-                    client.Files, token, _chat.Header.Cwd ?? "", style, cancellationToken);
+                IReadOnlyList<string> remoteFiles = [];
+                var remoteMachine = _chat.Fleet.Find(_chat.Machine);
+                if (remoteMachine is { State: MachineConnectionState.Connected })
+                {
+                    try
+                    {
+                        using var rpcTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        rpcTimeout.CancelAfter(MentionRpcTimeout);
+                        var client = await _chat.ClientAsync(rpcTimeout.Token);
+                        var style = RemotePaths.StyleFor(remoteMachine.Info?.Platform);
+                        remoteFiles = await RemoteMentions.ResolveFileCandidatesAsync(
+                            client.Files, token, _chat.Header.Cwd ?? "", style, rpcTimeout.Token);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception error)
+                    {
+                        _ctx.LoggerFor("gui").Warn($"failed to list remote files on {_chat.Machine}: {error.Message}");
+                    }
+                }
                 candidates = MentionResolver.CombineCandidateItems(
                     token,
                     sessions,
