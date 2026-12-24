@@ -10,6 +10,7 @@ using Dsh.Agent;
 [assembly: DshPlugin(Dsh.Web.Plugin.WebSearchStackOverflow)]
 [assembly: DshPlugin(Dsh.Web.Plugin.WebSearchBaidu)]
 [assembly: DshPlugin(Dsh.Web.Plugin.WebSearchGoogle)]
+[assembly: DshPlugin(Dsh.Web.Plugin.WebSearchKeenable)]
 [assembly: DshPlugin(Dsh.Web.Plugin.WebSearchBing)]
 [assembly: DshPlugin(Dsh.Web.Plugin.WebSearchDuckDuckGo)]
 [assembly: DshPlugin(Dsh.Web.Plugin.ToolWeb)]
@@ -26,6 +27,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
     internal const string WebSearchStackOverflow = "@deepseek-ai/dsh-web-search-stackoverflow";
     internal const string WebSearchBaidu = "@deepseek-ai/dsh-web-search-baidu";
     internal const string WebSearchGoogle = "@deepseek-ai/dsh-web-search-google";
+    internal const string WebSearchKeenable = "@deepseek-ai/dsh-web-search-keenable";
     internal const string WebSearchBing = "@deepseek-ai/dsh-web-search-bing";
     internal const string WebSearchDuckDuckGo = "@deepseek-ai/dsh-web-search-duckduckgo";
     internal const string ToolWeb = "@deepseek-ai/dsh-tool-web";
@@ -37,7 +39,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
         WebSearchDeepseek => [WebRuntime.ServiceName],
         WebSearchGitHub => [WebRuntime.ServiceName],
         WebSearchStackOverflow => [WebRuntime.ServiceName],
-        WebSearchBaidu or WebSearchGoogle or WebSearchBing or WebSearchDuckDuckGo => [WebRuntime.ServiceName],
+        WebSearchBaidu or WebSearchGoogle or WebSearchBing or WebSearchDuckDuckGo or WebSearchKeenable => [WebRuntime.ServiceName],
         ToolWeb => [ToolRuntime.ServiceName, SystemPrompt.ServiceName, WebRuntime.ServiceName],
         _ => throw new InvalidOperationException($"Unknown DSH package '{packageName}'."),
     };
@@ -51,6 +53,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
         WebSearchStackOverflow => Dsh.Web.WebSearchStackOverflow.Apply(ctx, config),
         WebSearchBaidu => WebSearchGeneral.Apply(ctx, "baidu", config),
         WebSearchGoogle => WebSearchGeneral.Apply(ctx, "google", config),
+        WebSearchKeenable => WebSearchGeneral.Apply(ctx, "keenable", config),
         WebSearchBing => WebSearchGeneral.Apply(ctx, "bing", config),
         WebSearchDuckDuckGo => WebSearchGeneral.Apply(ctx, "duckduckgo", config),
         ToolWeb => Dsh.Web.ToolWeb.Apply(ctx, config),

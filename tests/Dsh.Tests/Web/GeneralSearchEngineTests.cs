@@ -46,6 +46,27 @@ public sealed class GeneralSearchEngineTests
         Assert.Contains("2027-01-01", result.Limitations);
     }
 
+
+    [Fact]
+    public async Task Keenable_PostsDocumentedRequestAndMapsResults()
+    {
+        var handler = new ResponseHandler("""{"results":[{"title":"Keenable","url":"https://docs.keenable.ai/","snippet":"Semantic web search","published_at":"2026-10-16"}]}""");
+        var result = await new KeenableSearchProvider(TestKey, new HttpClient(handler)).Search(new WebSearchRequest("C# search", 150), TestContext.Current.CancellationToken);
+        Assert.Equal("keenable", result.Engine);
+        var source = Assert.Single(result.Sources);
+        Assert.Equal("https://docs.keenable.ai/", source.Url);
+        Assert.Equal("Semantic web search", source.Snippet);
+        Assert.Equal("2026-10-16", source.Date);
+        Assert.Equal(HttpMethod.Post, handler.Method);
+        Assert.Equal("api.keenable.ai", handler.Uri!.Host);
+        Assert.Equal("/v1/search", handler.Uri.AbsolutePath);
+        Assert.Equal($"Bearer {TestKey}", handler.Authorization);
+        using var payload = JsonDocument.Parse(handler.Body!);
+        Assert.Equal("C# search", payload.RootElement.GetProperty("query").GetString());
+        Assert.Equal(100, payload.RootElement.GetProperty("max_results").GetInt32());
+        Assert.True(payload.RootElement.GetProperty("disable_cards").GetBoolean());
+    }
+
     [Fact]
     public async Task Baidu_PostsDocumentedRequestAndMapsReferences()
     {
@@ -93,6 +114,7 @@ public sealed class GeneralSearchEngineTests
     [InlineData("duckduckgo", "<form id=\"challenge-form\">human challenge</form>")]
     [InlineData("duckduckgo", "<html>unrecognized</html>")]
     [InlineData("baidu", "{\"code\":216003,\"message\":\"Authentication error\"}")]
+    [InlineData("keenable", "{\"error\":\"unauthorized\"}")]
     public async Task BlockOrApiError_IsNeverAnEmptySuccessfulSearch(string engine, string body)
     {
         using var http = new HttpClient(new ResponseHandler(body));
@@ -100,6 +122,7 @@ public sealed class GeneralSearchEngineTests
         {
             "bing" => new BingSearchProvider(http),
             "duckduckgo" => new DuckDuckGoSearchProvider(http),
+            "keenable" => new KeenableSearchProvider(TestKey, http),
             _ => new BaiduSearchProvider(TestKey, http),
         };
         var error = await Assert.ThrowsAsync<WebError>(() => provider.Search(new WebSearchRequest("q"), TestContext.Current.CancellationToken));
@@ -108,6 +131,7 @@ public sealed class GeneralSearchEngineTests
 
     [Theory]
     [InlineData("google")]
+    [InlineData("keenable")]
     [InlineData("baidu")]
     [InlineData("bing")]
     [InlineData("duckduckgo")]
@@ -117,6 +141,7 @@ public sealed class GeneralSearchEngineTests
         IWebSearchProvider provider = engine switch
         {
             "google" => new GoogleSearchProvider(TestKey, "cx", http),
+            "keenable" => new KeenableSearchProvider(TestKey, http),
             "baidu" => new BaiduSearchProvider(TestKey, http),
             "bing" => new BingSearchProvider(http),
             _ => new DuckDuckGoSearchProvider(http),
@@ -134,13 +159,14 @@ public sealed class GeneralSearchEngineTests
         var ctx = new Context();
         var web = new WebRuntime(ctx);
         using var google = WebSearchGeneral.Apply(ctx, "google");
+        using var keenable = WebSearchGeneral.Apply(ctx, "keenable");
         using var baidu = WebSearchGeneral.Apply(ctx, "baidu");
         using var bing = WebSearchGeneral.Apply(ctx, "bing");
         var duck = WebSearchGeneral.Apply(ctx, "duckduckgo");
         Assert.Equal(["bing", "duckduckgo"], web.SearchEngines().Select(engine => engine.Id));
         duck.Dispose();
         Assert.Equal(["bing"], web.SearchEngines().Select(engine => engine.Id));
-        foreach (var engine in new[] { "google", "baidu" })
+        foreach (var engine in new[] { "google", "keenable", "baidu" })
         {
             var error = await Assert.ThrowsAsync<WebError>(() => web.Search(new WebSearchRequest("q", Engine: engine), TestContext.Current.CancellationToken));
             Assert.Equal(WebErrorCodes.InvalidArgs, error.Code);
@@ -152,6 +178,7 @@ public sealed class GeneralSearchEngineTests
 
     [Theory]
     [InlineData("google", "customsearch.googleapis.com")]
+    [InlineData("keenable", "api.keenable.ai")]
     [InlineData("baidu", "qianfan.baidubce.com")]
     [InlineData("bing", "www.bing.com")]
     [InlineData("duckduckgo", "html.duckduckgo.com")]

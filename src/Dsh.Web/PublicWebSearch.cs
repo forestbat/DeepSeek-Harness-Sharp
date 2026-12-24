@@ -108,6 +108,7 @@ public static class WebSearchGeneral
         IWebSearchProvider provider = engine switch
         {
             "google" => new GoogleSearchProvider(settings.GetValueOrDefault("apiKey") as string, settings.GetValueOrDefault("searchEngineId") as string, http),
+            "keenable" => new KeenableSearchProvider(settings.GetValueOrDefault("apiKey") as string, http),
             "baidu" => new BaiduSearchProvider(settings.GetValueOrDefault("apiKey") as string, http),
             "bing" => new BingSearchProvider(http, settings.GetValueOrDefault("market") as string),
             "duckduckgo" => new DuckDuckGoSearchProvider(http, settings.GetValueOrDefault("region") as string ?? "wt-wt"),

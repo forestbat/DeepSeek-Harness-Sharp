@@ -60,6 +60,38 @@ public sealed class BaiduSearchProvider(string? apiKey, HttpClient http) : IWebS
     }
 }
 
+/** Keenable semantic web search API, returning ranked web results with markdown snippets. */
+public sealed class KeenableSearchProvider(string? apiKey, HttpClient http) : IWebSearchProvider
+{
+    public string Id => "keenable";
+    public bool ImplicitCandidate => false;
+    public string Description => "Keenable web search API. Needs plugins.\"@deepseek-ai/dsh-web-search-keenable\".apiKey (Keenable API key).";
+    public bool Available() => !string.IsNullOrWhiteSpace(apiKey);
+
+    public async Task<WebSearchResult> Search(WebSearchRequest request, CancellationToken signal = default)
+    {
+        if (!Available())
+            throw new WebError(Description, WebErrorCodes.ProviderUnavailable);
+        var count = Math.Clamp(request.MaxResults ?? WebSearchTool.DefaultMaxResults, 1, 100);
+        var body = JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["query"] = request.Query,
+            ["max_results"] = count,
+            ["disable_cards"] = true,
+        });
+        var call = new SiteSearchCall(Id, new Uri("https://api.keenable.ai/v1/search"), "Check the Keenable API key and account quota/billing in the Keenable console (https://app.keenable.ai/console/api-keys).")
+        {
+            JsonBody = body,
+            Headers = [("authorization", $"Bearer {apiKey}")],
+        };
+        using var document = await SiteSearchHttp.GetJsonAsync(http, call, signal).ConfigureAwait(false);
+        if (document.RootElement.ValueKind != JsonValueKind.Object || !document.RootElement.TryGetProperty("results", out var results) || results.ValueKind != JsonValueKind.Array)
+            throw new WebError("Keenable search returned an unrecognized response without results.", WebErrorCodes.ProviderError);
+        var sources = results.EnumerateArray().Select(item => ApiWebSearch.Source(item, "url", "snippet", "published_at")).OfType<WebSearchSource>().ToList();
+        return new WebSearchResult(null, sources, sources.Count >= count, Id, "Keenable web search API (POST /v1/search); returns ranked web results with markdown snippets.");
+    }
+}
+
 internal static class ApiWebSearch
 {
     public static WebSearchSource? Source(JsonElement item, string urlKey, string snippetKey, string? dateKey = null)
