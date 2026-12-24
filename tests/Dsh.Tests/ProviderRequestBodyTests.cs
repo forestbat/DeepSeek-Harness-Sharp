@@ -6,6 +6,8 @@ using Dsh.Llm;
 using Dsh.Llm.Anthropic;
 using Dsh.Llm.DeepSeek;
 using Dsh.Llm.OpenAi;
+using Dsh.RemoteHost;
+using Dsh.Workspace;
 
 namespace Dsh.Tests;
 
@@ -150,6 +152,75 @@ public sealed class ProviderRequestBodyTests
         using var document = JsonDocument.Parse(handler.LastBody!);
         Assert.Equal("deepseek-flash", document.RootElement.GetProperty("model").GetString());
         Assert.Equal("deepseek", document.RootElement.GetProperty("provider").GetProperty("only")[0].GetString());
+    }
+
+    /** 客户端发给远端的 provider 规格必须带上 requestBody 与模型限制, 否则宿主会话适配器会丢掉它们。 */
+    [Fact]
+    public void LocalModelProfile_Spec_CarriesRequestBodyAndModelRestrictions()
+    {
+        var home = Path.Combine(Path.GetTempPath(), "dsh-request-body-profile", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(home);
+        try
+        {
+            File.WriteAllText(Path.Combine(home, "settings.yaml"), """
+                providers:
+                  openrouter:
+                    type: openai-compatible
+                    options:
+                      baseUrl: https://openrouter.ai/api/v1
+                      apiKey: sk-test
+                      requestBody:
+                        provider:
+                          only: [stepfun]
+                          allow_fallbacks: false
+                    models:
+                      openrouter-model:
+                        name: OpenRouter Model
+                        context_window: 12345
+                    models_only: true
+                """);
+
+            var profile = LocalModelProfile.For(new HarnessHome(home), "openrouter/openrouter-model", null);
+
+            Assert.NotNull(profile.Provider);
+            var requestBody = profile.Provider.RequestBody;
+            Assert.NotNull(requestBody);
+            Assert.Equal("stepfun", requestBody.Value.GetProperty("provider").GetProperty("only")[0].GetString());
+            Assert.False(requestBody.Value.GetProperty("provider").GetProperty("allow_fallbacks").GetBoolean());
+            Assert.True(profile.Provider.ModelsOnly);
+            var model = Assert.Single(profile.Provider.Models!);
+            Assert.Equal("openrouter-model", model.Id);
+            Assert.Equal(12345, model.ContextWindow);
+        }
+        finally
+        {
+            Directory.Delete(home, true);
+        }
+    }
+
+    /** 新字段走真实的主机协议 JSON 源生成上下文, 确保客户端→宿主线缆上不丢。 */
+    [Fact]
+    public void HostProtocol_RoundTrips_ProviderSpecRequestBodyAndModels()
+    {
+        var spec = new RemoteProviderSpec(
+            "openrouter-stepfun",
+            "openai-compatible",
+            "https://openrouter.ai/api/v1",
+            "sk-test",
+            RequestBody: JsonSerializer.SerializeToElement(new
+            {
+                provider = new { only = new[] { "stepfun" }, allow_fallbacks = false },
+            }),
+            ModelsOnly: true,
+            Models: [new RemoteProviderModel("deepseek/deepseek-v4.1-flash-1214", ContextWindow: 256000)]);
+        var request = new RemoteSessionCreateRequest("/tmp", new RemoteModelRoute("openrouter-stepfun", "deepseek/deepseek-v4.1-flash-1214"), spec);
+
+        var json = JsonSerializer.Serialize(request, HostProtocolJsonContext.Default.RemoteSessionCreateRequest);
+        var roundTrip = JsonSerializer.Deserialize(json, HostProtocolJsonContext.Default.RemoteSessionCreateRequest)!;
+
+        Assert.Equal("stepfun", roundTrip.Provider!.RequestBody!.Value.GetProperty("provider").GetProperty("only")[0].GetString());
+        Assert.True(roundTrip.Provider.ModelsOnly);
+        Assert.Equal(256000, Assert.Single(roundTrip.Provider.Models!).ContextWindow);
     }
 
     private static Dictionary<string, object?> LoadOverrides()

@@ -1,5 +1,6 @@
 using Dsh.Boot;
 using Dsh.RemoteHost;
+using System.Text.Json;
 
 namespace Dsh.Workspace;
 
@@ -43,12 +44,26 @@ public sealed record LocalModelProfile(RemoteModelRoute? Route, RemoteProviderSp
     {
         var entry = HarnessSettings.Load(home).ResolveProvider(providerId);
         var baseUrl = entry?.Options?.BaseUrl;
+        var requestBody = entry?.Options?.RequestBody is { Count: > 0 } body
+            ? JsonSerializer.SerializeToElement(body)
+            : (JsonElement?)null;
+        var models = entry?.Models is { Count: > 0 } declared
+            ? declared.Select(pair => new RemoteProviderModel(
+                pair.Key,
+                pair.Value.Name,
+                pair.Value.SystemPromptUpdate,
+                pair.Value.ContextWindow,
+                pair.Value.MaxOutputTokens)).ToList()
+            : null;
         return new RemoteProviderSpec(
             providerId,
             entry?.Type,
             baseUrl,
             entry?.Options?.ApiKey,
             entry?.Options?.ApiKeyEnv,
-            authToken?.Invoke(providerId, baseUrl));
+            authToken?.Invoke(providerId, baseUrl),
+            requestBody,
+            entry?.ModelsOnly,
+            models);
     }
 }

@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
 using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Interaction;
@@ -54,7 +55,21 @@ internal static class HostModelSelection
         var settings = new ProviderSettings
         {
             Type = declared.Type,
-            Options = new ProviderOptions { BaseUrl = declared.BaseUrl, ApiKey = declared.ApiKey, ApiKeyEnv = declared.ApiKeyEnv },
+            Options = new ProviderOptions
+            {
+                BaseUrl = declared.BaseUrl,
+                ApiKey = declared.ApiKey,
+                ApiKeyEnv = declared.ApiKeyEnv,
+                RequestBody = RequestBodyOf(declared),
+            },
+            Models = (declared.Models ?? []).ToDictionary(model => model.Id, model => new ProviderModelSettings
+            {
+                Name = model.Name,
+                SystemPromptUpdate = model.SystemPromptUpdate,
+                ContextWindow = model.ContextWindow,
+                MaxOutputTokens = model.MaxOutputTokens,
+            }),
+            ModelsOnly = declared.ModelsOnly,
         };
         // 先注销本会话可能已有的同名绑定: 客户端换了 key/端点之后要立即生效。
         runtime.App.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false)?.UnregisterSessionAdapter(sessionId, declared.Id);
@@ -70,7 +85,19 @@ internal static class HostModelSelection
     /** 规格摘要: 系统里不再留明文副本, 只比指纹决定要不要重建适配器。 */
     private static string SpecDigest(RemoteProviderSpec spec)
         => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
-            $"{spec.Type}\n{spec.BaseUrl}\n{spec.ApiKeyEnv}\n{spec.ApiKey}\n{spec.AuthToken}")));
+            $"{spec.Type}\n{spec.BaseUrl}\n{spec.ApiKeyEnv}\n{spec.ApiKey}\n{spec.AuthToken}\n"
+            + $"{spec.RequestBody?.GetRawText()}\n{spec.ModelsOnly}\n"
+            + string.Join('\n', (spec.Models ?? []).Select(model =>
+                $"{model.Id}\u001f{model.Name}\u001f{model.SystemPromptUpdate}\u001f{model.ContextWindow}\u001f{model.MaxOutputTokens}")))));
+
+    private static Dictionary<string, object?>? RequestBodyOf(RemoteProviderSpec spec)
+    {
+        if (spec.RequestBody is not { } body)
+            return null;
+        if (body.ValueKind != System.Text.Json.JsonValueKind.Object)
+            throw new InvalidOperationException($"client provider \"{spec.Id}\" requestBody must be a JSON object");
+        return RequestBodyOverrides.ToPlain(JsonNode.Parse(body.GetRawText())) as Dictionary<string, object?>;
+    }
 
     /**
      * 会话的模型只由用户在该会话里的选择决定: 打开/恢复会话绝不改写它的请求头。

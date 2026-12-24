@@ -172,6 +172,8 @@ public sealed record HostInfo(int ProtocolVersion, string HostVersion, string Pl
 [JsonSerializable(typeof(IReadOnlyList<RemoteQuestionOption>))]
 [JsonSerializable(typeof(RemoteSessionCreateRequest))]
 [JsonSerializable(typeof(RemoteSessionRef))]
+[JsonSerializable(typeof(RemoteProviderSpec))]
+[JsonSerializable(typeof(RemoteProviderModel))]
 [JsonSerializable(typeof(RemoteModelRoute))]
 [JsonSerializable(typeof(RemoteModelMetadata))]
 [JsonSerializable(typeof(RemoteSubscribeRequest))]

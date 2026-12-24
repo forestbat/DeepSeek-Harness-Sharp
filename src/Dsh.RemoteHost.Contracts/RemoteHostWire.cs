@@ -3,6 +3,7 @@ using Dsh.GitInspect;
 using Dsh.Llm;
 using Dsh.Notifications;
 using Dsh.Transport;
+using System.Text.Json;
 
 
 namespace Dsh.RemoteHost;
@@ -147,6 +148,14 @@ public sealed record RemoteModelMetadata(
     int? ContextWindow = null,
     int? MaxOutputTokens = null);
 
+/** 客户端声明的一条模型覆盖信息(显示名/系统提示/上下文窗口/输出上限)。 */
+public sealed record RemoteProviderModel(
+    string Id,
+    string? Name = null,
+    string? SystemPromptUpdate = null,
+    int? ContextWindow = null,
+    int? MaxOutputTokens = null);
+
 /**
  * 客户端 settings.yaml 里的 provider 定义。远端宿主可能根本没有这条配置(甚至连 settings.yaml 都没有),
  * 由客户端随请求带上, 宿主据此在会话上按需注册适配器 —— 同一个宿主可以被多个用不同 key 的客户端同时使用。
@@ -160,7 +169,10 @@ public sealed record RemoteProviderSpec(
     string? BaseUrl = null,
     string? ApiKey = null,
     string? ApiKeyEnv = null,
-    string? AuthToken = null);
+    string? AuthToken = null,
+    JsonElement? RequestBody = null,
+    bool? ModelsOnly = null,
+    IReadOnlyList<RemoteProviderModel>? Models = null);
 
 public sealed record RemoteSessionCreateRequest(
     string Cwd,

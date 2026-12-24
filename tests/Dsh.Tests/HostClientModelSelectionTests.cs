@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
@@ -331,6 +332,54 @@ public sealed class HostClientModelSelectionTests
             Assert.NotEmpty(conversations);
             Assert.All(conversations, request => Assert.Equal("Bearer key-two", request.Authorization));
             Assert.Equal(ProviderId, app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!.ResolveModelInfo(ProviderId, Model, second).Provider);
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
+
+    /** 客户端投递的 provider 规格要带上 requestBody 与模型限制, 否则宿主会话适配器会用默认路由发请求。 */
+    [Fact]
+    public async Task ClientProviderSpec_CarriesRequestBodyAndModelRestrictions_ToTheSessionAdapter()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var root = TempTree.CreateDirectory("host-provider-request-body");
+        var home = HarnessHome.Resolve(root);
+        await using var endpoint = await StubEndpoint.StartAsync();
+        try
+        {
+            await File.WriteAllTextAsync(home.SettingsFile, GuiTestEnvironment.HomeSettings, cancellationToken);
+            using var app = await HarnessComposer.Compose(
+                new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, cancellationToken);
+            var requestBody = JsonSerializer.SerializeToElement(new
+            {
+                provider = new { only = new[] { "stepfun" }, allow_fallbacks = false },
+            });
+            var spec = new RemoteProviderSpec(
+                ProviderId,
+                "openai-compatible",
+                endpoint.BaseUrl,
+                "key-one",
+                RequestBody: requestBody,
+                ModelsOnly: true,
+                Models: [new RemoteProviderModel(Model)]);
+
+            var created = await backend.Session.CreateSessionAsync(
+                root, new RemoteModelRoute(ProviderId, Model), spec, cancellationToken);
+            var agent = app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!.Get(SessionId.Create(created.Id))!;
+            await backend.Session.SendMessageAsync(created.Id, "hello-request-body", [], cancellationToken);
+            await agent.WhenIdle();
+
+            var request = endpoint.Requests.Last(request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal)
+                && request.Body.Contains("hello-request-body", StringComparison.Ordinal));
+            using var document = JsonDocument.Parse(request.Body);
+            var provider = document.RootElement.GetProperty("provider");
+            Assert.Equal("stepfun", provider.GetProperty("only")[0].GetString());
+            Assert.False(provider.GetProperty("allow_fallbacks").GetBoolean());
+            var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
+            Assert.Equal([Model], llm.ListModels(ProviderId, created.Id).Select(model => model.Id));
         }
         finally
         {
