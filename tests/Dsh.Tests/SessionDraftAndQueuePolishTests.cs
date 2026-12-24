@@ -315,7 +315,7 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
             () => chat.DrainUi());
         Assert.Equal("composer draft", chat.InputPane.Input);
 
-        Assert.True(chat.InputPane.BeginEditQueuedMessage(queued.Id.Value));
+        Assert.Equal(ChatPane.QueuedActionResult.Succeeded, chat.InputPane.BeginEditQueuedMessage(queued.Id.Value));
         chat.InputPane.Input = "reclaimed unsaved edit";
         chat.InputPane.Cursor = chat.InputPane.Input.Length;
 
@@ -348,7 +348,7 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
         chat.DrainUi();
 
         // Editing a slash-prefixed queued message must not open CommandMenu or hijack Tab/Enter.
-        Assert.True(chat.InputPane.BeginEditQueuedMessage(slashQueued.Id.Value));
+        Assert.Equal(ChatPane.QueuedActionResult.Succeeded, chat.InputPane.BeginEditQueuedMessage(slashQueued.Id.Value));
         chat.InputPane.Input = "";
         chat.InputPane.Cursor = 0;
         TuiTestHarness.Type(chat, "/model foo");
@@ -362,7 +362,7 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
             () => chat.DrainUi());
 
         // Committing a queued edit expands @session mentions along the same path as regular send.
-        Assert.True(chat.InputPane.BeginEditQueuedMessage(mentionQueued.Id.Value));
+        Assert.Equal(ChatPane.QueuedActionResult.Succeeded, chat.InputPane.BeginEditQueuedMessage(mentionQueued.Id.Value));
         chat.InputPane.Input = "see @TargetSession";
         chat.InputPane.Cursor = chat.InputPane.Input.Length;
         TuiTestHarness.Press(chat, ConsoleKey.Enter);
@@ -373,7 +373,7 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
             () => chat.DrainUi());
 
         // Switching sessions while BOTH AskUser and a dirty queued edit are active keeps both drafts intact.
-        Assert.True(chat.InputPane.BeginEditQueuedMessage(slashQueued.Id.Value));
+        Assert.Equal(ChatPane.QueuedActionResult.Succeeded, chat.InputPane.BeginEditQueuedMessage(slashQueued.Id.Value));
         chat.InputPane.Input = "unsaved queued edit";
         chat.InputPane.Cursor = chat.InputPane.Input.Length;
         var askTask = questions.Ask(

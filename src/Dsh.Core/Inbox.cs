@@ -75,6 +75,16 @@ public sealed class Inbox : IDisposable
                 continue;
             ApplyLocked(splice);
         }
+        if (_attributions.Count > 0)
+        {
+            HashSet<MessageId> pendingIds = new(_nextTurn.Count + _nextStep.Count);
+            foreach (var message in _nextTurn)
+                pendingIds.Add(message.Id);
+            foreach (var message in _nextStep)
+                pendingIds.Add(message.Id);
+            foreach (var id in _attributions.Keys.Where(id => !pendingIds.Contains(id)).ToList())
+                _attributions.Remove(id);
+        }
     }
 
     private static bool IsRevertedSeq(IReadOnlyList<(long From, long To)> revertedRanges, long seq)

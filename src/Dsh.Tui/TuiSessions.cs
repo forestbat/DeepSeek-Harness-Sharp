@@ -43,8 +43,6 @@ public interface ITuiSessions
     /** Records a local turn completion so standalone TUI mode tracks unread completion indicators. */
     void RecordLocalCompletion(string sessionId, bool failed, bool acknowledgeIfNotManualUnread = false);
 
-    event Action? SummariesChanged;
-
     event Action<RemoteSessionChange>? SessionChanged
     {
         add { }
@@ -131,12 +129,6 @@ public sealed class LocalTuiSessions : ITuiSessions, IDisposable, IAsyncDisposab
         _statePath = StatePathOf(home);
         _readStates = LoadStates(_statePath);
         _saver = SaveLoopAsync();
-    }
-
-    event Action? ITuiSessions.SummariesChanged
-    {
-        add { }
-        remove { }
     }
 
     public event Action<RemoteSessionChange>? SessionChanged
@@ -709,7 +701,6 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
     private bool _hasSnapshot;
     private bool _disposed;
     private Action? _changed;
-    private Action? _summariesChanged;
     private Action<RemoteSessionChange>? _sessionChanged;
 
     /** 宿主主动推"子代理树变了"的订阅任务; 由友好的启动点 `Start` 拉起(字段初始化器读不到 _changed)。 */
@@ -772,7 +763,7 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
     {
         lock (_pushGate)
         {
-            if (_disposed || _summaryPushes is { IsCompleted: false } || (_summariesChanged is null && _sessionChanged is null))
+            if (_disposed || _summaryPushes is { IsCompleted: false } || _sessionChanged is null)
                 return;
             _summaryPushes = Task.Run(RunSummaryPushLoopAsync);
         }
@@ -782,7 +773,7 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
     {
         try
         {
-            while (!_lifetime.IsCancellationRequested && (_summariesChanged is not null || _sessionChanged is not null))
+            while (!_lifetime.IsCancellationRequested && _sessionChanged is not null)
             {
                 try
                 {
@@ -790,7 +781,6 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
                     {
                         ApplyRemoteSessionChange(change);
                         _sessionChanged?.Invoke(change);
-                        _summariesChanged?.Invoke();
                     }
                     lock (_cacheGate)
                         _hasSnapshot = false;
@@ -844,20 +834,27 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
             else if (change.Session is { } session && !session.Header.IsSubagent)
             {
                 if (session.Deleted)
-                {
-                    _cache.Remove(session.SessionId);
-                    if (_hasSnapshot)
-                        _mutationEpoch.Remove(session.SessionId);
-                    else
-                        _mutationEpoch[session.SessionId] = ++_cacheEpoch;
-                }
+                    _ = RemoveCachedSummaryLocked(session.SessionId);
                 else
-                {
-                    _mutationEpoch[session.SessionId] = ++_cacheEpoch;
-                    _cache[session.SessionId] = session;
-                }
+                    UpsertCachedSummaryLocked(session);
             }
         }
+    }
+
+    private void UpsertCachedSummaryLocked(RemoteSessionSummary summary)
+    {
+        _mutationEpoch[summary.SessionId] = ++_cacheEpoch;
+        _cache[summary.SessionId] = summary;
+    }
+
+    private RemoteSessionSummary? RemoveCachedSummaryLocked(string sessionId)
+    {
+        var existed = _cache.Remove(sessionId, out var removed);
+        if (_hasSnapshot)
+            _mutationEpoch.Remove(sessionId);
+        else
+            _mutationEpoch[sessionId] = ++_cacheEpoch;
+        return existed ? removed : null;
     }
 
     private static bool IsPermanentPushEnd(Exception error)
@@ -865,16 +862,6 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
 
     private static bool IsTransientPushFailure(Exception error)
         => error is IOException or RemoteRpcException or JsonRpcException or InvalidOperationException;
-
-    public event Action? SummariesChanged
-    {
-        add
-        {
-            _summariesChanged += value;
-            StartSummaryPushes();
-        }
-        remove => _summariesChanged -= value;
-    }
 
     public event Action<RemoteSessionChange>? SessionChanged
     {
@@ -951,10 +938,7 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
         if (updated is not null && !updated.Header.IsSubagent)
         {
             lock (_cacheGate)
-            {
-                _mutationEpoch[updated.SessionId] = ++_cacheEpoch;
-                _cache[updated.SessionId] = updated;
-            }
+                UpsertCachedSummaryLocked(updated);
         }
         return updated;
     }
@@ -969,15 +953,10 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
         RemoteSessionSummary? deletedSummary = null;
         lock (_cacheGate)
         {
-            if (_hasSnapshot)
-                _mutationEpoch.Remove(sessionId);
-            else
-                _mutationEpoch[sessionId] = ++_cacheEpoch;
-            if (_cache.Remove(sessionId, out var removed))
+            if (RemoveCachedSummaryLocked(sessionId) is { } removed)
                 deletedSummary = removed with { Deleted = true };
         }
         _sessionChanged?.Invoke(new RemoteSessionChange(Session: deletedSummary ?? LocalTuiSessions.DeletedPlaceholder(SessionId.Create(sessionId))));
-        _summariesChanged?.Invoke();
     }
 
     public async Task RenameAsync(string sessionId, string title, CancellationToken cancellationToken)
@@ -986,16 +965,18 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
         RemoteSessionSummary? updatedSummary = null;
         lock (_cacheGate)
         {
-            _mutationEpoch[sessionId] = ++_cacheEpoch;
             if (_cache.TryGetValue(sessionId, out var current))
             {
                 updatedSummary = current with { Header = current.Header with { Title = title } };
-                _cache[sessionId] = updatedSummary;
+                UpsertCachedSummaryLocked(updatedSummary);
+            }
+            else
+            {
+                _mutationEpoch[sessionId] = ++_cacheEpoch;
             }
         }
         if (updatedSummary is not null)
             _sessionChanged?.Invoke(new RemoteSessionChange(Session: updatedSummary));
-        _summariesChanged?.Invoke();
     }
 
     public void Dispose()

@@ -548,6 +548,7 @@ public sealed record RemoteSessionSummary
     public bool LastCompletionFailed { get; init; }
     public int ReadTurn { get; init; }
     public bool ManualUnread { get; init; }
+    public long ReadStateVersion { get; init; }
 
     public bool IsUnread(bool isFocusedSession = false)
         => ManualUnread || (!isFocusedSession && CompletedTurn > ReadTurn);

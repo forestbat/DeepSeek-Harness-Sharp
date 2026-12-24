@@ -2456,7 +2456,7 @@ public sealed partial class ChatWindow : IDisposable
         }
         if (string.Equals(subcommand, "edit", StringComparison.OrdinalIgnoreCase))
         {
-            switch (pane.BeginEditQueuedMessageCore(argument))
+            switch (pane.BeginEditQueuedMessage(argument))
             {
                 case ChatPane.QueuedActionResult.Unsupported:
                     pane.AppendRaw("  queued message editing is not supported by this host\n");
@@ -2469,7 +2469,7 @@ public sealed partial class ChatWindow : IDisposable
         }
         if (string.Equals(subcommand, "cancel", StringComparison.OrdinalIgnoreCase))
         {
-            switch (await pane.CancelQueuedMessageCoreAsync(argument, _lifetime.Token).ConfigureAwait(false))
+            switch (await pane.CancelQueuedMessageAsync(argument, _lifetime.Token).ConfigureAwait(false))
             {
                 case ChatPane.QueuedActionResult.Unsupported:
                     QueueAction(() => pane.AppendRaw("  queued message cancellation is not supported by this host\n"));
@@ -2479,6 +2479,9 @@ public sealed partial class ChatWindow : IDisposable
                     break;
                 case ChatPane.QueuedActionResult.AlreadyConsumed:
                     QueueAction(() => pane.AppendRaw("  queued message was already consumed\n"));
+                    break;
+                case ChatPane.QueuedActionResult.Failed:
+                    QueueAction(() => pane.AppendRaw($"  {pane.StatusText}\n"));
                     break;
             }
             return;

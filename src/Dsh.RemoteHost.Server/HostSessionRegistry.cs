@@ -85,6 +85,7 @@ public sealed class HostSessionRegistry : IAsyncDisposable
                     LastCompletionFailed = lastFailed,
                     ReadTurn = Math.Max(registration.ReadTurn, existing.ReadTurn),
                     ManualUnread = existing.ManualUnread,
+                    ReadStateVersion = Math.Max(registration.ReadStateVersion, existing.ReadStateVersion),
                 };
                 if (registration == existing)
                     return;
@@ -116,6 +117,7 @@ public sealed class HostSessionRegistry : IAsyncDisposable
         {
             CompletedTurn = record.CompletedTurn + 1,
             LastCompletionFailed = failed,
+            ReadStateVersion = record.ReadStateVersion + 1,
         });
 
     public RemoteSessionSummary SetReadState(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread)
@@ -131,6 +133,7 @@ public sealed class HostSessionRegistry : IAsyncDisposable
             var after = before with { ReadTurn = readTurn, ManualUnread = unread };
             if (after != before)
             {
+                after = after with { ReadStateVersion = before.ReadStateVersion + 1 };
                 _entries[sessionId] = after;
                 Publish(after, before.Status);
                 _saveRequests.Writer.TryWrite(true);
@@ -249,6 +252,7 @@ public sealed class HostSessionRegistry : IAsyncDisposable
             LastCompletionFailed = record.LastCompletionFailed,
             ReadTurn = record.ReadTurn,
             ManualUnread = record.ManualUnread,
+            ReadStateVersion = record.ReadStateVersion,
         };
     }
 
@@ -339,7 +343,8 @@ internal sealed record HostSessionRegistration(
     int CompletedTurn = 0,
     bool LastCompletionFailed = false,
     int ReadTurn = 0,
-    bool ManualUnread = false)
+    bool ManualUnread = false,
+    long ReadStateVersion = 0)
 {
     public static HostSessionRegistration From(RemoteSessionSummary record)
         => new(
@@ -356,7 +361,8 @@ internal sealed record HostSessionRegistration(
             record.CompletedTurn,
             record.LastCompletionFailed,
             record.ReadTurn,
-            record.ManualUnread);
+            record.ManualUnread,
+            record.ReadStateVersion);
 }
 
 [JsonSerializable(typeof(IReadOnlyList<HostSessionRegistration>))]

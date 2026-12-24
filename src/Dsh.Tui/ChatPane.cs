@@ -3227,10 +3227,7 @@ public sealed class ChatPane : ITuiPane
         Failed,
     }
 
-    public bool BeginEditQueuedMessage(string? messageId = null)
-        => BeginEditQueuedMessageCore(messageId) == QueuedActionResult.Succeeded;
-
-    internal QueuedActionResult BeginEditQueuedMessageCore(string? messageId = null)
+    internal QueuedActionResult BeginEditQueuedMessage(string? messageId = null)
     {
         if (!_window.Sessions.SupportsInboxEditing)
         {
@@ -3341,10 +3338,7 @@ public sealed class ChatPane : ITuiPane
         }
     }
 
-    public async Task<bool> CancelQueuedMessageAsync(string? messageId = null, CancellationToken cancellationToken = default)
-        => await CancelQueuedMessageCoreAsync(messageId, cancellationToken).ConfigureAwait(false) == QueuedActionResult.Succeeded;
-
-    internal async Task<QueuedActionResult> CancelQueuedMessageCoreAsync(string? messageId = null, CancellationToken cancellationToken = default)
+    internal async Task<QueuedActionResult> CancelQueuedMessageAsync(string? messageId = null, CancellationToken cancellationToken = default)
     {
         if (!_window.Sessions.SupportsInboxEditing)
         {

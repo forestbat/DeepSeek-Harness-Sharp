@@ -1936,12 +1936,23 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         {
             [extMsg.Id] = new(extPrincipal, MessageTrustLevel.ExternalAgent, AgentMessageIntent.Steer),
         });
+        var stillPending = MessageFactory.CreateUserText("pending later");
+        unitInbox.Append(InboxTargets.NextTurn, stillPending, new Dictionary<MessageId, MessageAttribution>
+        {
+            [stillPending.Id] = new(extPrincipal, MessageTrustLevel.ExternalAgent, AgentMessageIntent.Task),
+        });
         Assert.True(unitInbox.ReplaceText(ownerMsg.Id, "owner edited"));
-        var claimed = unitInbox.Claim(InboxTargets.NextTurn, 1);
+        var claimed = unitInbox.Claim(InboxTargets.NextStep, 2);
         Assert.Equal(2, claimed.Count);
         Assert.Equal(MessageTrustLevel.OwnerHuman, unitInbox.TakeAttribution(ownerMsg.Id)?.TrustLevel);
         Assert.Equal(MessageTrustLevel.ExternalAgent, unitInbox.TakeAttribution(extMsg.Id)?.TrustLevel);
         Assert.Null(unitInbox.TakeAttribution(extMsg.Id));
+
+        // Rebuilding a fresh Inbox over persisted splices must prune claimed history and retain only still-pending attributions.
+        using var rebuiltInbox = new Inbox(unitSession, new InboxNotifications());
+        Assert.Null(rebuiltInbox.PeekAttribution(ownerMsg.Id));
+        Assert.Null(rebuiltInbox.PeekAttribution(extMsg.Id));
+        Assert.Equal(MessageTrustLevel.ExternalAgent, rebuiltInbox.PeekAttribution(stillPending.Id)?.TrustLevel);
 
         // Edit splice has RemovedCount = 1 and Outcome = "edited"; ConsumedWorkFold must not treat it as an unrun claim.
         var editedSession = Session.Create(SessionId.Create("consumed-work-edited"));

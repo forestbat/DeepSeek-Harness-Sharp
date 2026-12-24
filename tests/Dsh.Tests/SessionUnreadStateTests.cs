@@ -217,12 +217,19 @@ public sealed class SessionUnreadStateTests : IDisposable
         var created = await client.CreateSessionAsync(host.Environment.App.Home.Root, token);
         using var sessions = new RemoteTuiSessions(client, new Context());
         var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        sessions.SummariesChanged += () => changed.TrySetResult();
+        sessions.SessionChanged += change =>
+        {
+            if (change.Snapshot is not null)
+                changed.TrySetResult();
+        };
         await changed.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
 
         var updatedSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        void OnChanged() => updatedSignal.TrySetResult();
-        sessions.SummariesChanged += OnChanged;
+        sessions.SessionChanged += change =>
+        {
+            if (change.Session is { SessionId: var id } && id == created.Id && change.Session.CompletedTurn >= 1)
+                updatedSignal.TrySetResult();
+        };
         var agent = RemoteHostMultiClientTests.Agent(host, created.Id);
         agent.Session.Append(new TurnEndPayload(1, new TurnEndReason.Blocked()));
         await updatedSignal.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
@@ -231,6 +238,11 @@ public sealed class SessionUnreadStateTests : IDisposable
         var summary = Assert.Single(cached, s => s.SessionId == created.Id);
         Assert.Equal(1, summary.CompletedTurn);
         Assert.True(summary.LastCompletionFailed);
+        var vBeforeReadState = summary.ReadStateVersion;
+
+        var markedUnread = await sessions.SetSessionReadStateAsync(created.Id, acknowledgeThroughTurn: null, manualUnread: true, token);
+        Assert.NotNull(markedUnread);
+        Assert.True(markedUnread.ReadStateVersion > vBeforeReadState);
 
         // Rename and Delete update the cached summary list and emit SessionChanged immediately.
         await sessions.RenameAsync(created.Id, "renamed remote session", token);

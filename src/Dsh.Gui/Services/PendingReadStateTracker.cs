@@ -2,12 +2,14 @@ using Dsh.RemoteHost;
 
 namespace Dsh.Gui.Services;
 
-/** Coordinates in-flight read/unread updates with incoming Fleet snapshots using monotonic request sequences. */
-internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? comparer = null)
+/** Coordinates in-flight read/unread updates with incoming Fleet snapshots using monotonic request and server read-state versions. */
+internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? comparer = null, TimeSpan? pendingTimeout = null)
     where TKey : notnull
 {
-    private sealed record PendingEntry(RemoteSessionSummary Baseline, RemoteSessionSummary Pending);
+    private const long DefaultPendingTimeoutMs = 5000;
+    private sealed record PendingEntry(RemoteSessionSummary Baseline, RemoteSessionSummary Pending, long CreatedAt);
 
+    private readonly long _pendingTimeoutMs = Math.Max(0, (long)(pendingTimeout?.TotalMilliseconds ?? DefaultPendingTimeoutMs));
     private readonly Dictionary<TKey, long> _latestRequestSeq = new(comparer);
     private readonly Dictionary<TKey, PendingEntry> _pending = new(comparer);
     private long _nextSeq;
@@ -41,15 +43,12 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
             return true;
         }
         var fleetBaseline = _pending.TryGetValue(key, out var existing) ? existing.Baseline : capturedBaseline;
-        var fleetCaughtUp = latestFleet is not null
-            && !MatchesReadState(latestFleet, fleetBaseline)
-            && latestFleet.CompletedTurn >= merged.CompletedTurn
-            && latestFleet.ReadTurn >= merged.ReadTurn
-            && latestFleet.ManualUnread == merged.ManualUnread;
-        if (fleetCaughtUp || MatchesReadState(fleetBaseline, merged))
+        var pending = new PendingEntry(fleetBaseline, merged, Environment.TickCount64);
+        var fleetCaughtUp = latestFleet is not null && IsPendingResolved(pending, latestFleet);
+        if (fleetCaughtUp || (merged.ReadStateVersion == 0 && MatchesReadState(fleetBaseline, merged)))
             _pending.Remove(key);
         else
-            _pending[key] = new PendingEntry(fleetBaseline, merged);
+            _pending[key] = pending;
         return true;
     }
 
@@ -64,10 +63,7 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
     {
         if (!_pending.TryGetValue(key, out var entry))
             return incoming;
-        var reachedPendingState = incoming.CompletedTurn >= entry.Pending.CompletedTurn
-            && incoming.ReadTurn >= entry.Pending.ReadTurn
-            && incoming.ManualUnread == entry.Pending.ManualUnread;
-        if (!MatchesReadState(incoming, entry.Baseline) && reachedPendingState)
+        if (IsPendingResolved(entry, incoming))
         {
             _pending.Remove(key);
             return incoming;
@@ -90,7 +86,28 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
                 : current.LastCompletionFailed,
             ReadTurn = Math.Max(current.ReadTurn, readStateSource.ReadTurn),
             ManualUnread = readStateSource.ManualUnread,
+            ReadStateVersion = Math.Max(current.ReadStateVersion, readStateSource.ReadStateVersion),
         };
+
+    private bool IsPendingResolved(PendingEntry entry, RemoteSessionSummary incoming)
+    {
+        if (entry.Pending.ReadStateVersion > 0 && incoming.ReadStateVersion > 0)
+        {
+            if (incoming.ReadStateVersion > entry.Pending.ReadStateVersion)
+                return true;
+            if (incoming.ReadStateVersion < entry.Pending.ReadStateVersion)
+                return false;
+            return ReachedPendingTurns(incoming, entry.Pending) && incoming.ManualUnread == entry.Pending.ManualUnread;
+        }
+        if (Environment.TickCount64 - entry.CreatedAt >= _pendingTimeoutMs)
+            return true;
+        return !MatchesReadState(incoming, entry.Baseline)
+            && ReachedPendingTurns(incoming, entry.Pending)
+            && incoming.ManualUnread == entry.Pending.ManualUnread;
+    }
+
+    private static bool ReachedPendingTurns(RemoteSessionSummary incoming, RemoteSessionSummary target)
+        => incoming.CompletedTurn >= target.CompletedTurn && incoming.ReadTurn >= target.ReadTurn;
 
     private static bool MatchesReadState(RemoteSessionSummary left, RemoteSessionSummary right)
         => left.CompletedTurn == right.CompletedTurn
