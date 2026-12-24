@@ -289,7 +289,7 @@ internal sealed class ToolHistoryFold
 
     private int InternTool(ToolSchema tool)
     {
-        var key = new PoolBucketKey(tool.Name, tool.Description, tool.DeferLoading, tool.Parameters.Count);
+        var key = new PoolBucketKey(tool.Name, tool.Description, tool.DeferLoading, tool.Parameters?.Count ?? 0);
         if (!_poolBuckets.TryGetValue(key, out var bucket))
         {
             bucket = [];

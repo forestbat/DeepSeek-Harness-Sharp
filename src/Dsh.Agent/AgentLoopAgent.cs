@@ -54,6 +54,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     private Phase _phase;
     private Task _activityDone = Task.CompletedTask;
     private bool _requestHeaderLogged;
+    private bool _incompleteToolHistoryWarned;
     private int? _requestSurfaceGeneration;
     private readonly RuntimeContextProjection _runtimeContext;
     private readonly SystemPromptProjection _systemPrompt;
@@ -1021,8 +1022,9 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         var toolHistory = !string.IsNullOrEmpty(preparedCall?.ToolUpdate)
             ? session.ToolHistory(additionOnly: preparedCall.ToolUpdate == ToolUpdateModes.AdditionOnly)
             : null;
-        if (toolHistory is { IsComplete: false })
+        if (toolHistory is { IsComplete: false } && !_incompleteToolHistoryWarned)
         {
+            _incompleteToolHistoryWarned = true;
             Ctx.LoggerFor(LogName).Warn(
                 $"tool history prefix recovery was incomplete for agent={Id}; projecting conservatively without tool deltas");
         }

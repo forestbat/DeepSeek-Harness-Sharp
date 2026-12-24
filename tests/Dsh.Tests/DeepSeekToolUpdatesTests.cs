@@ -364,7 +364,9 @@ public sealed class DeepSeekToolUpdatesTests
         Assert.Equal(2, gappedSurface.EventAt(2)!.Seq);
 
         var shifted = Session.FromWindow(id, new SessionWindow(4, 5, [e4], _ => [e2, e3]), header, 0, new SurfaceFoldSnapshot([1L, 3L], 5, 5, 0), sealSeed: false);
-        Assert.False(shifted.ToolHistory().IsComplete);
+        for (var attempt = 0; attempt < 4; attempt++)
+            Assert.False(shifted.ToolHistory().IsComplete);
+        Assert.Equal(2, shifted.BlockReads);
         Assert.Equal((2, 3), (shifted.EventAt(2)!.Seq, shifted.EventAt(3)!.Seq));
     }
 
@@ -386,10 +388,13 @@ public sealed class DeepSeekToolUpdatesTests
         { "0.1f", "0.1", true },
         { "0.1d", "0.1m", true },
         { """{"x":1.5,"y":0.1}""", "1.5_0.1_dec", true },
+        { "null", "null", true },
+        { "null", "{}", false },
     };
 
     private static JsonObject ParseCaseNode(string spec) => spec switch
     {
+        "null" => null!,
         "neg0" => new() { ["v"] = -0.0 },
         "uint1" => new() { ["v"] = (uint)1 },
         "short1" => new() { ["v"] = (short)1 },
@@ -484,6 +489,8 @@ public sealed class DeepSeekToolUpdatesTests
         var snapNullTools = snap with { RequestHeader = new EpochHeader(stopA, Tools: null) };
         Assert.NotEqual(SurfaceFoldCodec.EncodeMeta(snapNullTools).ToArray(), SurfaceFoldCodec.EncodeMeta(snap with { RequestHeader = new EpochHeader(stopA, Tools: []) }).ToArray());
         Assert.NotEqual(SurfaceFoldCodec.EncodeMeta(snapNullTools with { ToolHistory = null }).ToArray(), SurfaceFoldCodec.EncodeMeta(snapNullTools with { ToolHistory = new([], []) }).ToArray());
+        var snapNullParams = new SurfaceFoldSnapshot([0L], 1, 1, 0, new EpochHeader(stopA, Tools: [new("alpha", "d", null!)])) { MetaCache = new(new SurfaceFoldMetaCache()) };
+        Assert.True(SurfaceFoldCodec.EncodeMeta(snapNullParams).Equals(SurfaceFoldCodec.EncodeMeta(snapNullParams)));
 
         var sharedCache = new SurfaceFoldCacheSlot(new SurfaceFoldMetaCache());
         await Task.WhenAll(Enumerable.Range(0, 16).Select(i => Task.Run(() =>

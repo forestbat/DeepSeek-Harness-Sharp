@@ -482,14 +482,11 @@ public static class Surface
             }
         }
 
-        /** Captures surface nodes, folded count, and replace generation under the surface gate. */
+        /** Captures already-folded surface nodes, cursor, and replace generation without running delta folding under the session write lock. */
         public (IReadOnlyList<long> Nodes, long FoldedThrough, int ReplaceGeneration) TakeFoldSnapshot()
         {
             lock (_gate)
-            {
-                EnsureProcessedLocked(_logProvider());
                 return ([.. _state.Nodes], _lastProcessedSeq, _state.ReplaceGeneration);
-            }
         }
 
         /** 折叠时降级处理过的问题(不阻断加载, 只留痕)。 */

@@ -52,6 +52,8 @@ public sealed class Session
     private readonly Lock _toolHistoryLoadGate = new();
     private bool _toolHistorySynced = true;
     private long _adoptedToolHistoryThrough;
+    private int _prefixFailCount;
+    private const int MaxPrefixRetryAttempts = 2;
     private List<Message> _derived = [];
     private int _derivedNodes;
     private int _derivedGeneration;
@@ -742,6 +744,7 @@ public sealed class Session
                 BlockCache? pages;
                 long residentFrom;
                 long scanFrom;
+                bool skipPrefixRead;
                 lock (_writeGate)
                 {
                     if (_toolHistorySynced)
@@ -749,10 +752,11 @@ public sealed class Session
                     pages = _pages;
                     residentFrom = _residentFrom;
                     scanFrom = _adoptedToolHistoryThrough;
+                    skipPrefixRead = _prefixFailCount >= MaxPrefixRetryAttempts;
                 }
 
                 // Prefix gap reads run outside _writeGate through BlockCache under _toolHistoryLoadGate so concurrent callers coalesce.
-                var (prefixEvents, failed) = ReadPrefixToolEvents(pages, scanFrom, residentFrom);
+                var (prefixEvents, failed) = skipPrefixRead ? ([], true) : ReadPrefixToolEvents(pages, scanFrom, residentFrom);
                 lock (_writeGate)
                 {
                     if (_toolHistorySynced)
@@ -760,11 +764,17 @@ public sealed class Session
                     if (!failed && _adoptedToolHistoryThrough != scanFrom)
                         continue;
 
+                    if (failed && !skipPrefixRead)
+                        _prefixFailCount++;
                     var target = failed
                         ? scanFrom > 0 ? _toolHistoryFold.Clone() : new ToolHistoryFold()
                         : _toolHistoryFold;
-                    if (!failed && scanFrom == 0)
-                        target.Reset();
+                    if (!failed)
+                    {
+                        _prefixFailCount = 0;
+                        if (scanFrom == 0)
+                            target.Reset();
+                    }
                     ApplyToolEventsLocked(target, prefixEvents, scanFrom, residentFrom);
                     if (!failed)
                         _toolHistorySynced = true;

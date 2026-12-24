@@ -354,7 +354,8 @@ internal sealed class SurfaceFoldMetaCache
     {
         if (tools is null) return null;
         var clone = new ToolSchema[tools.Count];
-        for (var i = 0; i < clone.Length; i++) clone[i] = tools[i] with { Parameters = (JsonObject)tools[i].Parameters.DeepClone() };
+        for (var i = 0; i < clone.Length; i++)
+            clone[i] = tools[i] with { Parameters = tools[i].Parameters is { } p ? (JsonObject)p.DeepClone() : null! };
         return clone;
     }
 }

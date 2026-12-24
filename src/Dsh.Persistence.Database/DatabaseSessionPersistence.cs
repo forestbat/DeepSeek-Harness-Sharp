@@ -867,7 +867,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                 statement.BindInt(4, durable.ReplaceGeneration);
                 statement.BindBlob(5, encodedNodes);
                 // 与 JSONL 的 `.surface` 第三帧同一份编码: 同一份检查点在两个后端之间可以互换。
-                statement.BindBlob(6, meta.ToArray());
+                statement.BindBlob(6, meta.Span);
                 statement.BindInt(7, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             }));
     }
