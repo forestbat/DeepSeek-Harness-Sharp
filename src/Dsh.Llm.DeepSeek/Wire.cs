@@ -15,6 +15,7 @@ public sealed record WireRequest
     [JsonPropertyName("tools")] public IReadOnlyList<WireTool>? Tools { get; init; }
     [JsonPropertyName("temperature")] public double? Temperature { get; init; }
     [JsonPropertyName("stop_sequences")] public IReadOnlyList<string>? StopSequences { get; init; }
+    [JsonIgnore] internal bool HasToolChanges { get; init; }
 }
 
 public sealed record WireThinking([property: JsonPropertyName("type")] string Type);
@@ -28,7 +29,8 @@ public sealed record WireMessage(
 public sealed record WireTool(
     [property: JsonPropertyName("name")] string Name,
     [property: JsonPropertyName("description")] string Description,
-    [property: JsonPropertyName("input_schema")] JsonObject InputSchema);
+    [property: JsonPropertyName("input_schema")] JsonObject InputSchema,
+    [property: JsonPropertyName("defer_loading")] bool? DeferLoading = null);
 
 public sealed class WireError
 {

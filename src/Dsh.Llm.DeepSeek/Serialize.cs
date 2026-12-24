@@ -56,9 +56,19 @@ public static class WireSerialize
         bool inHistory = true,
         Action<string>? onReplayDegrade = null)
     {
+        var (messages, historySystem, _) = SerializeMessagesCore(options, inHistory, onReplayDegrade);
+        return (messages, historySystem);
+    }
+
+    private static (IReadOnlyList<WireMessage> Messages, string? HistorySystem, bool HasToolChanges) SerializeMessagesCore(
+        GenerateOptions options,
+        bool inHistory,
+        Action<string>? onReplayDegrade)
+    {
         var messages = new List<WireMessage>();
         var systemParts = new List<string>();
         var systemUpdates = new List<WireMessage>();
+        var hasToolChanges = false;
 
         void FlushSystemUpdates()
         {
@@ -76,6 +86,16 @@ public static class WireSerialize
 
         foreach (var message in options.Messages)
         {
+            if (message.Role == MessageRole.Developer)
+            {
+                var (content, devToolChanges) = SerializeDeveloperBlocks(message.Content);
+                if (content.Count > 0)
+                {
+                    systemUpdates.Add(new WireMessage("system", content));
+                    hasToolChanges |= devToolChanges;
+                }
+                continue;
+            }
             if (message.Role == MessageRole.System)
             {
                 if (message.Content.Any(block => block is not TextBlock))
@@ -119,11 +139,11 @@ public static class WireSerialize
         FlushSystemUpdates();
         ReorderUserToolResults(messages);
         var historySystem = systemParts.Count == 0 ? null : string.Join("\n\n", systemParts);
-        return (messages, historySystem);
+        return (messages, historySystem, hasToolChanges);
     }
 
     public static IReadOnlyList<WireMessage> SerializeMessages(GenerateOptions options)
-        => SerializeMessagesWithSystem(options).Messages;
+        => SerializeMessagesCore(options, inHistory: true, onReplayDegrade: null).Messages;
 
     public static WireRequest SerializeRequest(
         GenerateOptions options,
@@ -132,7 +152,7 @@ public static class WireSerialize
         bool inHistory = true,
         Action<string>? onReplayDegrade = null)
     {
-        var (messages, historySystem) = SerializeMessagesWithSystem(options, inHistory, onReplayDegrade);
+        var (messages, historySystem, hasToolChanges) = SerializeMessagesCore(options, inHistory, onReplayDegrade);
         ValidateToolTurns(messages);
         var effort = ResolveEffort(options, defaults);
 
@@ -151,11 +171,58 @@ public static class WireSerialize
             OutputConfig = effort == "off" ? null : new WireOutputConfig(effort),
             System = systemParts.Count == 0 ? null : string.Join("\n\n", systemParts),
             Tools = options.Tools is { Count: > 0 } tools
-                ? [.. tools.Select(tool => new WireTool(tool.Name, tool.Description, tool.Parameters))]
+                ? [.. tools.Select(tool => new WireTool(tool.Name, tool.Description, tool.Parameters, tool.DeferLoading == true ? true : null))]
                 : null,
             Temperature = options.Temperature,
             StopSequences = options.Stop,
+            HasToolChanges = hasToolChanges,
         };
+    }
+
+    private static (JsonArray Content, bool HasToolChanges) SerializeDeveloperBlocks(IReadOnlyList<ContentBlock> blocks)
+    {
+        var content = new JsonArray();
+        var hasToolChanges = false;
+        foreach (var block in blocks)
+        {
+            switch (block)
+            {
+                case TextBlock text when text.Text.Length > 0:
+                    content.Add(new JsonObject { ["type"] = "text", ["text"] = text.Text });
+                    break;
+                case TextBlock:
+                    break;
+                case ToolAdditionBlock addition:
+                    hasToolChanges = true;
+                    content.Add(new JsonObject
+                    {
+                        ["type"] = "tool_addition",
+                        ["tool"] = new JsonObject
+                        {
+                            ["type"] = "tool_reference",
+                            ["name"] = addition.ToolName,
+                        },
+                    });
+                    break;
+                case ToolRemovalBlock removal:
+                    hasToolChanges = true;
+                    content.Add(new JsonObject
+                    {
+                        ["type"] = "tool_removal",
+                        ["tool"] = new JsonObject
+                        {
+                            ["type"] = "tool_reference",
+                            ["name"] = removal.ToolName,
+                        },
+                    });
+                    break;
+                default:
+                    throw new LlmException(new LlmFailure(
+                        $"DeepSeek Messages cannot represent developer content \"{block.Type}\"",
+                        UnsupportedContentCode));
+            }
+        }
+        return (content, hasToolChanges);
     }
 
     private static JsonArray SerializeAssistantBlocks(

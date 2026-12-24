@@ -175,7 +175,7 @@ public sealed class ProviderRegistrar : IDisposable
         var specs = effective
             .Select(modelId => provider.Models.TryGetValue(modelId, out var declared)
                 ? new ProviderModelSpec(modelId, declared.Name, declared.SystemPromptUpdate,
-                    declared.ContextWindow, declared.MaxOutputTokens)
+                    declared.ContextWindow, declared.MaxOutputTokens, declared.ToolUpdate)
                 : new ProviderModelSpec(modelId))
             .ToList();
 

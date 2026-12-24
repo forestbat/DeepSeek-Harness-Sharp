@@ -10,7 +10,11 @@ public sealed class AgentLoopRequestMarkerTests
     {
         var kept = AgentLoopRequestMarker.Mark(new GenerateOptions { Provider = "p", Model = "m", Messages = [] });
         Assert.True(AgentLoopRequestMarker.IsMarked(kept));
+        Assert.True(AgentLoopRequestMarker.IsMarked(kept.WithCancellation(TestContext.Current.CancellationToken)));
+        Assert.True(AgentLoopRequestMarker.IsMarked(kept.WithMessages([])));
+        Assert.True(AgentLoopRequestMarker.IsMarked(kept.WithProjection([], null)));
         Assert.False(AgentLoopRequestMarker.IsMarked(new GenerateOptions { Provider = "p", Model = "m", Messages = [] }));
+        Assert.False(AgentLoopRequestMarker.IsMarked(new GenerateOptions { Provider = "p", Model = "m", Messages = [] }.WithProjection([], null)));
 
         var dropped = MarkAndForget();
         GC.Collect();

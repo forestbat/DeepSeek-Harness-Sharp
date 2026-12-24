@@ -23,8 +23,14 @@ public static class RequestHeader
             return false;
         var aTools = a.Tools ?? [];
         var bTools = b.Tools ?? [];
-        return aTools.Count == bTools.Count
-            && aTools.Zip(bTools).All(pair => DshJson.Serialize(pair.First) == DshJson.Serialize(pair.Second));
+        if (aTools.Count != bTools.Count)
+            return false;
+        for (var i = 0; i < aTools.Count; i++)
+        {
+            if (!ToolSchema.StructurallyEquals(aTools[i], bTools[i]))
+                return false;
+        }
+        return true;
     }
 
     public static EpochHeader? Fold(IEnumerable<SessionEvent> events, EpochHeader? from = null)

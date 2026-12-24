@@ -54,6 +54,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     private Phase _phase;
     private Task _activityDone = Task.CompletedTask;
     private bool _requestHeaderLogged;
+    private bool _incompleteToolHistoryWarned;
     private int? _requestSurfaceGeneration;
     private readonly RuntimeContextProjection _runtimeContext;
     private readonly SystemPromptProjection _systemPrompt;
@@ -896,19 +897,6 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         CancellationToken signal)
     {
         var session = Session;
-        // 修补之前的派生消息序列: 统计里的 dropped 要和表面节点表对上, 所以先留住这一份。
-        var derived = boundaryMessages;
-        boundaryMessages = EnvironmentDetails.Append(session, MergeRuntimeContext(boundaryMessages));
-        // 请求投影的配对不变量: 历史缺一段时(停写的尾巴、取不回的页、回退/压缩切在配对中间)不能让
-        // "assistant 带 tool_calls 却没有 tool 消息"原样发给供应商 —— 那是 INVALID_REQUEST。
-        var pairing = ToolCallPairing.Repair(boundaryMessages);
-        if (pairing.Patched > 0 || pairing.Dropped > 0)
-        {
-            Ctx.LoggerFor(LogName).Warn(
-                $"request tool pairing repaired: agent={Id} patched={pairing.Patched} dropped={pairing.Dropped} "
-                + "(会话日志未改动, 只改这一次请求)");
-            boundaryMessages = pairing.Messages;
-        }
         var persistedHeader = session.RequestHeader();
         var persistedConfig = persistedHeader?.Config;
         var provider = Options.Provider ?? "";
@@ -957,31 +945,72 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             tools.Count > 0 ? tools : null));
         var baseline = session.RequestHeader();
         var startsSeries = startsRequestSeries || _requestSurfaceGeneration != surfaceGeneration;
+        long? headerSeq = null;
         if (!_requestHeaderLogged)
         {
-            session.Append(new RequestHeaderPayload(header, baseline is null ? RequestHeaderReasons.Initial : RequestHeaderReasons.Resume));
+            headerSeq = session.Append(new RequestHeaderPayload(
+                header,
+                baseline is null ? RequestHeaderReasons.Initial : RequestHeaderReasons.Resume,
+                startsSeries)).Seq;
             _requestHeaderLogged = true;
         }
         else if (baseline is null || !RequestHeader.Equals(baseline, header))
         {
-            session.Append(new RequestHeaderPayload(header, RequestHeaderReasons.Change, startsSeries));
+            headerSeq = session.Append(new RequestHeaderPayload(header, RequestHeaderReasons.Change, startsSeries)).Seq;
         }
         else if (startsSeries)
         {
             session.Append(new RequestHeaderPayload(header, RequestHeaderReasons.Series));
         }
+
+        if (!startsSeries && baseline is not null && headerSeq is { } committedHeaderSeq)
+        {
+            var previousTools = baseline.Tools ?? [];
+            if (!ToolNamesMatch(previousTools, tools))
+            {
+                var deltaBlocks = BuildToolDeltaBlocks(previousTools, tools);
+                if (deltaBlocks.Count > 0)
+                {
+                    var hasAdditions = deltaBlocks.Any(static block => block is ToolAdditionBlock);
+                    session.Append(
+                        new DeveloperMessagePayload(
+                            phase.Turn,
+                            phase.Step,
+                            MessageFactory.CreateDeveloperMessage(deltaBlocks, new PluginMessageSource("tool-registry")),
+                            hasAdditions ? committedHeaderSeq : null),
+                        new SurfaceOp.Append());
+                    boundaryMessages = session.DeriveMessages();
+                }
+            }
+        }
         _requestSurfaceGeneration = surfaceGeneration;
+
+        // 修补之前的派生消息序列: 统计里的 dropped 要和表面节点表对上, 所以先留住这一份。
+        var derived = boundaryMessages;
+        boundaryMessages = EnvironmentDetails.Append(session, MergeRuntimeContext(boundaryMessages));
+        // 请求投影的配对不变量: 历史缺一段时(停写的尾巴、取不回的页、回退/压缩切在配对中间)不能让
+        // "assistant 带 tool_calls 却没有 tool 消息"原样发给供应商 —— 那是 INVALID_REQUEST。
+        var pairing = ToolCallPairing.Repair(boundaryMessages);
+        if (pairing.Patched > 0 || pairing.Dropped > 0)
+        {
+            Ctx.LoggerFor(LogName).Warn(
+                $"request tool pairing repaired: agent={Id} patched={pairing.Patched} dropped={pairing.Dropped} "
+                + "(会话日志未改动, 只改这一次请求)");
+            boundaryMessages = pairing.Messages;
+        }
 
         var requestContext = new RequestContextPayload(
             config.Provider,
             config.Model,
             preparedCall?.ContextWindow,
-            preparedCall?.SystemPromptUpdate);
+            preparedCall?.SystemPromptUpdate,
+            preparedCall?.ToolUpdate);
         var previousContext = session.RequestContext();
         if (previousContext?.Provider != requestContext.Provider
             || previousContext.Model != requestContext.Model
             || previousContext.ContextWindow != requestContext.ContextWindow
-            || previousContext.SystemPromptUpdate != requestContext.SystemPromptUpdate)
+            || previousContext.SystemPromptUpdate != requestContext.SystemPromptUpdate
+            || previousContext.ToolUpdate != requestContext.ToolUpdate)
         {
             session.Append(requestContext);
         }
@@ -990,6 +1019,15 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         var attachments = AttachmentHydration.Collect(
             boundaryMessages,
             _loopCtx.Get<IAttachmentStore>(FileAttachmentStore.ServiceName, false));
+        var toolHistory = !string.IsNullOrEmpty(preparedCall?.ToolUpdate)
+            ? session.ToolHistory(additionOnly: preparedCall.ToolUpdate == ToolUpdateModes.AdditionOnly)
+            : null;
+        if (toolHistory is { IsComplete: false } && !_incompleteToolHistoryWarned)
+        {
+            _incompleteToolHistoryWarned = true;
+            Ctx.LoggerFor(LogName).Warn(
+                $"tool history prefix recovery was incomplete for agent={Id}; projecting conservatively without tool deltas");
+        }
         var request = AgentLoopRequestMarker.Mark(new GenerateOptions
         {
             Provider = config.Provider,
@@ -997,6 +1035,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             ReasoningEffort = config.ReasoningEffort,
             Messages = boundaryMessages,
             Tools = header.Tools,
+            ToolHistory = toolHistory,
             Temperature = config.Temperature,
             MaxTokens = config.MaxTokens,
             Stop = config.Stop,
@@ -1015,6 +1054,45 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         => Ctx.LoggerFor(LogName).Info(
             $"request prompt: agent={Id} turn={turn} step={step} messages={stats.Messages} chars={stats.Chars} "
             + $"firstSeq={stats.FirstSeq} lastSeq={stats.LastSeq} checkpointSeq={stats.CheckpointSeq} dropped={stats.Dropped}");
+
+    private static bool ToolNamesMatch(IReadOnlyList<ToolSchema> previous, IReadOnlyList<ToolSchema> current)
+    {
+        if (ReferenceEquals(previous, current))
+            return true;
+        if (previous.Count != current.Count)
+            return false;
+        for (var i = 0; i < previous.Count; i++)
+        {
+            if (previous[i].Name != current[i].Name)
+                return false;
+        }
+        return true;
+    }
+
+    private static List<ContentBlock> BuildToolDeltaBlocks(
+        IReadOnlyList<ToolSchema> previousTools,
+        IReadOnlyList<ToolSchema> currentTools)
+    {
+        var previousNames = new HashSet<string>(previousTools.Count, StringComparer.Ordinal);
+        for (var i = 0; i < previousTools.Count; i++)
+            previousNames.Add(previousTools[i].Name);
+        var currentNames = new HashSet<string>(currentTools.Count, StringComparer.Ordinal);
+        for (var i = 0; i < currentTools.Count; i++)
+            currentNames.Add(currentTools[i].Name);
+
+        var deltaBlocks = new List<ContentBlock>();
+        for (var i = 0; i < currentTools.Count; i++)
+        {
+            if (!previousNames.Contains(currentTools[i].Name))
+                deltaBlocks.Add(new ToolAdditionBlock(currentTools[i].Name));
+        }
+        for (var i = 0; i < previousTools.Count; i++)
+        {
+            if (!currentNames.Contains(previousTools[i].Name))
+                deltaBlocks.Add(new ToolRemovalBlock(previousTools[i].Name));
+        }
+        return deltaBlocks;
+    }
 
     private static LlmCallConfig RequestProposal(EpochHeader header)
     {

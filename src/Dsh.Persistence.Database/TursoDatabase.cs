@@ -319,9 +319,14 @@ internal sealed class TursoStatement(IntPtr handle, string sql) : IDisposable
             throw new SessionDatabaseException(status, $"bind #{position} of {sql}");
     }
 
-    public void BindBlob(int position, byte[] value)
+    public unsafe void BindBlob(int position, ReadOnlySpan<byte> value)
     {
-        var status = TursoNative.BindBlob(handle, (UIntPtr)position, value, (UIntPtr)value.Length);
+        byte empty = 0;
+        TursoStatus status;
+        fixed (byte* pointer = value)
+        {
+            status = TursoNative.BindBlob(handle, (UIntPtr)position, value.IsEmpty ? &empty : pointer, (UIntPtr)value.Length);
+        }
         if (status != TursoStatus.Ok)
             throw new SessionDatabaseException(status, $"bind #{position} of {sql}");
     }

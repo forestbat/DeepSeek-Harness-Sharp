@@ -811,12 +811,19 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                     var nodes = SurfaceFoldCodec.DecodeAll(statement.Bytes(2) ?? []);
                     // 尾部信息(request/header 与 request/context 的折叠值)随检查点一起存: 尾窗里常常没有这两条,
                     // 没有它们就得从日志尾部往前扫一遍(单页 3~5s), 窗口化的收益会被吃掉。
-                    var (header, context) = statement.Bytes(3) is { Length: > 0 } meta
-                        ? SurfaceFoldCodec.DecodeMeta(meta)
-                        : (null, null);
+                    var meta = statement.Bytes(3) is { Length: > 0 } rawMeta
+                        ? SurfaceFoldCodec.DecodeMeta(rawMeta)
+                        : null;
                     var written = statement.Int(0);
-                    snapshot = new SurfaceFoldSnapshot(nodes, written, written,
-                        checked((int)statement.Int(1)), header, context);
+                    snapshot = new SurfaceFoldSnapshot(
+                        nodes,
+                        written,
+                        written,
+                        checked((int)statement.Int(1)),
+                        meta?.RequestHeader,
+                        meta?.RequestContext,
+                        meta?.ToolHistory,
+                        meta?.ToolHistoryLastSeq);
                 }
                 catch (FormatException)
                 {
@@ -860,7 +867,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                 statement.BindInt(4, durable.ReplaceGeneration);
                 statement.BindBlob(5, encodedNodes);
                 // 与 JSONL 的 `.surface` 第三帧同一份编码: 同一份检查点在两个后端之间可以互换。
-                statement.BindBlob(6, meta);
+                statement.BindBlob(6, meta.Span);
                 statement.BindInt(7, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             }));
     }

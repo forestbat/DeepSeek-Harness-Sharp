@@ -30,6 +30,8 @@ public static class Surface
     public static Message? DeriveEventMessage(SessionEvent sessionEvent) => sessionEvent.Data switch
     {
         UserMessagePayload userMessage => userMessage.Message,
+        DeveloperMessagePayload { Message.Content.Count: > 0 } devMessage => devMessage.Message,
+        DeveloperMessagePayload => null,
         SystemMessagePayload { Message.Content.Count: > 0 } systemMessage => systemMessage.Message,
         SystemMessagePayload => null,
         AssistantMessagePayload { Message.Content.Count: > 0 } assistantMessage => assistantMessage.Message,
@@ -46,6 +48,95 @@ public static class Surface
             throw new InvalidOperationException("system/message payload must carry a system-role message");
         if (payload.Message.Source is not PluginMessageSource)
             throw new InvalidOperationException("system/message payload must carry a plugin-sourced message");
+    }
+
+    private static void AssertMessageRoleAndTools(SessionEvent sessionEvent, Func<long, SessionEvent?> eventAt)
+    {
+        var message = DeriveEventMessage(sessionEvent);
+        var isDeveloperEvent = sessionEvent.Type == SessionEventTypes.DeveloperMessage;
+        if (message is not null)
+        {
+            var isDeveloperRole = message.Role == MessageRole.Developer;
+            if (isDeveloperEvent != isDeveloperRole)
+                throw new InvalidOperationException("developer/message and developer role must occur together");
+
+            if (!isDeveloperEvent)
+            {
+                if (ContainsToolChangeBlock(message.Content))
+                    throw new InvalidOperationException($"session event \"{sessionEvent.Type}\" cannot carry tool change blocks");
+                return;
+            }
+        }
+
+        if (!isDeveloperEvent || sessionEvent.Data is not DeveloperMessagePayload devPayload)
+            return;
+
+        if (devPayload.Message.Role != MessageRole.Developer)
+            throw new InvalidOperationException("developer/message payload must carry a developer-role message");
+
+        var devContent = devPayload.Message.Content;
+        var hasAddition = false;
+        for (var i = 0; i < devContent.Count; i++)
+        {
+            switch (devContent[i])
+            {
+                case ToolAdditionBlock:
+                    hasAddition = true;
+                    break;
+                case ToolRemovalBlock removal when string.IsNullOrWhiteSpace(removal.ToolName):
+                    throw new InvalidOperationException("tool-removal requires a nonempty toolName");
+                // Removal-only updates may omit HeaderSeq; unknown names are safely ignored when folding history.
+                case ToolResultBlock nested when ContainsToolChangeBlock(nested.Content):
+                    throw new InvalidOperationException("developer/message tool-result cannot nest tool change blocks");
+            }
+        }
+        if (!hasAddition)
+            return;
+
+        if (devPayload.HeaderSeq is not { } headerSeq || headerSeq < 0)
+            throw new InvalidOperationException("developer/message tool-addition requires headerSeq referencing an earlier request/header");
+        if (headerSeq >= sessionEvent.Seq)
+            throw new InvalidOperationException("developer/message headerSeq must reference an earlier request/header");
+
+        if (eventAt(headerSeq) is not { } headerEvent)
+            return;
+        if (headerEvent.Type != SessionEventTypes.RequestHeader || headerEvent.Data is not RequestHeaderPayload headerPayload)
+            throw new InvalidOperationException("developer/message headerSeq must reference a request/header event");
+
+        var tools = headerPayload.Header.Tools ?? [];
+        for (var i = 0; i < devContent.Count; i++)
+        {
+            if (devContent[i] is not ToolAdditionBlock addition)
+                continue;
+            if (string.IsNullOrWhiteSpace(addition.ToolName))
+                throw new InvalidOperationException("tool-addition requires a nonempty toolName");
+            if (CountToolMatches(tools, addition.ToolName) != 1)
+                throw new InvalidOperationException(
+                    $"developer/message tool-addition \"{addition.ToolName}\" must name exactly one tool in headerSeq {headerSeq}");
+        }
+    }
+
+    private static bool ContainsToolChangeBlock(IReadOnlyList<ContentBlock> content)
+    {
+        for (var i = 0; i < content.Count; i++)
+        {
+            if (content[i] is ToolAdditionBlock or ToolRemovalBlock)
+                return true;
+            if (content[i] is ToolResultBlock nested && ContainsToolChangeBlock(nested.Content))
+                return true;
+        }
+        return false;
+    }
+
+    private static int CountToolMatches(IReadOnlyList<ToolSchema> tools, string toolName)
+    {
+        var matches = 0;
+        for (var i = 0; i < tools.Count; i++)
+        {
+            if (tools[i].Name == toolName)
+                matches += 1;
+        }
+        return matches;
     }
 
     private static void AssertSystemHeadRewrite(
@@ -192,6 +283,7 @@ public static class Surface
         {
             AssertProvenance(state, sessionEvent, [], strict);
             AssertSystemMessage(sessionEvent);
+            AssertMessageRoleAndTools(sessionEvent, eventAt);
             return new Plan.Append(sessionEvent.Seq);
         }
         var replace = (SurfaceOp.Replace)surfaceOp;
@@ -208,6 +300,7 @@ public static class Surface
             AssertProvenance(state, sessionEvent, shadowedHere, strict);
             AssertToolResultRewrite(sessionEvent, replace.Start, replace.End, shadowedHere, eventAt);
             AssertSystemMessage(sessionEvent);
+            AssertMessageRoleAndTools(sessionEvent, eventAt);
             // 起点与终点都不在本地表面上: 这段已经被更早的替换收掉了, 表面上什么都不该改(见 Plan.None)。
             if (endIdx < 0)
                 return new Plan.None(sessionEvent.Seq);
@@ -219,6 +312,7 @@ public static class Surface
             throw new InvalidOperationException($"surface replace: start seq {replace.Start} (index {startIdx}) is after end seq {replace.End} (index {endIdx})");
         AssertSystemHeadRewrite(sessionEvent, state, startIdx, endIdx, eventAt);
         AssertSystemMessage(sessionEvent);
+        AssertMessageRoleAndTools(sessionEvent, eventAt);
         var shadowed = state.Nodes.GetRange(startIdx, endIdx - startIdx + 1);
         AssertProvenance(state, sessionEvent, shadowed, strict);
         AssertToolResultRewrite(sessionEvent, replace.Start, replace.End, shadowed, eventAt);
@@ -386,6 +480,13 @@ public static class Surface
                 EnsureProcessed();
                 return _replacements;
             }
+        }
+
+        /** Captures already-folded surface nodes, cursor, and replace generation without running delta folding under the session write lock. */
+        public (IReadOnlyList<long> Nodes, long FoldedThrough, int ReplaceGeneration) TakeFoldSnapshot()
+        {
+            lock (_gate)
+                return ([.. _state.Nodes], _lastProcessedSeq, _state.ReplaceGeneration);
         }
 
         /** 折叠时降级处理过的问题(不阻断加载, 只留痕)。 */

@@ -211,7 +211,7 @@ internal static class TursoNative
         UIntPtr length);
 
     [DllImport(Library, EntryPoint = "turso_statement_bind_positional_blob", CallingConvention = CallingConvention.Cdecl)]
-    public static extern TursoStatus BindBlob(IntPtr statement, UIntPtr position, byte[] buffer, UIntPtr length);
+    public static extern unsafe TursoStatus BindBlob(IntPtr statement, UIntPtr position, byte* buffer, UIntPtr length);
 
     [DllImport(Library, EntryPoint = "turso_str_deinit", CallingConvention = CallingConvention.Cdecl)]
     private static extern void StrDeinit(IntPtr text);
