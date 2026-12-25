@@ -23,9 +23,8 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
     private readonly ConcurrentDictionary<string, int> _contextWindows = new(StringComparer.Ordinal);
     /** 端点自报的输入模态(如 OpenRouter 的 architecture.input_modalities)。 */
     private readonly ConcurrentDictionary<string, IReadOnlyList<string>> _inputModalities = new(StringComparer.Ordinal);
-    /** OpenRouter /models/{id}/endpoints 按请求的 provider 筛选算出的上下文窗口与输出上限, 优先于列表里的全局值。 */
+    /** OpenRouter /models/{id}/endpoints 按请求的 provider 筛选算出的上下文窗口, 优先于列表里的全局值。 */
     private readonly ConcurrentDictionary<string, int> _endpointContextWindows = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, int> _endpointOutputLimits = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Task> _endpointRefreshes = new(StringComparer.Ordinal);
     /** 端点自报的输出上限: 廉价探测在报错里顺带拿到的, 用于默认输出预算。 */
     private readonly ConcurrentDictionary<string, int> _outputLimits = new(StringComparer.Ordinal);
@@ -101,9 +100,7 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
 
     /** 端点自报的输出上限(廉价探测顺手拿到的); 没探测到返回 null。 */
     public int? OutputLimitFor(string model)
-        => _endpointOutputLimits.TryGetValue(model, out var specific)
-            ? specific
-            : _outputLimits.TryGetValue(model, out var limit) ? limit : null;
+        => _outputLimits.TryGetValue(model, out var limit) ? limit : null;
 
     /**
      * 廉价探测: 把 max_tokens 报成离谱的大值, 服务端在**生成之前**就会拒绝, 并在报错里写清自己的上限
@@ -266,12 +263,9 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
             using var response = await _http.SendAsync(request, timeout.Token).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
             var json = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
-            if (SelectEndpointLimits(json, _routing!) is not { } limits)
+            if (SelectEndpointContextWindow(json, _routing!) is not { } contextWindow)
                 return;
-            if (limits.ContextWindow is > 0)
-                _endpointContextWindows[model] = limits.ContextWindow.Value;
-            if (limits.MaxOutputTokens is > 0)
-                _endpointOutputLimits[model] = limits.MaxOutputTokens.Value;
+            _endpointContextWindows[model] = contextWindow;
         }
         catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
         {
@@ -279,13 +273,11 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
         }
     }
 
-    private sealed record EndpointLimits(int? ContextWindow, int? MaxOutputTokens);
-
     /**
-     * 从 /models/{id}/endpoints 里按 requestBody.provider 筛选候选端点, 取候选里最保守的窗口/输出上限
+     * 从 /models/{id}/endpoints 里按 requestBody.provider 筛选候选端点, 取候选里最保守的上下文窗口
      * (多候选时取最小值, 因为请求可能被路由/回退到其中任意一个)。
      */
-    private static EndpointLimits? SelectEndpointLimits(string json, OpenRouterProviderRouting routing)
+    private static int? SelectEndpointContextWindow(string json, OpenRouterProviderRouting routing)
     {
         using var document = JsonDocument.Parse(json);
         if (!document.RootElement.TryGetProperty("data", out var data)
@@ -319,12 +311,7 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
             }
         }
         var contexts = candidates.Select(endpoint => FirstPositive(endpoint, "context_length")).OfType<int>().Where(value => value > 0).ToList();
-        var maxOutputs = candidates.Select(endpoint => FirstPositive(endpoint, "max_completion_tokens")).OfType<int>().Where(value => value > 0).ToList();
-        if (contexts.Count == 0 && maxOutputs.Count == 0)
-            return null;
-        return new EndpointLimits(
-            contexts.Count > 0 ? contexts.Min() : null,
-            maxOutputs.Count > 0 ? maxOutputs.Min() : null);
+        return contexts.Count > 0 ? contexts.Min() : null;
     }
 
     private static bool MatchesEndpoint(JsonElement endpoint, string selector)

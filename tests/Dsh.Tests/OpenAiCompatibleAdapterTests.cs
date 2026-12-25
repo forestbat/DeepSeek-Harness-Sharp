@@ -242,7 +242,8 @@ public class OpenAiCompatibleAdapterTests
         var info = adapter.ResolveModel(model);
 
         Assert.Equal(1000000, info.ContextWindow);
-        Assert.Equal(384000, info.DefaultMaxTokens);
+        // max_completion_tokens 是端点能力上限，不是默认输出预算；把它当成 max_output_tokens 会在输入接近窗口时撞出 400。
+        Assert.Null(info.DefaultMaxTokens);
         Assert.Contains(handler.Paths, path => path.EndsWith($"/models/{model}/endpoints", StringComparison.Ordinal));
     }
 
