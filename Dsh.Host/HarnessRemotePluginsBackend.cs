@@ -10,7 +10,7 @@ internal sealed class HarnessRemotePluginsBackend(HarnessPluginManager manager) 
     public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult<IReadOnlyList<RemotePluginInfo>>([.. manager.GetPluginSummaries().Select(summary =>
+        return Task.FromResult<IReadOnlyList<RemotePluginInfo>>([.. manager.GetPluginSummaries(cancellationToken).Select(summary =>
         {
             var permissions = summary.Permissions ?? PluginPermissions.AllAllowed;
             return new RemotePluginInfo(

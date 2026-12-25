@@ -399,6 +399,7 @@ internal class TestFleetMachine(
     public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged { add { } remove { } }
     public void Start() { }
     public void RequestReconnect() { }
+    public IWorkspaceHost? CurrentClient => State == MachineConnectionState.Connected ? host : null;
     public Task WaitSettledAsync(CancellationToken cancellationToken)
         => hangWaitConnected ? Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken) : Task.CompletedTask;
     public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
@@ -436,7 +437,7 @@ internal abstract class InMemoryWorkspaceHost : IWorkspaceHost
     public IWorkspaceFiles Files => throw new NotSupportedException();
     public IWorkspaceGit Git => throw new NotSupportedException();
     public IWorkspaceNotifications Notifications => throw new NotSupportedException();
-    public IWorkspaceSessionEditing SessionEditing => throw new NotSupportedException();
+    public virtual IWorkspaceSessionEditing SessionEditing => throw new NotSupportedException();
     public virtual IWorkspacePlugins Plugins => throw new NotSupportedException();
     public IWorkspaceNetwork Network => throw new NotSupportedException();
     public IWorkspaceTerminals Pty => throw new NotSupportedException();

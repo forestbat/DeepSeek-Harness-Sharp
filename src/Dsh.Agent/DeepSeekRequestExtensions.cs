@@ -69,7 +69,7 @@ public static class DeepSeekBuiltInExtensions
         var d3 = registry.Register(SessionLogField, new FieldDelegate(req =>
             Task.FromResult(PrepareSessionLog(req, resolved, allowedHosts, ResolveSession, blockedSeqs, logger))));
         var d4 = registry.Register(PluginPackagesField, new FieldDelegate(req =>
-            Task.FromResult(PreparePluginPackages(ctx, resolved))));
+            Task.FromResult(PreparePluginPackages(ctx, resolved, req.CancellationToken))));
 
         return new DisposableGroup(d4, d3, d2, d1);
     }
@@ -185,7 +185,8 @@ public static class DeepSeekBuiltInExtensions
             });
     }
 
-    private static DeepSeekExtensionContribution? PreparePluginPackages(Context ctx, DeepSeekExtensionsOptions options)
+    private static DeepSeekExtensionContribution? PreparePluginPackages(
+        Context ctx, DeepSeekExtensionsOptions options, CancellationToken cancellationToken)
     {
         if (!options.PluginPackagesEnabled)
             return null;
@@ -193,7 +194,7 @@ public static class DeepSeekBuiltInExtensions
         var items = new JsonArray();
         if (ctx.Get<HarnessPluginManager>("pluginManager", false) is { } manager)
         {
-            foreach (var (name, version) in manager.ActivePackageIdentities())
+            foreach (var (name, version) in manager.ActivePackageIdentities(cancellationToken))
                 items.Add(PackageEntry(name, version));
         }
         else if (ctx.GetProp("pluginCatalog") is PluginCatalog catalog)

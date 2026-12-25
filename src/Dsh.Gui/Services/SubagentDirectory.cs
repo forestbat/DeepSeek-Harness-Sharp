@@ -16,11 +16,21 @@ public sealed class SubagentDirectory(HostChatSession chat)
     private readonly Dictionary<SessionId, SubagentHistory> _histories = [];
     private readonly Lock _gate = new();
 
-    public async Task<IReadOnlyList<RemoteSubagentInfo>> DescendantsAsync(SessionId root, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<RemoteSubagentInfo>> DescendantsAsync(SessionId root, CancellationToken cancellationToken = default)
+        => DescendantsCoreAsync(root, waitForConnection: true, cancellationToken)!;
+
+    internal Task<IReadOnlyList<RemoteSubagentInfo>?> TryDescendantsBackgroundAsync(SessionId root, CancellationToken cancellationToken)
+        => DescendantsCoreAsync(root, waitForConnection: false, cancellationToken);
+
+    private async Task<IReadOnlyList<RemoteSubagentInfo>?> DescendantsCoreAsync(
+        SessionId root, bool waitForConnection, CancellationToken cancellationToken)
     {
         if (!chat.IsHarness)
             return [];
-        var entries = await (await chat.ClientAsync(cancellationToken)).SessionEditing.ListSubagentsAsync(root.Value, cancellationToken);
+        if (await ResolveClientAsync(waitForConnection, cancellationToken).ConfigureAwait(false) is not { } client)
+            return null;
+        var entries = await client.SessionEditing.ListSubagentsAsync(root.Value, cancellationToken)
+            .WaitAsync(cancellationToken).ConfigureAwait(false);
         // Keep the existing tree presentation: creation-ordered siblings, depth-first preorder.
         var byParent = entries.Where(entry => entry.Parent is not null)
             .GroupBy(entry => entry.Parent!, StringComparer.Ordinal)
@@ -70,14 +80,23 @@ public sealed class SubagentDirectory(HostChatSession chat)
      * 首次走主会话同一条路(见 `HostChatSession.LoadReadOnlyHistoryAsync`); 之后的刷新只问"下一条起还有没有",
      * 没有新事件时宿主回的页是空的, 于是轮询成本与历史长度无关 —— 逐个节点整段重下是打开长会话时最贵的一段。
      */
-    public async Task<SubagentHistory> RefreshAsync(SessionId id, CancellationToken cancellationToken = default)
+    public Task<SubagentHistory> RefreshAsync(SessionId id, CancellationToken cancellationToken = default)
+        => RefreshCoreAsync(id, waitForConnection: true, cancellationToken)!;
+
+    internal Task<SubagentHistory?> TryRefreshBackgroundAsync(SessionId id, CancellationToken cancellationToken)
+        => RefreshCoreAsync(id, waitForConnection: false, cancellationToken);
+
+    private async Task<SubagentHistory?> RefreshCoreAsync(
+        SessionId id, bool waitForConnection, CancellationToken cancellationToken)
     {
         SubagentHistory? cached;
         lock (_gate)
             _histories.TryGetValue(id, out cached);
         var refreshed = cached is null
-            ? await LoadAsync(id, cancellationToken)
-            : await TopUpAsync(id, cached, cancellationToken);
+            ? await LoadAsync(id, waitForConnection, cancellationToken).ConfigureAwait(false)
+            : await TopUpAsync(id, cached, waitForConnection, cancellationToken).ConfigureAwait(false);
+        if (refreshed is null)
+            return null;
         lock (_gate)
             _histories[id] = refreshed;
         return refreshed;
@@ -101,10 +120,18 @@ public sealed class SubagentDirectory(HostChatSession chat)
         }
     }
 
-    private async Task<SubagentHistory> LoadAsync(SessionId id, CancellationToken cancellationToken)
+    private async Task<IWorkspaceHost?> ResolveClientAsync(bool waitForConnection, CancellationToken cancellationToken)
+        => waitForConnection
+            ? await chat.ClientAsync(cancellationToken).ConfigureAwait(false)
+            : chat.TryGetConnectedClient();
+
+    private async Task<SubagentHistory?> LoadAsync(
+        SessionId id, bool waitForConnection, CancellationToken cancellationToken)
     {
+        if (await ResolveClientAsync(waitForConnection, cancellationToken).ConfigureAwait(false) is not { } client)
+            return null;
         var loaded = await HostChatSession.LoadReadOnlyHistoryAsync(
-            await chat.ClientAsync(cancellationToken), chat.Machine, id, chat.Projections, cancellationToken);
+            client, chat.Machine, id, chat.Projections, cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false);
         // 继承前缀是父会话的历史: 子代理视图只画会话自有区间, 否则转录里会混进父会话的内容。
         var events = loaded.InheritedEventCount > 0
             ? loaded.Events.Where(sessionEvent => sessionEvent.Seq >= loaded.InheritedEventCount).ToList()
@@ -116,16 +143,17 @@ public sealed class SubagentDirectory(HostChatSession chat)
     public Task<ProjectionSaveResult> SaveProjectionAsync(SessionId id, ProjectionSaveRequest request, CancellationToken cancellationToken = default)
         => chat.SaveReadOnlyProjectionAsync(id, request, cancellationToken);
 
-    private async Task<SubagentHistory> TopUpAsync(
-        SessionId id, SubagentHistory history, CancellationToken cancellationToken)
+    private async Task<SubagentHistory?> TopUpAsync(
+        SessionId id, SubagentHistory history, bool waitForConnection, CancellationToken cancellationToken)
     {
-        if (await chat.ClientAsync(cancellationToken) is not RemoteHostClient client)
-            return history;
+        if (await ResolveClientAsync(waitForConnection, cancellationToken).ConfigureAwait(false) is not RemoteHostClient client)
+            return waitForConnection ? history : null;
         var next = history.NextSeq;
         var fresh = new List<SessionEvent>();
         while (true)
         {
-            var page = await client.GetSessionSnapshotRangeAsync(id.Value, next, 0, cancellationToken);
+            var page = await client.GetSessionSnapshotRangeAsync(id.Value, next, 0, cancellationToken)
+                .WaitAsync(cancellationToken).ConfigureAwait(false);
             var applied = 0;
             foreach (var sessionEvent in page.Events)
             {

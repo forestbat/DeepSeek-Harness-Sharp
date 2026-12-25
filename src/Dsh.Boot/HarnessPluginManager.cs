@@ -115,6 +115,8 @@ public sealed class HarnessPluginManager : IDisposable
             (names) => _cachedPackageNames = names,
             cancellationToken);
 
+    private const int MaxOptimisticSnapshotRetries = 16;
+
     /** Returns cached active plugin package identities (name and optional version) sorted deterministically. */
     public IReadOnlyList<(string Name, string? Version)> ActivePackageIdentities(CancellationToken cancellationToken = default)
     {
@@ -144,6 +146,8 @@ public sealed class HarnessPluginManager : IDisposable
                     return computed;
                 }
             }
+            if (attempt >= MaxOptimisticSnapshotRetries)
+                return computed;
         }
     }
 
@@ -374,7 +378,11 @@ public sealed class HarnessPluginManager : IDisposable
             var computed = build(this, state);
             _beforeSnapshotCacheCommit?.Invoke();
             if (!dynamic.Matches(this))
+            {
+                if (attempt >= MaxOptimisticSnapshotRetries)
+                    return computed;
                 continue;
+            }
 
             lock (_stateGate)
             {
@@ -386,6 +394,8 @@ public sealed class HarnessPluginManager : IDisposable
                     return computed;
                 }
             }
+            if (attempt >= MaxOptimisticSnapshotRetries)
+                return computed;
         }
     }
 

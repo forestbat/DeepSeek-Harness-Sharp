@@ -76,7 +76,7 @@ public static class PluginCommand
                 if (tokens.Length == 0 || tokens[0] == "list")
                 {
                     var lines = manager is not null
-                        ? manager.GetPluginSummaries().Select(summary => $"{summary.Package}: {summary.Description}")
+                        ? manager.GetPluginSummaries(invocation.Signal).Select(summary => $"{summary.Package}: {summary.Description}")
                         : catalog.PackageNames.Distinct(StringComparer.Ordinal).OrderBy(name => name, StringComparer.Ordinal);
                     var failures = manager?.LoadFailures ?? [];
                     var failed = failures.Count == 0

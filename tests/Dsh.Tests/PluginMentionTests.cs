@@ -88,6 +88,59 @@ public sealed class PluginMentionTests(PluginMentionLocalHostFixture localHostFi
                 await GuiTestEnvironment.PumpAsync(Task.Delay(150, ct));
                 Assert.Equal(failedCallsAfterFirst, failingBackend.ListCalls);
 
+                // Content search failure sets 5s cooldown and keeps it across same-machine Fleet.Changed events; reconnect clears cooldown and resets status on recovery.
+                failingBackend.ThrowOnSearch = true;
+                vm.IsSearchOpen = true;
+                vm.SearchText = "alpha";
+                var failSearchDeadline = DateTime.UtcNow.AddSeconds(5);
+                while (DateTime.UtcNow < failSearchDeadline && !vm.StatusText.Contains("内容搜索失败", StringComparison.Ordinal))
+                    await GuiTestEnvironment.PumpAsync(Task.Delay(20, ct));
+                Assert.Contains("内容搜索失败", vm.StatusText);
+                var searchCallsAfterFail = failingBackend.SearchCalls;
+                Assert.Equal(1, searchCallsAfterFail);
+
+                await using var extraClient = await remoteHost.ConnectAsync("session-change-trigger", ct);
+                var extraSession = await extraClient.CreateSessionAsync(project, ct);
+                await GuiTestEnvironment.WaitForAsync(fleet, () => fleet.Find("remote")?.Sessions.Any(s => s.SessionId == extraSession.Id) == true);
+
+                vm.SearchText = "alpha-next";
+                await GuiTestEnvironment.PumpAsync(Task.Delay(320, ct));
+                Assert.Equal(searchCallsAfterFail, failingBackend.SearchCalls);
+
+                var remoteMachine = fleet.Find("remote")!;
+                var backendBeforeRestart = failingBackend;
+                await remoteHost.StopHostAsync();
+                var dropDeadline = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < dropDeadline && remoteMachine.State == MachineConnectionState.Connected)
+                    await GuiTestEnvironment.PumpAsync(Task.Delay(20, ct));
+                Assert.NotEqual(MachineConnectionState.Connected, remoteMachine.State);
+                await GuiTestEnvironment.PumpAsync(Task.Delay(80, ct));
+
+                await remoteHost.StartHostAsync(ct);
+                var searchBaseline = ReferenceEquals(failingBackend, backendBeforeRestart) ? searchCallsAfterFail : 0;
+                failingBackend.ThrowOnSearch = false;
+                var recoverProbeDeadline = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < recoverProbeDeadline)
+                {
+                    try
+                    {
+                        await using var probeClient = await remoteHost.ConnectAsync("search-recover-probe", ct);
+                        break;
+                    }
+                    catch (Exception error) when (error is IOException or System.Net.Sockets.SocketException or InvalidOperationException)
+                    {
+                        await GuiTestEnvironment.PumpAsync(Task.Delay(25, ct));
+                    }
+                }
+                _ = await GuiTestEnvironment.PumpAsync(remoteMachine.WaitConnectedAsync(ct));
+
+                var searchRecoverDeadline = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < searchRecoverDeadline && (failingBackend.SearchCalls <= searchBaseline || !string.IsNullOrEmpty(vm.StatusText)))
+                    await GuiTestEnvironment.PumpAsync(Task.Delay(25, ct));
+                Assert.True(failingBackend.SearchCalls > searchBaseline);
+                Assert.Equal("", vm.StatusText);
+                vm.IsSearchOpen = false;
+
                 // When Plugins RPC is healthy on remote, candidate ordering must match local (sessions -> plugins -> files).
                 failingBackend.ThrowOnList = false;
                 var healthyVm = new MainViewModel(localHost.Environment.App, chat);
@@ -339,6 +392,63 @@ public sealed class PluginMentionTests(PluginMentionLocalHostFixture localHostFi
                 while (DateTime.UtcNow < gapStatusDeadline && vm.StatusText.Contains("缺", StringComparison.Ordinal))
                     await GuiTestEnvironment.PumpAsync(Task.Delay(20, ct));
                 Assert.DoesNotContain("缺", vm.StatusText);
+
+                // 3. When RPC fails around disconnect and the machine already reconnected before catch executes, bounded retry still loads Timeline.
+                await vm.DisposeAsync();
+                var sessionId2 = SessionId.Create($"dsh-replay-race-{Guid.NewGuid():N}");
+                var handle2 = await remoteHost.Environment.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!
+                    .Create(new CreateAgentOptions(sessionId2, remoteHost.Environment.App.Home.Root, new AgentOptions("test", "test-model")), ct);
+                await handle2.Agent.WhenIdle();
+                var remoteSession2 = handle2.Agent.Session;
+                remoteSession2.Append(new RequestHeaderPayload(
+                    new EpochHeader(new LlmCallConfig(Provider: "test-provider", Model: "test-model")),
+                    RequestHeaderReasons.Initial));
+                remoteSession2.Append(new TurnStartPayload(1));
+                remoteSession2.Append(new UserMessagePayload(MessageFactory.CreateUserText("race turn one")), new SurfaceOp.Append());
+                remoteSession2.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+                remoteSession2.Append(new TurnStartPayload(2));
+                remoteSession2.Append(new UserMessagePayload(MessageFactory.CreateUserText("race turn two")), new SurfaceOp.Append());
+                remoteSession2.Append(new TurnEndPayload(2, new TurnEndReason.Completed()));
+                await remoteHost.Environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(remoteSession2);
+
+                await using var raceFleet = new FleetWorkspace(new FleetWorkspaceServices(
+                    new MachineStore(localHost.Environment.App.Home), cappedOptions,
+                    () => new FleetClient([MachineSpec.Local(localHost.Root), MachineSpec.Local(remoteHost.Root, "remote-replay")], cappedOptions)));
+                using var raceChat = await HostChatSession.OpenAsync(raceFleet, localHost.Environment.App.Home.Root, null, ct);
+                var raceRemoteMachine = raceFleet.Find("remote-replay")!;
+                await raceChat.SwitchToAsync("remote-replay", sessionId2.Value, HostSessionKinds.Harness, ct);
+                _ = await GuiTestEnvironment.PumpAsync(raceRemoteMachine.WaitConnectedAsync(ct));
+                probe.HoldNextTimelineCall = true;
+                await using var raceVm = new MainViewModel(localHost.Environment.App, raceChat);
+                await GuiTestEnvironment.PumpAsync(probe.TimelineEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), ct));
+
+                await remoteHost.StopHostAsync();
+                offDeadline = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < offDeadline && raceRemoteMachine.State != MachineConnectionState.Offline)
+                    await GuiTestEnvironment.PumpAsync(Task.Delay(20, ct));
+                Assert.Equal(MachineConnectionState.Offline, raceRemoteMachine.State);
+
+                await remoteHost.StartHostAsync(ct);
+                probeDeadline = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < probeDeadline)
+                {
+                    try
+                    {
+                        await using var probeClient = await remoteHost.ConnectAsync("replay-probe-3", ct);
+                        break;
+                    }
+                    catch (Exception error) when (error is IOException or System.Net.Sockets.SocketException or InvalidOperationException)
+                    {
+                        await GuiTestEnvironment.PumpAsync(Task.Delay(25, ct));
+                    }
+                }
+                _ = await GuiTestEnvironment.PumpAsync(raceRemoteMachine.WaitConnectedAsync(ct));
+                Assert.Empty(raceVm.TimelineEntries);
+
+                probe.HoldNextTimelineCall = false;
+                probe.PauseTimelineGate.TrySetException(new IOException("late timeline failure after reconnect"));
+                await GuiTestEnvironment.WaitForAsync(raceVm.TimelineEntries, () => raceVm.TimelineEntries.Count == 2);
+                Assert.DoesNotContain("读取失败", raceVm.StatusText);
             }
             finally
             {
@@ -415,6 +525,18 @@ public sealed class PluginMentionTests(PluginMentionLocalHostFixture localHostFi
                 hangBackend.HangNextSnapshotRange = false;
                 coldFailures.Clear();
 
+                // While connected, a hanging projection anchor query must also respect openRpcTimeout instead of stalling OpenAsync.
+                using (var anchorPanel = new SubagentPanelViewModel(chat, openRpcTimeout: TimeSpan.FromMilliseconds(150)))
+                {
+                    hangBackend.HangNextAnchorSnapshot = true;
+                    await anchorPanel.OpenCommand.ExecuteAsync(new SubagentNodeViewModel(child.Id, parentId, 1, "one-shot", "offline-child", false))
+                        .WaitAsync(TimeSpan.FromSeconds(5), ct);
+                    Assert.True(anchorPanel.IsViewing);
+                    Assert.NotNull(anchorPanel.Viewing);
+                    Assert.NotEmpty(anchorPanel.Viewing.Messages);
+                    hangBackend.HangNextAnchorSnapshot = false;
+                }
+
                 await remoteHost.StopHostAsync().WaitAsync(TimeSpan.FromSeconds(12), ct);
                 var offDeadline = DateTime.UtcNow.AddSeconds(10);
                 while (DateTime.UtcNow < offDeadline && remoteMachine.State != MachineConnectionState.Offline)
@@ -438,10 +560,73 @@ public sealed class PluginMentionTests(PluginMentionLocalHostFixture localHostFi
                 lock (reconnectStatesWhileOffline)
                     Assert.Empty(reconnectStatesWhileOffline);
                 Assert.Equal(MachineConnectionState.Offline, remoteMachine.State);
+                Volatile.Write(ref observeOffline, false);
+
+                // When the host reconnects, cached offline Viewing resumes live catch-up and subscription updates automatically.
+                child.Append(new UserMessagePayload(MessageFactory.CreateUserText("child-after-reconnect")), new SurfaceOp.Append());
+                await remoteStore.Flush(child);
+                await remoteHost.StartHostAsync(ct);
+                var subProbeDeadline = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < subProbeDeadline)
+                {
+                    try
+                    {
+                        await using var probeClient = await remoteHost.ConnectAsync("sub-reconnect-probe", ct);
+                        break;
+                    }
+                    catch (Exception error) when (error is IOException or System.Net.Sockets.SocketException or InvalidOperationException)
+                    {
+                        await GuiTestEnvironment.PumpAsync(Task.Delay(25, ct));
+                    }
+                }
+                _ = await GuiTestEnvironment.PumpAsync(remoteMachine.WaitConnectedAsync(ct));
+                await GuiTestEnvironment.WaitForAsync(cachedPanel.Viewing!.Messages, () =>
+                    cachedPanel.Viewing!.Messages.Any(m => m.Text.Contains("child-after-reconnect", StringComparison.Ordinal)));
+
+                var reloadedChild = remoteHost.Environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Get(child.Id)!;
+                reloadedChild.Append(new UserMessagePayload(MessageFactory.CreateUserText("child-live-after-reconnect")), new SurfaceOp.Append());
+                await GuiTestEnvironment.WaitForAsync(cachedPanel.Viewing!.Messages, () =>
+                    cachedPanel.Viewing!.Messages.Any(m => m.Text.Contains("child-live-after-reconnect", StringComparison.Ordinal)));
             }
             finally
             {
                 remoteMachine.StateChanged -= onState;
+                chat.Dispose();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task SubagentPanelViewModel_DisconnectBetweenDescendantsAndRefresh_DoesNotCallWaitConnectedOrHang()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var localHost = localHostFixture.Host;
+        var parentId = SessionId.Create($"dsh-mid-parent-{Guid.NewGuid():N}");
+        var childId = SessionId.Create($"dsh-mid-child-{Guid.NewGuid():N}");
+        var localStubHost = new DisconnectMidRefreshHost(parentId, childId, static () => { });
+        var localStubMachine = new TestFleetMachine(MachineSpec.Local(), localStubHost);
+        DisconnectMidRefreshMachine? machine = null;
+        var host = new DisconnectMidRefreshHost(parentId, childId, () => machine!.SetOffline());
+        machine = new DisconnectMidRefreshMachine(MachineSpec.Local(name: "mid-drop"), host);
+
+        await HeadlessGui.RunAsync(async () =>
+        {
+            await using var fleet = new FleetWorkspace(new DisconnectMidRefreshServices(
+                localHost.Environment.App.Home,
+                () => new TestFleetClient(localStubMachine, machine)));
+            var chat = await HostChatSession.OpenAsync(fleet, localHost.Environment.App.Home.Root, null, ct);
+            try
+            {
+                await chat.SwitchToAsync("mid-drop", parentId.Value, HostSessionKinds.Harness, ct);
+                using var panel = new SubagentPanelViewModel(chat, backgroundRefreshTimeout: TimeSpan.FromMilliseconds(250));
+                panel.SetRoot(parentId);
+                await panel.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+                Assert.Equal(1, Volatile.Read(ref machine.OfflineAfterListed));
+                Assert.Equal(0, Volatile.Read(ref machine.WaitConnectedWhileOfflineCalls));
+            }
+            finally
+            {
                 chat.Dispose();
             }
         });
@@ -974,6 +1159,72 @@ public sealed class PluginMentionRuntimeTests
         Assert.Throws<OperationCanceledException>(() => spinScope.Manager.GetPluginSummaries(spinCts.Token));
         Assert.Throws<OperationCanceledException>(() => spinScope.Manager.GetPackageNames(spinCts.Token));
     }
+
+    [Fact]
+    public async Task ProductionPluginSnapshotCallers_PropagateCancellationToken_UnderSustainedCatalogChanges()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        CancellationTokenSource? activeCts = null;
+        var step = 0;
+        PluginHost? spinHost = null;
+        await using var scope = await MentionTestScope.CreateLightweightAsync(
+            "plugin-prod-cancel",
+            ct,
+            (host, _) =>
+            {
+                spinHost = host;
+                host.Catalog.Register(PluginDescriptor.For("@acme/prod-base", PluginForm.CompiledIn), () => new NoopPlugin());
+            },
+            withAgentLoop: true,
+            beforeSnapshotCacheCommit: () =>
+            {
+                var next = Interlocked.Increment(ref step);
+                spinHost!.Catalog.Register(PluginDescriptor.For($"@acme/prod-{next}", PluginForm.CompiledIn), () => new NoopPlugin());
+                if (activeCts is not null)
+                    activeCts.Cancel();
+            });
+        var manager = scope.Manager;
+        await manager.EnableAsync("@acme/prod-base");
+
+        using (var rpcCts = new CancellationTokenSource())
+        {
+            activeCts = rpcCts;
+            var rpcBackend = new HarnessRemotePluginsBackend(manager);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => rpcBackend.ListPluginsAsync(rpcCts.Token));
+        }
+        using (var mentionCts = new CancellationTokenSource())
+        {
+            activeCts = mentionCts;
+            Assert.Throws<OperationCanceledException>(() => MentionPluginInfo.FromManager(manager, mentionCts.Token));
+        }
+        using (var cmdCts = new CancellationTokenSource())
+        {
+            activeCts = cmdCts;
+            var ctx = new Context();
+            ctx.Provide("pluginManager", manager);
+            var commands = new CommandsService(ctx);
+            using var _ = PluginCommand.Register(ctx, spinHost!.Catalog);
+            var cmdAgent = await scope.CreateAgentAsync(ct);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => commands.Execute(cmdAgent, "/plugins list", cmdCts.Token));
+        }
+        using (var extCts = new CancellationTokenSource())
+        {
+            activeCts = extCts;
+            var extCtx = new Context();
+            extCtx.Provide("pluginManager", manager);
+            using var _ = DeepSeekBuiltInExtensions.Register(extCtx);
+            var registry = extCtx.Get<DeepSeekRequestExtensionRegistry>(DeepSeekRequestExtensionRegistry.ServiceName)!;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => registry.PrepareAsync(
+                new DeepSeekExtensionFieldRequest("api.deepseek.com", null, GeneratePurpose.SessionTitle, new System.Text.Json.Nodes.JsonObject(), extCts.Token)));
+        }
+
+        // Uncancelled callers under sustained concurrent writes must still complete boundedly instead of livelocking forever.
+        activeCts = null;
+        var boundedSummaries = manager.GetPluginSummaries();
+        var boundedIdentities = manager.ActivePackageIdentities();
+        Assert.NotEmpty(boundedSummaries);
+        Assert.NotEmpty(boundedIdentities);
+    }
 }
 
 [Collection("TuiTheme")]
@@ -1221,6 +1472,26 @@ public sealed class PluginMentionTuiTests
         }
         Assert.Empty(failingChat.CurrentPlugins());
         Assert.Equal(1, failingHost.Calls);
+
+        // Read-only /plugins list against an unresponsive legacy host (missing SessionEditing) must time out cleanly instead of hanging.
+        var stalledReadOnlyGate = new TaskCompletionSource<IReadOnlyList<RemotePluginInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stalledReadOnlyHost = new DelayedPluginsWorkspaceHost(stalledReadOnlyGate.Task, honorCancellation: true, supportsEditing: false);
+        tuiScope.App.Ctx.SetOwn(WorkspaceHostProp.Name, stalledReadOnlyHost);
+        using var stalledListChat = new ChatWindow(
+            tuiScope.App.Ctx,
+            await tuiScope.CreateAgentAsync(ct),
+            tuiScope.Home,
+            sessions: new RemoteTuiSessions(stalledReadOnlyHost, tuiScope.App.Ctx),
+            pluginRpcTimeout: TimeSpan.FromMilliseconds(150));
+        Type(stalledListChat, "/plugins list");
+        stalledListChat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+        if (stalledListChat.InputPane.CommandMenu?.IsActive == true)
+            stalledListChat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+        var timedOutFrame = await WaitForFrameAsync(
+            stalledListChat,
+            frame => frame.Contains("超时", StringComparison.Ordinal),
+            ct);
+        Assert.Contains("超时", timedOutFrame);
     }
 }
 
@@ -1403,9 +1674,11 @@ internal static class PluginMentionTestSupport
 
     public sealed class DelayedPluginsWorkspaceHost(
         Task<IReadOnlyList<RemotePluginInfo>> pending,
-        bool honorCancellation = true) : InMemoryWorkspaceHost, IWorkspacePlugins
+        bool honorCancellation = true,
+        bool supportsEditing = true) : InMemoryWorkspaceHost, IWorkspacePlugins
     {
-        public override bool Supports(string capability) => capability is PluginsProtocol.Capability or SessionEditingProtocol.Capability;
+        public override bool Supports(string capability)
+            => capability == PluginsProtocol.Capability || supportsEditing && capability == SessionEditingProtocol.Capability;
         public override IWorkspacePlugins Plugins => this;
         public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken = default)
             => honorCancellation ? pending.WaitAsync(cancellationToken) : pending;
@@ -1474,11 +1747,16 @@ internal static class PluginMentionTestSupport
         public Task<string> SetPluginPermissionAsync(string package, string permission, bool allowed, CancellationToken cancellationToken = default) => Task.FromResult("ok");
     }
 
-    public sealed class FailingPluginsBackend(IRemoteHostBackend inner, Action? onList = null) : DelegatingRemoteHostBackend(inner), IRemotePluginsBackend
+    public sealed class FailingPluginsBackend(IRemoteHostBackend inner, Action? onList = null)
+        : DelegatingRemoteHostBackend(inner), IRemotePluginsBackend, IRemoteSessionEditingBackend
     {
+        private int _searchCalls;
         public bool ThrowOnList { get; set; } = true;
+        public bool ThrowOnSearch { get; set; }
+        public int SearchCalls => Volatile.Read(ref _searchCalls);
         public int ListCalls { get; private set; }
         public override IRemotePluginsBackend? Plugins => this;
+        public override IRemoteSessionEditingBackend? SessionEditing => this;
         public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken)
         {
             ListCalls++;
@@ -1491,16 +1769,33 @@ internal static class PluginMentionTestSupport
             => ThrowOnList
                 ? throw new InvalidOperationException("plugins rpc offline")
                 : Inner.Plugins!.SetPluginPermissionAsync(package, permission, allowed, cancellationToken);
+        public Task<RemoteCommandResult> ExecuteSessionCommandAsync(string sessionId, string line, CancellationToken ct) => Inner.SessionEditing!.ExecuteSessionCommandAsync(sessionId, line, ct);
+        public Task<IReadOnlyList<RemoteCommandDescriptor>> ListSessionCommandsAsync(string sessionId, CancellationToken ct) => Inner.SessionEditing!.ListSessionCommandsAsync(sessionId, ct);
+        public Task RenameSessionAsync(string sessionId, string title, CancellationToken ct) => Inner.SessionEditing!.RenameSessionAsync(sessionId, title, ct);
+        public Task DeleteSessionAsync(string sessionId, CancellationToken ct) => Inner.SessionEditing!.DeleteSessionAsync(sessionId, ct);
+        public Task SetSessionApprovalPolicyAsync(string sessionId, string policy, CancellationToken ct) => Inner.SessionEditing!.SetSessionApprovalPolicyAsync(sessionId, policy, ct);
+        public Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(string rootSessionId, CancellationToken ct) => Inner.SessionEditing!.ListSubagentsAsync(rootSessionId, ct);
+        public Task<IReadOnlyList<RemoteTimelineEntry>> ListSessionTimelineAsync(string sessionId, CancellationToken ct) => Inner.SessionEditing!.ListSessionTimelineAsync(sessionId, ct);
+        public Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(string query, int limit, CancellationToken ct)
+        {
+            Interlocked.Increment(ref _searchCalls);
+            return ThrowOnSearch
+                ? throw new InvalidOperationException("search rpc offline")
+                : Inner.SessionEditing!.SearchSessionsAsync(query, limit, ct);
+        }
     }
 
     public sealed class ReplayProbeState
     {
         public long? OmitStreamSeq { get; set; }
         public long? PauseFillSeq { get; set; }
+        public bool HoldNextTimelineCall { get; set; }
         public int TimelineCalls;
         public int ResumeCalls;
         public TaskCompletionSource FillEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource PauseFillGate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource TimelineEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource PauseTimelineGate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     public sealed class ReplayTrackingBackend(IRemoteHostBackend inner, ReplayProbeState state)
@@ -1551,10 +1846,15 @@ internal static class PluginMentionTestSupport
         public Task DeleteSessionAsync(string sessionId, CancellationToken ct) => Inner.SessionEditing!.DeleteSessionAsync(sessionId, ct);
         public Task SetSessionApprovalPolicyAsync(string sessionId, string policy, CancellationToken ct) => Inner.SessionEditing!.SetSessionApprovalPolicyAsync(sessionId, policy, ct);
         public Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(string rootSessionId, CancellationToken ct) => Inner.SessionEditing!.ListSubagentsAsync(rootSessionId, ct);
-        public Task<IReadOnlyList<RemoteTimelineEntry>> ListSessionTimelineAsync(string sessionId, CancellationToken ct)
+        public async Task<IReadOnlyList<RemoteTimelineEntry>> ListSessionTimelineAsync(string sessionId, CancellationToken ct)
         {
             Interlocked.Increment(ref state.TimelineCalls);
-            return Inner.SessionEditing!.ListSessionTimelineAsync(sessionId, ct);
+            if (state.HoldNextTimelineCall)
+            {
+                state.TimelineEntered.TrySetResult();
+                await state.PauseTimelineGate.Task.WaitAsync(ct);
+            }
+            return await Inner.SessionEditing!.ListSessionTimelineAsync(sessionId, ct);
         }
         public Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(string query, int limit, CancellationToken ct) => Inner.SessionEditing!.SearchSessionsAsync(query, limit, ct);
     }
@@ -1563,13 +1863,14 @@ internal static class PluginMentionTestSupport
         : DelegatingRemoteHostBackend(inner), IRemoteSessionBackend
     {
         public bool HangNextSnapshotRange { get; set; }
+        public bool HangNextAnchorSnapshot { get; set; }
         public override IRemoteSessionBackend Session => this;
         public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken ct) => Inner.Session.ListSessionsAsync(ct);
         public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken ct) => Inner.Session.CreateSessionAsync(cwd, route, provider, ct);
         public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken ct) => Inner.Session.ResumeSessionAsync(sessionId, route, provider, ct);
         public async Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken ct)
         {
-            if (HangNextSnapshotRange)
+            if (HangNextSnapshotRange || (HangNextAnchorSnapshot && maxEvents == 1 && fromEvent > 0))
             {
                 await Task.Delay(Timeout.Infinite, ct);
             }
@@ -1579,6 +1880,105 @@ internal static class PluginMentionTestSupport
         public Task InterruptAsync(string sessionId, CancellationToken ct) => Inner.Session.InterruptAsync(sessionId, ct);
         public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken ct) => Inner.Session.ListToolsAsync(sessionId, ct);
         public Task<RemoteHostStream<RemoteSessionEvent>> SubscribeAsync(string sessionId, long fromSeq, CancellationToken ct) => Inner.Session.SubscribeAsync(sessionId, fromSeq, ct);
+    }
+
+    public sealed class DisconnectMidRefreshHost : InMemoryWorkspaceHost, IWorkspaceSessionEditing
+    {
+        private readonly SessionId _parentId;
+        private readonly SessionId _childId;
+        private readonly Action _onListed;
+
+        public DisconnectMidRefreshHost(SessionId parentId, SessionId childId, Action onListed)
+        {
+            _parentId = parentId;
+            _childId = childId;
+            _onListed = onListed;
+            Summaries.Add(new RemoteSessionSummary(parentId.Value, "/tmp/mid", HostSessionStatuses.Idle, 0, "mid", null, 0));
+            Events[parentId.Value] = [new SessionEvent { Type = SessionEventTypes.TurnStart, Seq = 0, Time = 0, Data = new TurnStartPayload(1) }];
+            Events[childId.Value] = [new SessionEvent { Type = SessionEventTypes.UserMessage, Seq = 0, Time = 0, Data = new UserMessagePayload(MessageFactory.CreateUserText("child")) }];
+        }
+
+        public override bool Supports(string capability) => capability is SessionEditingProtocol.Capability or PluginsProtocol.Capability;
+        public override IWorkspaceSessionEditing SessionEditing => this;
+
+        public Task<RemoteCommandResult> ExecuteSessionCommandAsync(string sessionId, string line, CancellationToken cancellationToken = default)
+            => Task.FromResult(new RemoteCommandResult(true, "ok", null));
+        public Task<IReadOnlyList<RemoteCommandDescriptor>> ListSessionCommandsAsync(string sessionId, CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyList<RemoteCommandDescriptor>>([]);
+        public Task RenameSessionAsync(string sessionId, string title, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task DeleteSessionAsync(string sessionId, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task SetSessionApprovalPolicyAsync(string sessionId, string policy, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(string rootSessionId, CancellationToken cancellationToken = default)
+        {
+            _onListed();
+            return Task.FromResult<IReadOnlyList<RemoteSubagentInfo>>([
+                new RemoteSubagentInfo(_childId.Value, _parentId.Value, 1, "one-shot", "mid-child", false, false, 1),
+            ]);
+        }
+        public Task<IReadOnlyList<RemoteTimelineEntry>> SessionTimelineAsync(string sessionId, CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyList<RemoteTimelineEntry>>([]);
+        public Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(string query, int limit, CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyList<RemoteSessionSearchHit>>([]);
+    }
+
+    public sealed class DisconnectMidRefreshMachine(MachineSpec spec, IWorkspaceHost host) : IWorkspaceMachine
+    {
+        private volatile int _offline;
+        public int OfflineAfterListed;
+        public int WaitConnectedWhileOfflineCalls;
+
+        public MachineSpec Machine { get; } = spec;
+        public MachineConnectionState State => _offline == 0 ? MachineConnectionState.Connected : MachineConnectionState.Offline;
+        public string? Detail => _offline == 0 ? null : "offline";
+        public HostInfo? Info => new(HostProtocol.Version, "1.0.0", "linux", "/tmp/mid");
+        public HostHelloResponse? Hello => host.Hello;
+        public IReadOnlyList<RemoteSessionSummary> Sessions => [];
+        public RemotePendingList Pending => new([], []);
+        public RemoteNotifyPage? Notifications => null;
+        public int UnreadNotifications => 0;
+        public IWorkspaceMachineNetwork Network => throw new NotSupportedException();
+        public IWorkspaceHost? CurrentClient => _offline == 0 ? host : null;
+        public event Action<IWorkspaceMachine>? StateChanged;
+        public event Action<IWorkspaceMachine>? SessionsChanged { add { } remove { } }
+        public event Action<IWorkspaceMachine>? SubagentsChanged { add { } remove { } }
+        public event Action<IWorkspaceMachine>? PendingChanged { add { } remove { } }
+        public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged { add { } remove { } }
+        public void Start() { }
+        public void RequestReconnect() { }
+        public void SetOffline()
+        {
+            Interlocked.Exchange(ref _offline, 1);
+            Interlocked.Exchange(ref OfflineAfterListed, 1);
+            StateChanged?.Invoke(this);
+        }
+        public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
+        {
+            if (_offline != 0)
+            {
+                Interlocked.Increment(ref WaitConnectedWhileOfflineCalls);
+                throw new InvalidOperationException("background refresh must not wait on offline machine");
+            }
+            return Task.FromResult(new WorkspaceHostLease(host, cancellationToken, Task.CompletedTask));
+        }
+        public IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken)
+            => host.SubscribeAsync(sessionId, fromSeq, cancellationToken);
+        public Task AttachPtyAsync(string ptyId, Stream input, Stream output, CancellationToken cancellationToken,
+            Func<IWorkspaceHost, CancellationToken, Task>? prepare = null) => throw new NotSupportedException();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    public sealed class DisconnectMidRefreshServices(HarnessHome home, Func<IWorkspaceClient> factory) : IWorkspaceServices
+    {
+        private readonly FleetWorkspaceServices _inner = new(new MachineStore(home), FleetConnectionTests.TestOptions with { AutoReconnect = false, StartLocalHost = null });
+        public HarnessHome? LocalHome => _inner.LocalHome;
+        public IMachineCatalog Store => _inner.Store;
+        public IMachineAdministration Administration => _inner.Administration;
+        public IWorkspaceClient CreateClient() => factory();
+        public IWorkspaceProxyProbe CreateProxyProbe() => _inner.CreateProxyProbe();
+        public Task SelectBorrowedOutboundAsync(string? machine, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<ProxyProbeResult> ProbeBorrowedOutboundAsync(string machine, Guid operationId, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
     }
 
     public sealed class DelegateDisposable(Func<bool> unregister) : IDisposable { public void Dispose() => unregister(); }

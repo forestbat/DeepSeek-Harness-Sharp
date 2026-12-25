@@ -686,6 +686,7 @@ public sealed class MeshAndGuiRegressionTests
 
         public void Start() { }
         public void RequestReconnect() { }
+        public IWorkspaceHost? CurrentClient => State == MachineConnectionState.Connected ? (_host ?? _remoteClient) : null;
         public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
         {

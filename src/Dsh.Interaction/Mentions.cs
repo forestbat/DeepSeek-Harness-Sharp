@@ -15,8 +15,8 @@ public sealed record MentionSessionInfo(string Id, string? Title, string? Summar
 
 public sealed record MentionPluginInfo(string Package, string? Description, bool Enabled, bool Installed = true)
 {
-    public static IReadOnlyList<MentionPluginInfo> FromManager(HarnessPluginManager manager)
-        => [.. manager.GetPluginSummaries().Select(summary => new MentionPluginInfo(summary.Package, summary.Description, summary.Enabled, summary.Installed))];
+    public static IReadOnlyList<MentionPluginInfo> FromManager(HarnessPluginManager manager, CancellationToken cancellationToken = default)
+        => [.. manager.GetPluginSummaries(cancellationToken).Select(summary => new MentionPluginInfo(summary.Package, summary.Description, summary.Enabled, summary.Installed))];
 
     public static MentionPluginInfo FromRemote(RemotePluginInfo plugin)
         => new(plugin.Package, plugin.Description, plugin.Enabled, plugin.Installed);
@@ -62,13 +62,13 @@ public sealed class MentionPluginCache
         }
     }
 
-    public IReadOnlyList<MentionPluginInfo> GetOrRefresh(HarnessPluginManager manager)
+    public IReadOnlyList<MentionPluginInfo> GetOrRefresh(HarnessPluginManager manager, CancellationToken cancellationToken = default)
     {
         var version = manager.StateVersion;
         var (cached, _, epoch, _, _) = Read(version: version, enforceTtl: false);
         if (cached is not null)
             return cached;
-        var loaded = MentionPluginInfo.FromManager(manager);
+        var loaded = MentionPluginInfo.FromManager(manager, cancellationToken);
         Store(loaded, version: version, epoch: epoch);
         return loaded;
     }

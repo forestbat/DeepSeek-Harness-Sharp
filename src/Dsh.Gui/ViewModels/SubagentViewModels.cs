@@ -60,21 +60,32 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
     private readonly Dictionary<SessionId, SubagentNodeViewModel> _byId = [];
     private readonly CancellationTokenSource _lifetime = new();
     private static readonly TimeSpan DefaultOpenRpcTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan DefaultBackgroundRefreshTimeout = TimeSpan.FromSeconds(5);
     private readonly TimeSpan _openRpcTimeout;
+    private readonly TimeSpan _backgroundRefreshTimeout;
     private SessionId? _root;
     private bool _disposed;
+    private bool _wasConnected;
     private long _refreshGeneration;
     private Task? _refreshTask;
     private bool _refreshRequested;
     public event Action<string>? Failed;
 
-    public SubagentPanelViewModel(HostChatSession chat, TimeSpan? openRpcTimeout = null)
+    public SubagentPanelViewModel(
+        HostChatSession chat,
+        TimeSpan? openRpcTimeout = null,
+        TimeSpan? backgroundRefreshTimeout = null)
     {
         var timeout = openRpcTimeout ?? DefaultOpenRpcTimeout;
+        var refreshTimeout = backgroundRefreshTimeout ?? DefaultBackgroundRefreshTimeout;
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(refreshTimeout, TimeSpan.Zero);
         _openRpcTimeout = timeout;
+        _backgroundRefreshTimeout = refreshTimeout;
         _chat = chat;
         _directory = new SubagentDirectory(chat);
+        _wasConnected = _chat.TryGetConnectedClient() is not null;
+        _chat.Fleet.Changed += OnFleetChanged;
     }
 
     public ObservableCollection<SubagentNodeViewModel> Nodes { get; } = [];
@@ -153,20 +164,39 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
         }
     }
 
-    private bool IsCurrentMachineConnected() => _chat.Fleet.Find(_chat.Machine) is { State: MachineConnectionState.Connected };
+    private void OnFleetChanged()
+    {
+        if (_disposed || _lifetime.IsCancellationRequested)
+            return;
+        var connected = _chat.TryGetConnectedClient() is not null;
+        var reconnected = connected && !_wasConnected;
+        _wasConnected = connected;
+        if (reconnected && (_root is not null || Viewing?.NeedsLiveResume == true))
+            Refresh();
+    }
 
     private async Task RefreshCoreAsync()
     {
         if (_disposed || _lifetime.IsCancellationRequested)
             return;
-        var cancellationToken = _lifetime.Token;
         var root = _root;
         var generation = _refreshGeneration;
-        // Background refreshes must not call ClientAsync when offline, otherwise WaitConnectedAsync wakes parked capped machines.
-        if (root is { } && !IsCurrentMachineConnected())
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        timeout.CancelAfter(_backgroundRefreshTimeout);
+        var activeViewing = Viewing;
+        IReadOnlyList<RemoteSubagentInfo>? entries;
+        try
+        {
+            // Background refreshes resolve only the published connected client atomically and never wake parked capped machines.
+            entries = root is { } rootId
+                ? await _directory.TryDescendantsBackgroundAsync(rootId, timeout.Token).WaitAsync(timeout.Token)
+                : [];
+        }
+        catch (OperationCanceledException) when (!_disposed && !_lifetime.IsCancellationRequested)
+        {
             return;
-        var entries = root is { } rootId ? await _directory.DescendantsAsync(rootId, cancellationToken) : [];
-        if (_disposed || root != _root || generation != _refreshGeneration)
+        }
+        if (entries is null || _disposed || root != _root || generation != _refreshGeneration)
             return;
         var seen = new HashSet<SessionId>();
         var ordered = new List<SubagentNodeViewModel>();
@@ -193,8 +223,18 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
             }
             ordered.Add(node);
         }
-        // 刷新只补新事件: 目录每变一次就整段重下所有兄弟的历史, 会让"有子代理在跑"的会话一直卡在下载上。
-        await Task.WhenAll(ordered.Select(node => _directory.RefreshAsync(node.Id, cancellationToken)));
+        try
+        {
+            // 刷新只补新事件: 目录每变一次就整段重下所有兄弟的历史, 会让"有子代理在跑"的会话一直卡在下载上。
+            var refreshed = await Task.WhenAll(ordered.Select(node => _directory.TryRefreshBackgroundAsync(node.Id, timeout.Token)))
+                .WaitAsync(timeout.Token);
+            if (refreshed.Any(item => item is null))
+                return;
+        }
+        catch (OperationCanceledException) when (!_disposed && !_lifetime.IsCancellationRequested)
+        {
+            return;
+        }
         if (_disposed || root != _root || generation != _refreshGeneration)
             return;
         foreach (var stale in _byId.Keys.Where(id => !seen.Contains(id)).ToList())
@@ -204,6 +244,19 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
         foreach (var node in ordered)
             Nodes.Add(node);
         SyncState();
+
+        if (activeViewing is { NeedsLiveResume: true } && ReferenceEquals(activeViewing, Viewing))
+        {
+            try
+            {
+                var latest = await _directory.TryRefreshBackgroundAsync(activeViewing.SessionId, timeout.Token).WaitAsync(timeout.Token);
+                if (latest is not null && ReferenceEquals(activeViewing, Viewing) && !_disposed)
+                    activeViewing.ResumeAfterReconnect(latest);
+            }
+            catch (OperationCanceledException) when (!_disposed && !_lifetime.IsCancellationRequested)
+            {
+            }
+        }
     }
 
 
@@ -235,7 +288,8 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
             return;
         var root = _root;
         SubagentHistory history;
-        if (!IsCurrentMachineConnected())
+        CancellationTokenSource? openTimeout = null;
+        if (_chat.TryGetConnectedClient() is null)
         {
             if (_directory.TryGetCachedHistory(node.Id) is not { } cached)
             {
@@ -247,21 +301,24 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
         }
         else
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-            timeout.CancelAfter(_openRpcTimeout);
+            openTimeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+            openTimeout.CancelAfter(_openRpcTimeout);
             // 先让本机副本追平(通常只是空页), 再交给会话视图: 打开长会话的代价因此是一次而不是每次刷新。
-            history = await _directory.RefreshAsync(node.Id, timeout.Token).WaitAsync(timeout.Token);
+            history = await _directory.RefreshAsync(node.Id, openTimeout.Token).WaitAsync(openTimeout.Token);
         }
-        if (_disposed || root != _root)
-            return;
-        Viewing?.Dispose();
-        Current = node;
-        // 会话视图先挂上、再分片投影: 首屏在第一批之后就能出现, 不必等整段历史铺完。
-        var viewing = new SubagentConversationViewModel(_chat, _directory, node.Id);
-        Viewing = viewing;
-        IsViewing = true;
-        RefreshNavigation();
-        await viewing.ProjectAsync(history);
+        using (openTimeout)
+        {
+            if (_disposed || root != _root)
+                return;
+            Viewing?.Dispose();
+            Current = node;
+            // 会话视图先挂上、再分片投影: 首屏在第一批之后就能出现, 不必等整段历史铺完。
+            var viewing = new SubagentConversationViewModel(_chat, _directory, node.Id);
+            Viewing = viewing;
+            IsViewing = true;
+            RefreshNavigation();
+            await viewing.ProjectAsync(history, openTimeout?.Token ?? _lifetime.Token);
+        }
     }
 
     [RelayCommand]
@@ -336,6 +393,7 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
         if (_disposed)
             return;
         _disposed = true;
+        _chat.Fleet.Changed -= OnFleetChanged;
         _lifetime.Cancel();
         Close();
     }
@@ -360,6 +418,10 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
     private long _renderedSeq;
     private long _blocksEndSeq;
     private long _lastTurnEndSeq = -1;
+    private bool _needsLiveResume;
+    private bool _followingLive;
+
+    internal bool NeedsLiveResume => _needsLiveResume;
 
     public SubagentConversationViewModel(HostChatSession chat, SubagentDirectory directory, SessionId id)
     {
@@ -377,7 +439,9 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
      * 历史已经在手上(载入那一步完成): 命中投影缓存时 `Events` 只是增量, 前面的气泡直接按缓存还原,
      * 于是"重开一个长对话"的代价只剩这段时间新增的事件。
      */
-    public async Task ProjectAsync(SubagentHistory history)
+    public Task ProjectAsync(SubagentHistory history) => ProjectAsync(history, _lifetime.Token);
+
+    internal async Task ProjectAsync(SubagentHistory history, CancellationToken saveCancellationToken)
     {
         if (history.Cached is { } cached)
         {
@@ -408,13 +472,13 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
         _ = FollowAsync(history.NextSeq);
         // 这一份投影覆盖到哪儿已经定了: 存下来, 下次重开(含 GUI 重启)只剩增量。
         if (projected > 0 || history.Cached is null)
-            await SaveProjectionAsync();
+            await SaveProjectionAsync(saveCancellationToken);
     }
 
     /** 只读视图只存消息与渲染游标: 已完成回合按块追加, 活跃尾部与界面状态分开保存。 */
-    private async Task SaveProjectionAsync()
+    private async Task SaveProjectionAsync(CancellationToken cancellationToken)
     {
-        if (_renderedSeq <= 0 || _lifetime.IsCancellationRequested)
+        if (_renderedSeq <= 0 || _lifetime.IsCancellationRequested || cancellationToken.IsCancellationRequested)
             return;
         var latestBoundary = _lastTurnEndSeq >= 0 ? _lastTurnEndSeq + 1 : 0;
         var blocksEnd = Math.Clamp(Math.Max(_blocksEndSeq, latestBoundary), _blocksEndSeq, _renderedSeq);
@@ -431,12 +495,13 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
             Tail = tail,
             UiState = ProjectionCapture.CaptureUiState(Messages),
         };
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
         try
         {
-            var result = await _directory.SaveProjectionAsync(SessionId, request, _lifetime.Token);
+            var result = await _directory.SaveProjectionAsync(SessionId, request, linked.Token).WaitAsync(linked.Token);
             _blocksEndSeq = Math.Max(_blocksEndSeq, result.BlocksEndSeq);
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested || cancellationToken.IsCancellationRequested) { }
         catch (Exception error) when (error is IOException or InvalidOperationException) { }
     }
 
@@ -520,11 +585,28 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
             _transcript.Model = header.Model;
     }
 
+    internal void ResumeAfterReconnect(SubagentHistory latest)
+    {
+        if (_lifetime.IsCancellationRequested || _followingLive)
+            return;
+        ApplyBatch(latest.Events);
+        if (_renderedSeq > 0)
+            _ = SaveProjectionAsync(_lifetime.Token);
+        _ = FollowAsync(Math.Max(latest.NextSeq, _renderedSeq));
+    }
+
     private async Task FollowAsync(long fromSeq)
     {
         var machine = _chat.Fleet.Find(_chat.Machine);
-        if (machine is not { State: MachineConnectionState.Connected })
+        if (machine?.CurrentClient is null)
+        {
+            _needsLiveResume = true;
             return;
+        }
+        if (_followingLive)
+            return;
+        _followingLive = true;
+        _needsLiveResume = false;
         try
         {
             await foreach (var item in machine.SubscribeAsync(SessionId.Value, fromSeq, _lifetime.Token))
@@ -538,15 +620,23 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
                 else if (item.Event is { } sessionEvent)
                     Dispatcher.UIThread.Post(() => ApplyBatch([sessionEvent]));
             }
+            if (!_lifetime.IsCancellationRequested)
+                _needsLiveResume = true;
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
         catch (Exception error)
         {
+            if (!_lifetime.IsCancellationRequested)
+                _needsLiveResume = true;
             Dispatcher.UIThread.Post(() =>
             {
                 if (!_lifetime.IsCancellationRequested)
                     Messages.Add(new MessageViewModel("错误", error.Message, MessageKind.System, false));
             });
+        }
+        finally
+        {
+            _followingLive = false;
         }
     }
 

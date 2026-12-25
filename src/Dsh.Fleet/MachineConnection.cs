@@ -155,6 +155,9 @@ public sealed class MachineConnection : IWorkspaceMachine
         }
     }
 
+    public IWorkspaceHost? CurrentClient
+        => CurrentLease is { } lease && !lease.Lifetime.IsCancellationRequested ? lease.Client : null;
+
     /** Captures the published connection and its Host identity under the same lock. */
     internal (HostLease Lease, HostInfo Info)? CurrentHostLease
     {

@@ -73,7 +73,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private CancellationTokenSource? _contentSearch;
     private CancellationTokenSource? _switchCancellation;
     private (SessionId SessionId, long Generation, DeferredSessionWork Work) _deferredSessionWork;
+    private (SessionId SessionId, long Generation, DeferredSessionWork Attempted) _retriedSessionWork;
     private (string Machine, long UntilMs) _contentSearchCooldown;
+    private string? _contentSearchStatus;
+    private string? _timelineFailureStatus;
     private bool _wasCurrentMachineConnected;
     private const long ContentSearchCooldownMs = 5_000;
 
@@ -108,6 +111,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     /** 缺口补齐的进行中标记: 同一时刻只跑一趟, 免得同一段被反复取。 */
     private bool _gapFillRunning;
+    private (SessionId SessionId, long Generation) _gapFillPending;
 
     /** 整段历史的重放还在进行(分帧重放时包括两帧之间): 期间不许取整段历史的索引、也不许补洞。 */
     private bool _replayInProgress;
@@ -513,7 +517,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         IsSearchOpen = !IsSearchOpen;
         if (!IsSearchOpen)
+        {
             SearchText = "";
+            ClearContentSearchStatus();
+        }
     }
 
     /** 标题/workspace 立即过滤; 内容命中走防抖后的 FTS 查询, 结果回来再刷新一次。 */
@@ -531,16 +538,29 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _ = SearchContentAsync(trimmed, signal.Token);
     }
 
+    private void SetContentSearchStatus(string text)
+    {
+        _contentSearchStatus = text;
+        SetStatus(text);
+    }
+
+    private void ClearContentSearchStatus()
+    {
+        if (_contentSearchStatus is { } status && string.Equals(StatusText, status, StringComparison.Ordinal))
+            StatusText = "";
+        _contentSearchStatus = null;
+    }
+
     private async Task SearchContentAsync(string query, CancellationToken signal)
     {
         var machine = _chat.Machine;
         try
         {
             await Task.Delay(ContentSearchDebounceMs, signal);
-            if (!IsCurrentMachineConnected())
+            if (_chat.TryGetConnectedClient() is not { } client)
             {
                 if (!signal.IsCancellationRequested && !_disposed)
-                    SetStatus($"机器 {machine} 当前离线，仅筛选本地缓存标题");
+                    SetContentSearchStatus($"机器 {machine} 当前离线，仅筛选本地缓存标题");
                 return;
             }
             if (string.Equals(_contentSearchCooldown.Machine, machine, StringComparison.Ordinal)
@@ -549,12 +569,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             using var rpcTimeout = CancellationTokenSource.CreateLinkedTokenSource(signal);
             rpcTimeout.CancelAfter(BackgroundRpcTimeout);
             // 索引与库都在 host: 客户端只发查询、收命中。
-            var client = await _chat.ClientAsync(rpcTimeout.Token).WaitAsync(rpcTimeout.Token);
             var hits = await client.SessionEditing
                 .SearchSessionsAsync(query, ContentSearchLimit, rpcTimeout.Token)
                 .WaitAsync(rpcTimeout.Token);
             if (string.Equals(_contentSearchCooldown.Machine, machine, StringComparison.Ordinal))
                 _contentSearchCooldown = default;
+            ClearContentSearchStatus();
             foreach (var hit in hits)
                 _contentMatches.TryAdd(hit.SessionId, hit.Snippet);
             if (!signal.IsCancellationRequested)
@@ -568,14 +588,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _contentSearchCooldown = (machine, Environment.TickCount64 + ContentSearchCooldownMs);
             _ctx.LoggerFor("gui").Warn($"session content search timed out on {machine}");
             if (!signal.IsCancellationRequested && !_disposed)
-                SetStatus("内容搜索超时（仅筛选本地标题）");
+                SetContentSearchStatus("内容搜索超时（仅筛选本地标题）");
         }
         catch (Exception error)
         {
             _contentSearchCooldown = (machine, Environment.TickCount64 + ContentSearchCooldownMs);
             _ctx.LoggerFor("gui").Warn($"session content search failed on {machine}: {error.Message}");
             if (!signal.IsCancellationRequested && !_disposed)
-                SetStatus($"内容搜索失败（仅筛选本地标题）: {error.Message}");
+                SetContentSearchStatus($"内容搜索失败（仅筛选本地标题）: {error.Message}");
         }
     }
 
@@ -1723,10 +1743,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _subagentWatch.Stop();
     }
 
-    private IWorkspaceMachine? ConnectedCurrentMachine()
-        => _chat.Fleet.Find(_chat.Machine) is { State: MachineConnectionState.Connected } machine ? machine : null;
-
-    private bool IsCurrentMachineConnected() => ConnectedCurrentMachine() is not null;
+    private bool IsCurrentMachineConnected() => _chat.TryGetConnectedClient() is not null;
 
     private void DeferSessionWork(SessionId sessionId, long generation, DeferredSessionWork work)
     {
@@ -1738,16 +1755,41 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _deferredSessionWork = _deferredSessionWork with { Work = _deferredSessionWork.Work | work };
     }
 
-    private void ReplayDeferredSessionWork()
+    private void HandleSessionWorkFailure(SessionId id, long show, DeferredSessionWork work)
     {
-        if (_disposed || !IsCurrentMachineConnected())
+        if (_disposed || id != _chat.Id || show != _showGeneration)
             return;
-        if (_deferredSessionWork.Work == DeferredSessionWork.None
-            || _deferredSessionWork.SessionId != _chat.Id
-            || _deferredSessionWork.Generation != _showGeneration)
+        if (!IsCurrentMachineConnected())
+        {
+            DeferSessionWork(id, show, work);
             return;
-        var pending = _deferredSessionWork.Work;
-        _deferredSessionWork = default;
+        }
+        var alreadyRetried = _retriedSessionWork.SessionId == id
+            && _retriedSessionWork.Generation == show
+            && _retriedSessionWork.Attempted.HasFlag(work);
+        if (alreadyRetried)
+            return;
+        _retriedSessionWork = _retriedSessionWork.SessionId == id && _retriedSessionWork.Generation == show
+            ? _retriedSessionWork with { Attempted = _retriedSessionWork.Attempted | work }
+            : (id, show, work);
+        _ = RetryConnectedSessionWorkAsync(id, show, work);
+    }
+
+    private async Task RetryConnectedSessionWorkAsync(SessionId id, long show, DeferredSessionWork work)
+    {
+        await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
+        if (_disposed || id != _chat.Id || show != _showGeneration)
+            return;
+        if (!IsCurrentMachineConnected())
+        {
+            DeferSessionWork(id, show, work);
+            return;
+        }
+        DispatchSessionWork(work);
+    }
+
+    private void DispatchSessionWork(DeferredSessionWork pending)
+    {
         if (_replayInProgress)
         {
             var deferredDuringReplay = pending & (DeferredSessionWork.Timeline | DeferredSessionWork.GapFill);
@@ -1760,6 +1802,19 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _ = LoadTimelineAsync();
         if (!_replayInProgress && pending.HasFlag(DeferredSessionWork.GapFill) && _gaps.Count > 0)
             _ = FillGapsAsync();
+    }
+
+    private void ReplayDeferredSessionWork()
+    {
+        if (_disposed || !IsCurrentMachineConnected())
+            return;
+        if (_deferredSessionWork.Work == DeferredSessionWork.None
+            || _deferredSessionWork.SessionId != _chat.Id
+            || _deferredSessionWork.Generation != _showGeneration)
+            return;
+        var pending = _deferredSessionWork.Work;
+        _deferredSessionWork = default;
+        DispatchSessionWork(pending);
     }
 
     private void TickSubagentWatch()
@@ -1776,7 +1831,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (_disposed)
             return;
         var machine = _chat.Fleet.Find(_chat.Machine);
-        var connected = machine is { State: MachineConnectionState.Connected };
+        var connected = machine?.CurrentClient is not null;
         var reconnected = connected && !_wasCurrentMachineConnected;
         _wasCurrentMachineConnected = connected;
         var current = machine?.Sessions.FirstOrDefault(item => item.SessionId == _chat.Id.Value);
@@ -1786,11 +1841,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         RefreshSessions();
         if (connected)
         {
-            if (string.Equals(_contentSearchCooldown.Machine, _chat.Machine, StringComparison.Ordinal))
-                _contentSearchCooldown = default;
             Subagents.Refresh();
             if (reconnected)
             {
+                _retriedSessionWork = default;
+                if (string.Equals(_contentSearchCooldown.Machine, _chat.Machine, StringComparison.Ordinal))
+                    _contentSearchCooldown = default;
                 ReplayDeferredSessionWork();
                 if (IsSearchOpen && SearchText.Trim().Length >= MinContentQueryLength)
                     ScheduleContentSearch(SearchText);
@@ -2059,8 +2115,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
         catch (Exception error)
         {
-            if (!IsCurrentMachineConnected() || IsSessionMutationFailure(error))
-                DeferSessionWork(id, show, DeferredSessionWork.ModelMetadata);
+            HandleSessionWorkFailure(id, show, DeferredSessionWork.ModelMetadata);
             // 元数据只是"能不能选某个档位"的补充信息: 失败不该打断打开会话。
             _ctx.LoggerFor("gui").Warn($"session model metadata: {error.Message}");
         }
@@ -2164,6 +2219,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         var show = ++_showGeneration;
         _deferredSessionWork = default;
+        _retriedSessionWork = default;
+        _gapFillPending = default;
+        _timelineFailureStatus = null;
         _wasCurrentMachineConnected = IsCurrentMachineConnected();
         _openProbe?.Stop();
         var openMs = _chat.OpenMs;
@@ -2278,20 +2336,23 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             foreach (var entry in entries)
                 TimelineEntries.Add(new TimelineEntryViewModel(entry.Seq, entry.Time, entry.Preview));
             OnPropertyChanged(nameof(TimelineTotalEvents));
-        }
-        catch (OperationCanceledException) when (!_disposed && show == _showGeneration && !IsCurrentMachineConnected())
-        {
-            DeferSessionWork(id, show, DeferredSessionWork.Timeline);
+            if (_timelineFailureStatus is { } status && string.Equals(StatusText, status, StringComparison.Ordinal))
+                StatusText = "";
+            _timelineFailureStatus = null;
         }
         catch (OperationCanceledException)
         {
+            HandleSessionWorkFailure(id, show, DeferredSessionWork.Timeline);
         }
         catch (Exception error)
         {
-            if (!IsCurrentMachineConnected() || IsSessionMutationFailure(error))
-                DeferSessionWork(id, show, DeferredSessionWork.Timeline);
-            // 时间轴是辅助视图: 取不到就只按已渲染的消息画刻度, 不打扰用户。
-            SetStatus($"时间线读取失败: {error.Message}");
+            HandleSessionWorkFailure(id, show, DeferredSessionWork.Timeline);
+            if (IsCurrentMachineConnected())
+            {
+                // 时间轴是辅助视图: 取不到就只按已渲染的消息画刻度, 不打扰用户。
+                _timelineFailureStatus = $"时间线读取失败: {error.Message}";
+                SetStatus(_timelineFailureStatus);
+            }
         }
     }
 
@@ -2575,10 +2636,16 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
      */
     private async Task FillGapsAsync()
     {
-        if (_gapFillRunning || _disposed)
+        if (_disposed)
             return;
         var id = _chat.Id;
         var show = _showGeneration;
+        if (_gapFillRunning)
+        {
+            if (_gaps.Count > 0)
+                _gapFillPending = (id, show);
+            return;
+        }
         if (!IsCurrentMachineConnected())
         {
             if (_gaps.Count > 0)
@@ -2605,8 +2672,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 }
                 catch (Exception error)
                 {
-                    if ((!IsCurrentMachineConnected() || IsSessionMutationFailure(error)) && _gaps.Count > 0)
-                        DeferSessionWork(id, show, DeferredSessionWork.GapFill);
+                    if (_gaps.Count > 0)
+                        HandleSessionWorkFailure(id, show, DeferredSessionWork.GapFill);
                     if (!_disposed)
                         _ctx.LoggerFor("gui").Warn($"session gap fill #{gap.Start}..#{gap.End - 1} failed: {error.Message}");
                 }
@@ -2615,6 +2682,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         finally
         {
             _gapFillRunning = false;
+            var pending = _gapFillPending;
+            _gapFillPending = default;
+            if (!_disposed && pending.SessionId == _chat.Id && pending.Generation == _showGeneration && _gaps.Count > 0)
+                _ = FillGapsAsync();
         }
     }
 
@@ -3289,7 +3360,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         var manager = _ctx.Get<HarnessPluginManager>("pluginManager", strict: false);
         var isLocal = machine == MachineSpec.LocalName;
         if (isLocal && manager is not null && _ctx.GetProp("hostBackendInProcess") is true)
-            return _mentionPluginCache.GetOrRefresh(manager);
+            return _mentionPluginCache.GetOrRefresh(manager, cancellationToken);
 
         var managerVersion = isLocal && manager is not null ? manager.StateVersion : -1L;
         var (cached, staleItems, epochBefore, _, coolingDown) = _mentionPluginCache.Read(machine, managerVersion, enforceTtl: true);
@@ -3298,7 +3369,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (!isLocal && coolingDown)
             return staleItems ?? [];
 
-        if (ConnectedCurrentMachine() is null)
+        if (_chat.TryGetConnectedClient() is not { } client)
         {
             var connection = _chat.Fleet.Find(machine);
             if (!isLocal)
@@ -3317,7 +3388,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             using var rpcTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             rpcTimeout.CancelAfter(BackgroundRpcTimeout);
-            var client = await _chat.ClientAsync(rpcTimeout.Token).WaitAsync(rpcTimeout.Token);
             var plugins = await client.Plugins.ListPluginsAsync(rpcTimeout.Token).WaitAsync(rpcTimeout.Token);
             loaded = [.. plugins.Select(MentionPluginInfo.FromRemote)];
         }
@@ -3345,7 +3415,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         CancellationToken cancellationToken)
     {
         if (manager is not null)
-            return Task.FromResult(MentionPluginInfo.FromManager(manager));
+            return Task.FromResult(MentionPluginInfo.FromManager(manager, cancellationToken));
         // Compatibility fallback when embedded without a HarnessPluginManager; settings entries alone cannot prove installation.
         return Task.Run(() => MentionPluginInfo.FromSettings(_settings.ReadPluginSettings()), cancellationToken);
     }
@@ -3386,14 +3456,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             if (_chat.Machine != MachineSpec.LocalName)
             {
                 IReadOnlyList<string> remoteFiles = [];
-                if (ConnectedCurrentMachine() is { } remoteMachine)
+                if (_chat.TryGetConnectedClient() is { } client)
                 {
+                    var remoteMachine = _chat.Fleet.Find(_chat.Machine);
                     try
                     {
                         using var rpcTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                         rpcTimeout.CancelAfter(BackgroundRpcTimeout);
-                        var client = await _chat.ClientAsync(rpcTimeout.Token);
-                        var style = RemotePaths.StyleFor(remoteMachine.Info?.Platform);
+                        var style = RemotePaths.StyleFor(remoteMachine?.Info?.Platform);
                         remoteFiles = await RemoteMentions.ResolveFileCandidatesAsync(
                             client.Files, token, _chat.Header.Cwd ?? "", style, rpcTimeout.Token);
                     }

@@ -399,12 +399,10 @@ public sealed class HostChatSession : IDisposable
     {
         var skipped = new ProjectionSaveResult(0);
         if (_projections is not { } projections || request.NextSeq <= 0 || !IsHarness
-            || Fleet.Find(_machine) is not { State: MachineConnectionState.Connected })
-            return skipped;
-        if (await ClientAsync(cancellationToken).ConfigureAwait(false) is not RemoteHostClient paged)
+            || TryGetConnectedClient() is not RemoteHostClient paged)
             return skipped;
         var anchorPage = await paged.GetSessionSnapshotRangeAsync(id.Value, request.NextSeq - 1, 1, cancellationToken)
-            .ConfigureAwait(false);
+            .WaitAsync(cancellationToken).ConfigureAwait(false);
         var anchor = anchorPage.Events.FirstOrDefault();
         if (anchor is null || anchor.Seq != request.NextSeq - 1)
             return skipped;
@@ -683,6 +681,9 @@ public sealed class HostChatSession : IDisposable
             Dispatcher.UIThread.Post(() => { if (generation == _generation && !_lifetime.IsCancellationRequested) Failed?.Invoke(error.Message); });
         }
     }
+
+    internal IWorkspaceHost? TryGetConnectedClient()
+        => Fleet.Find(_machine)?.CurrentClient;
 
     public async Task<IWorkspaceHost> ClientAsync(CancellationToken cancellationToken = default)
         => (await Fleet.Find(_machine)!.WaitConnectedAsync(cancellationToken)).Client;

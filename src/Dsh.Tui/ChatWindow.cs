@@ -77,6 +77,8 @@ public sealed partial class ChatWindow : IDisposable
     private bool _agentsActive;
     private bool _exitRequested;
     private long? _exitConfirmAt;
+    private static readonly TimeSpan DefaultPluginRpcTimeout = TimeSpan.FromSeconds(2);
+    private readonly TimeSpan _pluginRpcTimeout;
     private readonly KeyBindingTable _keys;
     private readonly KeySequenceMatcher _keySequence;
     private readonly Func<bool> _unsubscribe;
@@ -94,8 +96,12 @@ public sealed partial class ChatWindow : IDisposable
         ISessionPersistence? persistence = null,
         TuiSettings? settings = null,
         ITuiAgents? agents = null,
-        ITuiSessions? sessions = null)
+        ITuiSessions? sessions = null,
+        TimeSpan? pluginRpcTimeout = null)
     {
+        var resolvedPluginTimeout = pluginRpcTimeout ?? DefaultPluginRpcTimeout;
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(resolvedPluginTimeout, TimeSpan.Zero);
+        _pluginRpcTimeout = resolvedPluginTimeout;
         _ctx = ctx;
         _agents = agents ?? new LocalTuiAgents(ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
         _sessions = sessions ?? new LocalTuiSessions(
@@ -1648,7 +1654,22 @@ public sealed partial class ChatWindow : IDisposable
             long epochBefore;
             lock (_gate)
                 epochBefore = _pluginCache.Read(enforceTtl: false).Epoch;
-            var plugins = await Task.Run(() => host.Plugins.ListPluginsAsync(_lifetime.Token), _lifetime.Token);
+            IReadOnlyList<Dsh.RemoteHost.RemotePluginInfo> plugins;
+            using var rpcTimeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+            rpcTimeout.CancelAfter(_pluginRpcTimeout);
+            try
+            {
+                plugins = await Task.Run(() => host.Plugins.ListPluginsAsync(rpcTimeout.Token), rpcTimeout.Token)
+                    .WaitAsync(rpcTimeout.Token);
+            }
+            catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                return new CommandResult.Error("读取 Host 插件列表超时，请检查连接后重试。");
+            }
             _pluginCache.Store([.. plugins.Select(MentionPluginInfo.FromRemote)], epoch: epochBefore);
             var ordered = plugins
                 .OrderBy(item => item.Enabled)

@@ -41,6 +41,8 @@ public interface IWorkspaceMachine : IAsyncDisposable
     void RequestReconnect();
 
     Task WaitSettledAsync(CancellationToken cancellationToken);
+    /** Borrows the active connected host client without blocking or triggering reconnection. */
+    IWorkspaceHost? CurrentClient => null;
     Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken);
     IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken);
     Task AttachPtyAsync(string ptyId, Stream input, Stream output, CancellationToken cancellationToken,
