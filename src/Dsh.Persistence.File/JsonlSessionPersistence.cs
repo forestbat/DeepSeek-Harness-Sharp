@@ -1600,10 +1600,26 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     {
         lock (_surfaceFoldGate)
         {
-            if (TryLoadSurfaceFold(id) is { } current && current.TotalEvents > fold.TotalEvents)
+            if (_compression != JsonlCompression.Zstd || fold.Nodes.Count > MaxCachedSurfaceNodes
+                || FindLog(id) is not { } path)
+            {
                 return false;
-            SaveSurfaceFoldLocked(id, fold);
-            return true;
+            }
+            if (ClipDurableFold(path, fold) is not { } durable)
+                return false;
+            if (TryLoadSurfaceFold(id) is { } current)
+            {
+                if (current.TotalEvents > durable.TotalEvents)
+                    return false;
+                if (current.TotalEvents == durable.TotalEvents)
+                {
+                    var merged = durable.MergeBackfillWith(current);
+                    if (merged.BackfillEquivalentTo(current))
+                        return true;
+                    durable = merged;
+                }
+            }
+            return WriteSurfaceFoldLocked(path, durable);
         }
     }
 
@@ -1612,6 +1628,16 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         if (_compression != JsonlCompression.Zstd || fold.Nodes.Count > MaxCachedSurfaceNodes
             || FindLog(id) is not { } path)
             return;
+        if (ClipDurableFold(path, fold) is not { } durable)
+            return;
+        _ = WriteSurfaceFoldLocked(path, durable);
+    }
+
+    private static SurfaceFoldSnapshot? ClipDurableFold(string path, SurfaceFoldSnapshot fold)
+        => fold.ClipTo(SessionLogIndex.TryLoad(path)?.EventCount ?? fold.TotalEvents);
+
+    private static bool WriteSurfaceFoldLocked(string path, SurfaceFoldSnapshot durable)
+    {
         try
         {
             // 条数写**折叠进度**(旁车描述的是"折到哪儿"), 但只到"已落盘"为止:
@@ -1619,12 +1645,10 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             // 反过来把日志总条数写进这一格, 就是让只折了一段的快照冒充"折完了", 下次窗口化打开少一截历史。
             // 数据库后端同样记折叠进度, 裁法也走同一个 `ClipTo`。
             var logLength = new FileInfo(path).Length;
-            if (fold.ClipTo(SessionLogIndex.TryLoad(path)?.EventCount ?? fold.TotalEvents) is not { } durable)
-                return;
             var nodes = durable.Nodes;
             var totalEvents = durable.TotalEvents;
             var header = string.Create(CultureInfo.InvariantCulture,
-                $"{SurfaceFoldMagic} {logLength} {totalEvents} {fold.ReplaceGeneration} {nodes.Count} {SurfaceFoldVersion}");
+                $"{SurfaceFoldMagic} {logLength} {totalEvents} {durable.ReplaceGeneration} {nodes.Count} {SurfaceFoldVersion}");
             var headerFrame = ZstdFrames.CompressFrame(Encoding.UTF8.GetBytes(header + "\n"));
             var payloadFrame = ZstdFrames.CompressFrame(EncodeSurfaceNodes(nodes));
             // 尾部那条尾部信息(request/header 与 request/context 的折叠值)自带一帧: 老版本没有这一帧, 读到就是没有。
@@ -1639,9 +1663,11 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
                 stream.Flush(true);
             }
             File.Move(temp, sidecar, overwrite: true);
+            return true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
+            return false;
         }
     }
 

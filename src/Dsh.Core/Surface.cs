@@ -603,8 +603,7 @@ public static class Surface
         private readonly Action<long>? _clearUnavailableGap;
         /** 常驻窗口起点: 0 表示整份日志都在内存里, 追加前的校验因此不必等前缀折叠。 */
         private readonly long _residentFrom;
-        private readonly TimeProvider _clock;
-        private readonly PrefixOffloadRetryPolicy _offloadRetryPolicy;
+        private readonly Action? _onOffloadSynced;
         private readonly FoldState _state;
         private readonly List<SurfaceFoldReplacement> _replacements = [];
         private readonly List<(long FromInclusive, long ToExclusive)> _tailRevertedOffloadRanges = [];
@@ -613,25 +612,37 @@ public static class Surface
         private long _offloadSyncCursor;
         private bool _offloadSynced;
         private bool _deferOffloadSync;
+        private bool _hasOffloadGap;
         private long _offloadSyncEpoch;
-        private int _offloadGapFailCount;
-        private long _offloadGapRetryAfterMs;
-        private TaskCompletionSource<bool>? _activeOffloadSync;
+        private ActiveOffloadSync? _activeOffloadSync;
         private HashSet<long>? _unverifiedAdoptedOffloads;
         private (SessionEvent Event, long ExpectedSeq, Plan? Plan)? _pendingPlan;
         private FrozenDictionary<long, IReadOnlyList<int>>? _offloadedSnapshot;
 
+        private sealed class ActiveOffloadSync
+        {
+            public TaskCompletionSource<bool> Foreground { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public TaskCompletionSource<bool> Explicit { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
         public Manager(Func<IReadOnlyList<SessionEvent>> logProvider, long baseSeq = 0,
             Func<long, SessionEvent?>? outsideWindow = null, long residentFrom = 0,
-            SurfaceFoldSnapshot? adopted = null, bool deferOffloadSync = false, TimeProvider? clock = null,
-            Action<long>? clearUnavailableGap = null, PrefixOffloadRetryPolicy? offloadRetryPolicy = null)
+            SurfaceFoldSnapshot? adopted = null, bool deferOffloadSync = false,
+            Action<long>? clearUnavailableGap = null)
+            : this(logProvider, baseSeq, outsideWindow, residentFrom, adopted, deferOffloadSync, clearUnavailableGap, null)
+        {
+        }
+
+        internal Manager(Func<IReadOnlyList<SessionEvent>> logProvider, long baseSeq,
+            Func<long, SessionEvent?>? outsideWindow, long residentFrom,
+            SurfaceFoldSnapshot? adopted, bool deferOffloadSync,
+            Action<long>? clearUnavailableGap, Action? onOffloadSynced)
         {
             _logProvider = logProvider;
             _outsideWindow = outsideWindow;
             _clearUnavailableGap = clearUnavailableGap;
             _residentFrom = residentFrom;
-            _clock = clock ?? TimeProvider.System;
-            _offloadRetryPolicy = offloadRetryPolicy ?? PrefixOffloadRetryPolicy.Default;
+            _onOffloadSynced = onOffloadSynced;
             _state = new FoldState();
             _lastProcessedSeq = baseSeq == 0 ? -1 : baseSeq - 1;
             if (adopted is not { } fold)
@@ -724,59 +735,47 @@ public static class Surface
 
         public bool IsOffloadSynced => Volatile.Read(ref _offloadSynced);
 
-        public PrefixOffloadRetryPolicy OffloadRetryPolicy => _offloadRetryPolicy;
-
-        public TimeSpan NextOffloadRetryDelay()
+        private bool WaitActiveOffloadSyncIfNotPaused()
         {
-            var retryAfter = Volatile.Read(ref _offloadGapRetryAfterMs);
-            if (retryAfter <= 0)
-                return TimeSpan.Zero;
-            var remaining = retryAfter - NowMs;
-            return remaining > 0 ? TimeSpan.FromMilliseconds(remaining) : TimeSpan.Zero;
-        }
-
-        private long NowMs => _clock.GetUtcNow().ToUnixTimeMilliseconds();
-
-        private bool ShouldPausePrefixOffloadSync()
-        {
-            if (Volatile.Read(ref _deferOffloadSync))
-                return true;
-            var retryAfter = Volatile.Read(ref _offloadGapRetryAfterMs);
-            return retryAfter > 0 && NowMs < retryAfter;
-        }
-
-        private void WaitActiveOffloadSyncIfNotPaused()
-        {
+            var faulted = false;
             while (true)
             {
                 Task<bool>? pending;
                 lock (_gate)
                 {
-                    pending = !Volatile.Read(ref _offloadSynced) && !ShouldPausePrefixOffloadSync()
-                        ? _activeOffloadSync?.Task
+                    pending = !Volatile.Read(ref _offloadSynced) && !Volatile.Read(ref _deferOffloadSync)
+                        ? _activeOffloadSync?.Foreground.Task
                         : null;
                 }
                 if (pending is null)
-                    return;
-                pending.GetAwaiter().GetResult();
+                    return !faulted;
+                try
+                {
+                    _ = pending.GetAwaiter().GetResult();
+                    faulted = false;
+                }
+                catch (Exception)
+                {
+                    faulted = true;
+                }
             }
         }
 
         public IReadOnlyList<int>? OffloadedIndexesFor(long seq)
         {
             var log = _logProvider();
-            if ((Volatile.Read(ref _offloadSynced) || ShouldPausePrefixOffloadSync())
+            if ((Volatile.Read(ref _offloadSynced) || Volatile.Read(ref _deferOffloadSync))
                 && Volatile.Read(ref _unverifiedAdoptedOffloads) is null
                 && TailSeq(log) <= Volatile.Read(ref _lastProcessedSeq))
             {
                 var snapshot = Volatile.Read(ref _offloadedSnapshot);
                 return snapshot is null ? null : snapshot.GetValueOrDefault(seq);
             }
-            WaitActiveOffloadSyncIfNotPaused();
+            var canSyncOffloads = WaitActiveOffloadSyncIfNotPaused();
             lock (_gate)
             {
                 log = _logProvider();
-                EnsureProcessedLocked(log);
+                EnsureProcessedLocked(log, canSyncOffloads);
                 if (_unverifiedAdoptedOffloads is { } unverified && unverified.Contains(seq))
                 {
                     SessionEvent? source;
@@ -799,11 +798,11 @@ public static class Surface
         {
             if (Volatile.Read(ref _unverifiedAdoptedOffloads) is null)
                 return OffloadedIndexesFor(sessionEvent.Seq);
-            WaitActiveOffloadSyncIfNotPaused();
+            var canSyncOffloads = WaitActiveOffloadSyncIfNotPaused();
             var seq = sessionEvent.Seq;
             lock (_gate)
             {
-                EnsureProcessedLocked(_logProvider());
+                EnsureProcessedLocked(_logProvider(), canSyncOffloads);
                 VerifyAdoptedTargetLocked(seq, sessionEvent);
                 return Volatile.Read(ref _offloadedSnapshot)?.GetValueOrDefault(seq);
             }
@@ -947,14 +946,14 @@ public static class Surface
 
         private void EnsureProcessed(IReadOnlyList<SessionEvent> log)
         {
-            WaitActiveOffloadSyncIfNotPaused();
+            var canSyncOffloads = WaitActiveOffloadSyncIfNotPaused();
             lock (_gate)
-                EnsureProcessedLocked(log);
+                EnsureProcessedLocked(log, canSyncOffloads);
         }
 
         public bool SyncPrefixOffloads()
         {
-            (Task<bool>? Pending, TaskCompletionSource<bool>? Owner, IReadOnlyList<SessionEvent> Log, long Cursor, long Limit, long Epoch, bool RetryingGap) plan;
+            (Task<bool>? Pending, ActiveOffloadSync? Owner, IReadOnlyList<SessionEvent> Log, long Cursor, long Limit, long Epoch, bool RetryingGap) plan;
             lock (_gate)
                 plan = PrepareExplicitOffloadSyncLocked();
             if (plan.Pending is { } pending)
@@ -964,23 +963,21 @@ public static class Surface
             return CompleteExplicitOffloadSync(owner, plan.Log, plan.Cursor, plan.Limit, plan.Epoch, plan.RetryingGap);
         }
 
-        private (Task<bool>? Pending, TaskCompletionSource<bool>? Owner, IReadOnlyList<SessionEvent> Log, long Cursor, long Limit, long Epoch, bool RetryingGap) PrepareExplicitOffloadSyncLocked()
+        private (Task<bool>? Pending, ActiveOffloadSync? Owner, IReadOnlyList<SessionEvent> Log, long Cursor, long Limit, long Epoch, bool RetryingGap) PrepareExplicitOffloadSyncLocked()
         {
             if (Volatile.Read(ref _offloadSynced))
                 return default;
             if (_activeOffloadSync is { } active)
-                return (active.Task, null, [], 0, 0, 0, false);
-            var retryAfter = Volatile.Read(ref _offloadGapRetryAfterMs);
-            if (retryAfter > 0 && NowMs < retryAfter)
-                return default;
-            var owner = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _activeOffloadSync = owner;
+                return (active.Explicit.Task, null, [], 0, 0, 0, false);
             var log = _logProvider();
-            return (null, owner, log, _offloadSyncCursor, Math.Min(_adoptedTotalEvents, TailSeq(log) + 1), _offloadSyncEpoch, _offloadGapFailCount > 0);
+            var limit = Math.Min(_adoptedTotalEvents, TailSeq(log) + 1);
+            var owner = new ActiveOffloadSync();
+            Volatile.Write(ref _activeOffloadSync, owner);
+            return (null, owner, log, _offloadSyncCursor, limit, _offloadSyncEpoch, _hasOffloadGap);
         }
 
         private bool CompleteExplicitOffloadSync(
-            TaskCompletionSource<bool> owner,
+            ActiveOffloadSync owner,
             IReadOnlyList<SessionEvent> log,
             long cursor,
             long limit,
@@ -993,6 +990,7 @@ public static class Surface
                     _clearUnavailableGap?.Invoke(cursor);
                 var (events, scannedThrough, hitGap) = ReadPrefixOffloadEvents(cursor, limit, Accessor(log));
                 bool synced;
+                var newlySynced = false;
                 lock (_gate)
                 {
                     if (Volatile.Read(ref _offloadSynced))
@@ -1007,41 +1005,57 @@ public static class Surface
                         synced = _offloadSyncEpoch == epoch
                             ? ApplyPrefixOffloadEventsLocked(events, scannedThrough, hitGap, limit)
                             : Volatile.Read(ref _offloadSynced);
+                        newlySynced = synced;
                     }
                     if (ReferenceEquals(_activeOffloadSync, owner))
-                        _activeOffloadSync = null;
+                        Volatile.Write(ref _activeOffloadSync, null);
                 }
-                owner.TrySetResult(synced);
+                owner.Foreground.TrySetResult(synced);
+                if (newlySynced)
+                    _onOffloadSynced?.Invoke();
+                owner.Explicit.TrySetResult(synced);
                 return synced;
             }
             catch (Exception error)
             {
                 lock (_gate)
                 {
+                    _state.Damage.Add($"prefix offload sync failed: {error.Message}");
+                    Volatile.Write(ref _deferOffloadSync, true);
                     if (ReferenceEquals(_activeOffloadSync, owner))
-                        _activeOffloadSync = null;
+                        Volatile.Write(ref _activeOffloadSync, null);
                 }
-                owner.TrySetException(error);
+                owner.Foreground.TrySetException(error);
+                owner.Explicit.TrySetException(error);
                 throw;
             }
         }
 
-        private void EnsureProcessedLocked(IReadOnlyList<SessionEvent> log)
+        private void EnsureProcessedLocked(IReadOnlyList<SessionEvent> log, bool canSyncOffloads = true)
         {
             if (_lastProcessedSeq < TailSeq(log))
                 ProcessDelta(log);
-            EnsureOffloadSyncedLocked(log);
+            if (canSyncOffloads)
+                EnsureOffloadSyncedLocked(log);
         }
 
         private void EnsureOffloadSyncedLocked(IReadOnlyList<SessionEvent> log)
         {
-            if (Volatile.Read(ref _offloadSynced) || ShouldPausePrefixOffloadSync() || _activeOffloadSync is not null)
+            if (Volatile.Read(ref _offloadSynced) || Volatile.Read(ref _deferOffloadSync) || _activeOffloadSync is not null)
                 return;
-            if (_offloadGapFailCount > 0)
-                _clearUnavailableGap?.Invoke(_offloadSyncCursor);
-            var limit = Math.Min(_adoptedTotalEvents, TailSeq(log) + 1);
-            var (events, scannedThrough, hitGap) = ReadPrefixOffloadEvents(_offloadSyncCursor, limit, Accessor(log));
-            ApplyPrefixOffloadEventsLocked(events, scannedThrough, hitGap, limit);
+            try
+            {
+                if (_hasOffloadGap)
+                    _clearUnavailableGap?.Invoke(_offloadSyncCursor);
+                var limit = Math.Min(_adoptedTotalEvents, TailSeq(log) + 1);
+                var (events, scannedThrough, hitGap) = ReadPrefixOffloadEvents(_offloadSyncCursor, limit, Accessor(log));
+                ApplyPrefixOffloadEventsLocked(events, scannedThrough, hitGap, limit);
+            }
+            catch (Exception error)
+            {
+                _state.Damage.Add($"prefix offload sync failed: {error.Message}");
+                Volatile.Write(ref _deferOffloadSync, true);
+            }
         }
 
         private static (List<SessionEvent> Events, long ScannedThrough, bool HitGap) ReadPrefixOffloadEvents(
@@ -1109,7 +1123,8 @@ public static class Surface
                 _offloadSyncCursor = scannedThrough;
             if (hitGap)
             {
-                RecordOffloadGapFailureLocked();
+                _hasOffloadGap = true;
+                Volatile.Write(ref _deferOffloadSync, true);
                 if (changed)
                     _state.ReplaceGeneration += 1;
                 PublishOffloadedSnapshotLocked();
@@ -1117,8 +1132,7 @@ public static class Surface
             }
             Volatile.Write(ref _deferOffloadSync, false);
             _offloadSyncCursor = limit;
-            _offloadGapFailCount = 0;
-            Volatile.Write(ref _offloadGapRetryAfterMs, 0);
+            _hasOffloadGap = false;
             _tailRevertedOffloadRanges.Clear();
             if (changed)
                 _state.ReplaceGeneration += 1;
@@ -1135,13 +1149,6 @@ public static class Surface
                     return true;
             }
             return false;
-        }
-
-        private void RecordOffloadGapFailureLocked()
-        {
-            _offloadGapFailCount += 1;
-            var delayMs = (long)_offloadRetryPolicy.DelayForAttempt(_offloadGapFailCount).TotalMilliseconds;
-            Volatile.Write(ref _offloadGapRetryAfterMs, NowMs + Math.Max(1L, delayMs));
         }
 
         /**
@@ -1181,9 +1188,8 @@ public static class Surface
                 Volatile.Write(ref _unverifiedAdoptedOffloads, null);
                 _offloadSyncCursor = 0;
                 _offloadSyncEpoch += 1;
-                _offloadGapFailCount = 0;
-                Volatile.Write(ref _offloadGapRetryAfterMs, 0);
-                _activeOffloadSync = null;
+                _hasOffloadGap = false;
+                Volatile.Write(ref _activeOffloadSync, null);
                 Volatile.Write(ref _deferOffloadSync, false);
                 Volatile.Write(ref _offloadSynced, false);
                 _state.Nodes.Clear();
@@ -1248,38 +1254,5 @@ public static class Surface
             if (offloadsDirty)
                 PublishOffloadedSnapshotLocked();
         }
-    }
-}
-
-/**
- * Policy governing prefix offload gap retries during windowed recovery.
- * The default 1s initial delay coalesces synchronous derive bursts across frames before doubling up to 60s, while bounding background backfill retries to 4 attempts so permanent gaps never hold background workers indefinitely.
- */
-public readonly record struct PrefixOffloadRetryPolicy
-{
-    public static PrefixOffloadRetryPolicy Default { get; } = new(TimeSpan.FromSeconds(1), TimeSpan.FromMinutes(1), 4);
-
-    public PrefixOffloadRetryPolicy(TimeSpan initialDelay, TimeSpan maxDelay, int maxBackgroundRetries = 4)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(initialDelay, TimeSpan.Zero);
-        ArgumentOutOfRangeException.ThrowIfLessThan(maxDelay, initialDelay);
-        ArgumentOutOfRangeException.ThrowIfNegative(maxBackgroundRetries);
-        InitialDelay = initialDelay;
-        MaxDelay = maxDelay;
-        MaxBackgroundRetries = maxBackgroundRetries;
-    }
-
-    public TimeSpan InitialDelay { get; }
-
-    public TimeSpan MaxDelay { get; }
-
-    public int MaxBackgroundRetries { get; }
-
-    internal TimeSpan DelayForAttempt(int failureCount)
-    {
-        var initialMs = Math.Max(1.0, InitialDelay.TotalMilliseconds);
-        var maxMs = Math.Max(initialMs, MaxDelay.TotalMilliseconds);
-        var factor = Math.Pow(2, Math.Max(0, Math.Min(30, failureCount - 1)));
-        return TimeSpan.FromMilliseconds(Math.Min(maxMs, initialMs * factor));
     }
 }

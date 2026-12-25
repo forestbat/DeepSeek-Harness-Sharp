@@ -477,7 +477,7 @@ public sealed class SessionFoldCheckpointTests : IDisposable
     }
 
     [Fact]
-    public async Task ExplicitFalseOffloadTracked_KeepsSyncDeferredAfterGapFailure_UntilBackgroundRetryRecovers()
+    public async Task ExplicitFalseOffloadTracked_KeepsSyncDeferredAfterGapFailure_UntilExplicitSyncRecovers()
     {
         var ct = TestContext.Current.CancellationToken;
         using var persistence = new JsonlSessionPersistence(_root, compression: JsonlCompression.Zstd);
@@ -517,13 +517,13 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         }
 
         var saved = persistence.TryLoadSurfaceFold(header.Id)!;
-        persistence.SaveSurfaceFold(header.Id, saved with { OffloadedImages = null, OffloadTracked = false });
+        persistence.SaveSurfaceFold(header.Id, saved with { RequestHeader = null, RequestContext = null, OffloadedImages = null, OffloadTracked = false });
 
         var offloadSeq = imgUser!.Seq + 2;
         var offloadAttempts = 0;
-        var miss = true;
-        var retryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseRetry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var miss = 1;
+        var initialGapHit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var backfillSaved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var counted = new CountingWindowPersistence(
             persistence,
             onReadPage: () => { },
@@ -531,26 +531,30 @@ public sealed class SessionFoldCheckpointTests : IDisposable
             {
                 if (seq == offloadSeq)
                 {
-                    var attempt = Interlocked.Increment(ref offloadAttempts);
-                    if (attempt == 1 && miss)
-                        throw new SessionEventUnavailableException(seq);
-                    if (attempt == 2)
+                    Interlocked.Increment(ref offloadAttempts);
+                    if (Volatile.Read(ref miss) == 1)
                     {
-                        retryEntered.TrySetResult();
-                        releaseRetry.Task.GetAwaiter().GetResult();
+                        initialGapHit.TrySetResult();
+                        throw new SessionEventUnavailableException(seq);
                     }
                 }
                 return innerRead(seq);
+            },
+            onSaveBackfill: (id, fold) =>
+            {
+                var ok = persistence.TrySaveBackfillSurfaceFold(id, fold);
+                backfillSaved.TrySetResult();
+                return ok;
             });
 
-        var retryPolicy = new PrefixOffloadRetryPolicy(TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(80), maxBackgroundRetries: 3);
         Session restored;
         using (var reader = counted.Open(header.Id, SessionAccess.Read))
-            restored = SessionRestore.Restore(header.Id, counted, reader, retryPolicy: retryPolicy);
+            restored = SessionRestore.Restore(header.Id, counted, reader);
 
-        // Background retry reaches attempt 2 after initial gap failure and pauses at releaseRetry; derive path stays deferred without blocking or reading prefix.
-        await retryEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
-        await Task.Delay(35, ct);
+        await initialGapHit.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await backfillSaved.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        // Initial gap leaves sync deferred and persists header/context backfill with OffloadTracked = false; derive/index queries never scan the prefix.
         var deriveElapsed = System.Diagnostics.Stopwatch.StartNew();
         var derivedDuringGap = restored.DeriveMessages();
         var offloadsDuringGap = restored.SurfaceManager.OffloadedIndexesFor(lastResidentUser!.Seq);
@@ -558,22 +562,24 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         Assert.Equal(4, derivedDuringGap.Count);
         Assert.Null(offloadsDuringGap);
         Assert.False(restored.SurfaceManager.IsOffloadSynced);
-        Assert.Equal(2, Volatile.Read(ref offloadAttempts));
+        Assert.Equal(1, Volatile.Read(ref offloadAttempts));
         Assert.True(deriveElapsed.Elapsed < TimeSpan.FromSeconds(1), $"DeriveMessages blocked for {deriveElapsed.Elapsed}");
+        var duringGapFold = persistence.TryLoadSurfaceFold(header.Id)!;
+        Assert.False(duringGapFold.OffloadTracked);
+        Assert.Equal(expectedHeader.Config.Model, duringGapFold.RequestHeader?.Config.Model);
+        Assert.Equal(expectedContext.Model, duringGapFold.RequestContext?.Model);
 
-        // Recover page and release background retry: offload sync succeeds, clears defer, and upgrades persisted checkpoint.
-        miss = false;
-        releaseRetry.TrySetResult();
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-        while ((!restored.SurfaceManager.IsOffloadSynced || persistence.TryLoadSurfaceFold(header.Id)?.OffloadTracked != true)
-               && DateTime.UtcNow < deadline)
-        {
-            await Task.Delay(15, ct);
-        }
+        // Once the gap clears, explicit SyncPrefixOffloads completes the prefix scan, clears defer, and upgrades the persisted checkpoint.
+        Volatile.Write(ref miss, 0);
+        Assert.True(restored.SurfaceManager.SyncPrefixOffloads());
+        Assert.Equal(2, Volatile.Read(ref offloadAttempts));
         Assert.True(restored.SurfaceManager.IsOffloadSynced);
         var upgraded = persistence.TryLoadSurfaceFold(header.Id)!;
         Assert.True(upgraded.OffloadTracked);
         Assert.NotNull(upgraded.OffloadedImages);
+        Assert.Equal(expectedHeader.Config.Model, upgraded.RequestHeader?.Config.Model);
+        Assert.Equal(expectedContext.Model, upgraded.RequestContext?.Model);
+        Assert.Equal([0], restored.SurfaceManager.OffloadedIndexesFor(imgUser.Seq));
         Assert.True(Assert.IsType<ImageBlock>(restored.DeriveMessages()[0].Content[0]).Offloaded);
     }
 
@@ -752,6 +758,300 @@ public sealed class SessionFoldCheckpointTests : IDisposable
             if (rawPersistence is IDisposable disposable)
                 disposable.Dispose();
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExplicitSyncPrefixOffloads_AfterGapFailure_CoalescesConcurrentCallers_AndUpgradesCheckpoint(bool useDatabase)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        ISessionPersistence persistence = useDatabase
+            ? new DatabaseSessionPersistence(Path.Combine(_root, "explicit-sync-upgrade.db"))
+            : new JsonlSessionPersistence(_root, compression: JsonlCompression.Zstd);
+        try
+        {
+            var header = NewHeader();
+            var expectedHeader = new EpochHeader(new LlmCallConfig(Provider: "deepseek", Model: "deepseek-chat"));
+            var expectedContext = new RequestContextPayload("deepseek", "deepseek-chat", 128_000);
+            var img = new ImageAttachmentRef(new string('c', 64), "image/png", 1024, 512, 512, "explicit-sync.png");
+            SessionEvent? imgUser = null;
+            SessionEvent? lastResidentUser = null;
+            using (var handle = persistence.Create(header))
+            {
+                var session = Session.Create(header.Id, header: header);
+                session.AttachSequencer(handle.Sequencer);
+                handle.Append([
+                    session.Append(new RequestHeaderPayload(expectedHeader, RequestHeaderReasons.Initial)),
+                    session.Append(expectedContext),
+                    session.Append(new TurnStartPayload(1)),
+                    imgUser = session.Append(new UserMessagePayload(MessageFactory.CreateUserMessage([new ImageBlock(img)])), new SurfaceOp.Append()),
+                    session.Append(new TurnEndPayload(1, new TurnEndReason.Completed())),
+                ]);
+                handle.Flush();
+                handle.Append([
+                    session.Append(new ImageOffloadPayload([new ImageOffloadTarget(imgUser.Seq, [0])])),
+                ]);
+                handle.Flush();
+                for (var turn = 2; turn <= 4; turn += 1)
+                {
+                    handle.Append([
+                        session.Append(new TurnStartPayload(turn)),
+                        lastResidentUser = session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"turn {turn}")), new SurfaceOp.Append()),
+                        session.Append(new TurnEndPayload(turn, new TurnEndReason.Completed())),
+                    ]);
+                    handle.Flush();
+                }
+                _ = session.DeriveMessages();
+                persistence.SaveSurfaceFold(header.Id, session.FoldSnapshotIfDue()!);
+            }
+
+            var saved = persistence.TryLoadSurfaceFold(header.Id)!;
+            persistence.SaveSurfaceFold(header.Id, saved with { RequestHeader = null, RequestContext = null, OffloadedImages = null, OffloadTracked = false });
+
+            var offloadSeq = imgUser!.Seq + 2;
+            var offloadAttempts = 0;
+            var miss = 1;
+            var initialGapHit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var backfillSaved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var recoveryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseRecovery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var counted = new CountingWindowPersistence(
+                persistence,
+                onReadPage: () => { },
+                interceptPage: (seq, innerRead) =>
+                {
+                    if (seq == offloadSeq)
+                    {
+                        var attempt = Interlocked.Increment(ref offloadAttempts);
+                        if (attempt == 1 && Volatile.Read(ref miss) == 1)
+                        {
+                            initialGapHit.TrySetResult();
+                            throw new SessionEventUnavailableException(seq);
+                        }
+                        if (attempt == 2)
+                        {
+                            recoveryEntered.TrySetResult();
+                            releaseRecovery.Task.GetAwaiter().GetResult();
+                        }
+                    }
+                    return innerRead(seq);
+                },
+                onSaveBackfill: (id, fold) =>
+                {
+                    var ok = persistence.TrySaveBackfillSurfaceFold(id, fold);
+                    backfillSaved.TrySetResult();
+                    return ok;
+                });
+
+            Session restored;
+            using (var reader = counted.Open(header.Id, SessionAccess.Read))
+                restored = SessionRestore.Restore(header.Id, counted, reader);
+
+            await initialGapHit.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            await backfillSaved.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            // While deferred after initial gap failure, repeated DeriveMessages / OffloadedIndexesFor do not scan the prefix.
+            _ = restored.DeriveMessages();
+            _ = restored.SurfaceManager.OffloadedIndexesFor(lastResidentUser!.Seq);
+            Assert.Equal(1, Volatile.Read(ref offloadAttempts));
+            Assert.False(restored.SurfaceManager.IsOffloadSynced);
+
+            // Recover the page and trigger concurrent explicit SyncPrefixOffloads callers while foreground queries also stay non-blocking.
+            Volatile.Write(ref miss, 0);
+            var syncOne = Task.Run(() => restored.SurfaceManager.SyncPrefixOffloads(), ct);
+            await recoveryEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            var syncTwo = Task.Run(() => restored.SurfaceManager.SyncPrefixOffloads(), ct);
+            await Task.Delay(30, ct);
+            var deriveWatch = System.Diagnostics.Stopwatch.StartNew();
+            Assert.Equal(4, restored.DeriveMessages().Count);
+            Assert.Null(restored.SurfaceManager.OffloadedIndexesFor(lastResidentUser.Seq));
+            deriveWatch.Stop();
+            Assert.True(deriveWatch.Elapsed < TimeSpan.FromSeconds(1), $"DeriveMessages blocked while explicit sync was in flight: {deriveWatch.Elapsed}");
+            Assert.Equal(2, Volatile.Read(ref offloadAttempts));
+
+            releaseRecovery.TrySetResult();
+            var results = await Task.WhenAll(syncOne, syncTwo).WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal([true, true], results);
+            Assert.True(restored.SurfaceManager.IsOffloadSynced);
+            var upgraded = persistence.TryLoadSurfaceFold(header.Id)!;
+            Assert.True(upgraded.OffloadTracked);
+            Assert.NotNull(upgraded.OffloadedImages);
+            Assert.Equal(expectedHeader.Config.Model, upgraded.RequestHeader?.Config.Model);
+            Assert.Equal(expectedContext.Model, upgraded.RequestContext?.Model);
+            Assert.Equal([0], restored.SurfaceManager.OffloadedIndexesFor(imgUser.Seq));
+            Assert.True(Assert.IsType<ImageBlock>(restored.DeriveMessages()[0].Content[0]).Offloaded);
+        }
+        finally
+        {
+            if (persistence is IDisposable disposable)
+                disposable.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SameTotalEvents_ConcurrentBackfillMerge_PreservesBothOffloadAndHeaderContext(bool useDatabase)
+    {
+        ISessionPersistence persistence = useDatabase
+            ? new DatabaseSessionPersistence(Path.Combine(_root, "merge.db"))
+            : new JsonlSessionPersistence(_root, compression: JsonlCompression.Zstd);
+        try
+        {
+            var header = NewHeader();
+            var expectedHeader = new EpochHeader(new LlmCallConfig(Provider: "deepseek", Model: "deepseek-chat"));
+            var expectedContext = new RequestContextPayload("deepseek", "deepseek-chat", 128_000);
+            var img = new ImageAttachmentRef(new string('d', 64), "image/png", 1024, 512, 512, "merge.png");
+            SurfaceFoldSnapshot fullFold;
+            using (var handle = persistence.Create(header))
+            {
+                var session = Session.Create(header.Id, header: header);
+                session.AttachSequencer(handle.Sequencer);
+                handle.Append([
+                    session.Append(new RequestHeaderPayload(expectedHeader, RequestHeaderReasons.Initial)),
+                    session.Append(expectedContext),
+                    session.Append(new TurnStartPayload(1)),
+                ]);
+                var imgUser = session.Append(new UserMessagePayload(MessageFactory.CreateUserMessage([new ImageBlock(img)])), new SurfaceOp.Append());
+                handle.Append([imgUser, session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()))]);
+                handle.Flush();
+                handle.Append([session.Append(new ImageOffloadPayload([new ImageOffloadTarget(imgUser.Seq, [0])]))]);
+                handle.Flush();
+                for (var turn = 2; turn <= 3; turn += 1)
+                {
+                    handle.Append([
+                        session.Append(new TurnStartPayload(turn)),
+                        session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"turn {turn}")), new SurfaceOp.Append()),
+                        session.Append(new TurnEndPayload(turn, new TurnEndReason.Completed())),
+                    ]);
+                    handle.Flush();
+                }
+                _ = session.DeriveMessages();
+                fullFold = session.FoldSnapshotIfDue()!;
+            }
+
+            // 1. Offload-synced checkpoint without header/context followed by header/context backfill without offload sync preserves both.
+            persistence.SaveSurfaceFold(header.Id, fullFold with
+            {
+                RequestHeader = null,
+                RequestContext = null,
+                ToolHistory = null,
+                ToolHistoryLastSeq = null,
+            });
+            Assert.True(persistence.TrySaveBackfillSurfaceFold(header.Id, fullFold with
+            {
+                OffloadTracked = false,
+                OffloadedImages = null,
+                ToolHistory = null,
+                ToolHistoryLastSeq = null,
+                ReplaceGeneration = Math.Max(0, fullFold.ReplaceGeneration - 1),
+            }));
+            var mergedOne = persistence.TryLoadSurfaceFold(header.Id)!;
+            Assert.True(mergedOne.OffloadTracked);
+            Assert.NotNull(mergedOne.OffloadedImages);
+            Assert.Equal(expectedHeader.Config.Model, mergedOne.RequestHeader?.Config.Model);
+            Assert.Equal(expectedContext.Model, mergedOne.RequestContext?.Model);
+            Assert.Equal(fullFold.ReplaceGeneration, mergedOne.ReplaceGeneration);
+
+            // 2. Header/context checkpoint without offload sync followed by offload-synced backfill without header/context preserves both.
+            persistence.SaveSurfaceFold(header.Id, fullFold with
+            {
+                OffloadTracked = false,
+                OffloadedImages = null,
+            });
+            Assert.True(persistence.TrySaveBackfillSurfaceFold(header.Id, fullFold with
+            {
+                RequestHeader = null,
+                RequestContext = null,
+                ToolHistory = null,
+                ToolHistoryLastSeq = null,
+            }));
+            var mergedTwo = persistence.TryLoadSurfaceFold(header.Id)!;
+            Assert.True(mergedTwo.OffloadTracked);
+            Assert.NotNull(mergedTwo.OffloadedImages);
+            Assert.Equal(expectedHeader.Config.Model, mergedTwo.RequestHeader?.Config.Model);
+            Assert.Equal(expectedContext.Model, mergedTwo.RequestContext?.Model);
+            Assert.Equal(fullFold.TotalEvents, mergedTwo.TotalEvents);
+        }
+        finally
+        {
+            if (persistence is IDisposable disposable)
+                disposable.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task DatabaseSaveSurfaceFold_RejectsStaleGeneration_WhenGenerationChangesBetweenReadAndTransaction()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var db = new DatabaseSessionPersistence(Path.Combine(_root, "gen-race.db"));
+        var header = NewHeader();
+        var expectedHeader = new EpochHeader(new LlmCallConfig(Provider: "deepseek", Model: "deepseek-chat"));
+        var expectedContext = new RequestContextPayload("deepseek", "deepseek-chat", 128_000);
+        SurfaceFoldSnapshot foldGen0;
+        SurfaceFoldSnapshot foldGen1;
+        SessionLogFrames framesGen0;
+        SessionLogFrames framesGen1;
+        using (var handle = db.Create(header))
+        {
+            var session = Session.Create(header.Id, header: header);
+            session.AttachSequencer(handle.Sequencer);
+            handle.Append([
+                session.Append(new RequestHeaderPayload(expectedHeader, RequestHeaderReasons.Initial)),
+                session.Append(expectedContext),
+                session.Append(new TurnStartPayload(1)),
+                session.Append(new UserMessagePayload(MessageFactory.CreateUserText("turn 1")), new SurfaceOp.Append()),
+                session.Append(new TurnEndPayload(1, new TurnEndReason.Completed())),
+            ]);
+            handle.Flush();
+            _ = session.DeriveMessages();
+            foldGen0 = session.FoldSnapshotIfDue()!;
+            framesGen0 = db.TryReadLogFrames(header.Id)!;
+
+            handle.Append([
+                session.Append(new TurnStartPayload(2)),
+                session.Append(new UserMessagePayload(MessageFactory.CreateUserText("turn 2")), new SurfaceOp.Append()),
+                session.Append(new TurnEndPayload(2, new TurnEndReason.Completed())),
+            ]);
+            handle.Flush();
+            _ = session.DeriveMessages();
+            foldGen1 = session.FoldSnapshotIfDue()!;
+            framesGen1 = db.TryReadLogFrames(header.Id)!;
+        }
+
+        // Start DB at generation 0 with foldGen0, then hold Admin gate while concurrent ImportLog(gen=1) + newer fold commit.
+        db.ImportLog(framesGen0, generation: 0);
+        db.SaveSurfaceFold(header.Id, foldGen0);
+
+        var adminHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseAdmin = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adminTask = Task.Run(() =>
+        {
+            db.Store.Admin(_ =>
+            {
+                adminHeld.TrySetResult();
+                releaseAdmin.Task.GetAwaiter().GetResult();
+                db.ImportLog(framesGen1, generation: 1);
+                db.SaveSurfaceFold(header.Id, foldGen1);
+            });
+        }, ct);
+
+        await adminHeld.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        var staleBackfillTask = Task.Run(() => db.TrySaveBackfillSurfaceFold(header.Id, foldGen0), ct);
+        await Task.Delay(30, ct);
+        releaseAdmin.TrySetResult();
+
+        await adminTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.False(await staleBackfillTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        var loaded = db.TryLoadSurfaceFold(header.Id)!;
+        Assert.Equal(foldGen1.TotalEvents, loaded.TotalEvents);
+
+        // A lower-generation log state must also never overwrite an existing higher-generation surface_fold row.
+        db.ImportLog(framesGen1, generation: 2);
+        db.SaveSurfaceFold(header.Id, foldGen1);
+        db.ImportLog(framesGen0, generation: 1);
+        Assert.False(db.TrySaveBackfillSurfaceFold(header.Id, foldGen0));
     }
 
     private sealed class CountingWindowPersistence(

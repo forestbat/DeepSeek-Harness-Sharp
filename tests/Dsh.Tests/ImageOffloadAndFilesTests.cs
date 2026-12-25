@@ -1389,7 +1389,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         };
         var img = FakeImageRef("g", 1024, 512, 512, "gap.png");
 
-        // Phase A: Prefix offload loaded before missing gap seq must immediately publish to snapshot + ReplaceGeneration, cache gap failure, and recover after cooldown.
+        // Phase A: Prefix offload loaded before missing gap seq publishes immediately, keeps sync deferred across repeated derive calls, and recovers on explicit SyncPrefixOffloads.
         var sA = Session.Create(header.Id, header: header);
         sA.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("deepseek", "vision")), RequestHeaderReasons.Initial));
         sA.Append(new TurnStartPayload(1));
@@ -1399,7 +1399,6 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         var allA = sA.SnapshotEvents();
         var missA = true;
         var gapReadsA = 0;
-        var clockA = new ManualClock();
         var windowA = Session.FromWindow(
             header.Id,
             new SessionWindow(allA.Count, allA.Count, [], seq =>
@@ -1415,8 +1414,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
             header,
             0,
             new SurfaceFoldSnapshot([userA.Seq], allA.Count, allA.Count, 1, OffloadTracked: false),
-            sealSeed: false,
-            clock: clockA);
+            sealSeed: false);
         var genBeforeRecovery = windowA.SurfaceManager.ReplaceGeneration;
         var msgsGapA = windowA.DeriveMessages();
         _ = windowA.DeriveMessages();
@@ -1427,7 +1425,9 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         Assert.False(windowA.SurfaceManager.IsOffloadSynced);
         missA = false;
         var readsBeforeRecoverA = gapReadsA;
-        clockA.Advance(TimeSpan.FromSeconds(2));
+        _ = windowA.DeriveMessages();
+        Assert.Equal(readsBeforeRecoverA, gapReadsA);
+        Assert.True(windowA.SurfaceManager.SyncPrefixOffloads());
         var msgsRecoveredA = windowA.DeriveMessages();
         Assert.True(windowA.SurfaceManager.IsOffloadSynced);
         Assert.Equal(readsBeforeRecoverA + 1, gapReadsA);
@@ -1435,7 +1435,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         Assert.Equal(gapTokensA, meter.Measure(windowA).SurfaceTokens);
         Assert.True(windowA.SurfaceManager.ReplaceGeneration >= genBeforeRecovery);
 
-        // Phase B: Prefix offload sits on unavailable gap seq while tail holds session/revert covering it; once gap recovers after backoff, tail revert undoes offload.
+        // Phase B: Prefix offload sits on unavailable gap seq while tail holds session/revert covering it; explicit SyncPrefixOffloads syncs after recovery and undoes offload.
         var headerB = header with { Id = SessionId.Create("partial-gap-revert") };
         var sB = Session.Create(headerB.Id, header: headerB);
         sB.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("deepseek", "vision")), RequestHeaderReasons.Initial));
@@ -1451,7 +1451,6 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         var tailEventsB = allB.Skip(prefixCountB).ToList();
         var missB = true;
         var gapReadsB = 0;
-        var clockB = new ManualClock();
         var windowB = Session.FromWindow(
             sB.Id,
             new SessionWindow(prefixCountB, allB.Count, tailEventsB, seq =>
@@ -1467,12 +1466,13 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
             headerB,
             0,
             new SurfaceFoldSnapshot([userB.Seq, gapStartB.Seq], prefixCountB, prefixCountB, 1, OffloadTracked: false),
-            sealSeed: false,
-            clock: clockB);
+            sealSeed: false);
         Assert.Single(windowB.DeriveMessages());
         Assert.Equal(1, gapReadsB);
         missB = false;
-        clockB.Advance(TimeSpan.FromSeconds(2));
+        _ = windowB.DeriveMessages();
+        Assert.Equal(1, gapReadsB);
+        Assert.True(windowB.SurfaceManager.SyncPrefixOffloads());
         var recoveredMsgsB = windowB.DeriveMessages();
         Assert.True(windowB.SurfaceManager.IsOffloadSynced);
         Assert.Equal(2, gapReadsB);
@@ -1482,7 +1482,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         using var freshMeter = new TokenMeter(new Context());
         Assert.Equal(freshMeter.Measure(windowB).SurfaceTokens, meter.Measure(windowB).SurfaceTokens);
 
-        // Phase C: Permanent unrecovered gap never blocks tail offloads/reverts and backs off exponentially instead of faulting per derived node.
+        // Phase C: Permanent unrecovered gap keeps sync deferred across repeated derive calls and never blocks tail offloads/reverts.
         var headerC = header with { Id = SessionId.Create("permanent-gap-tail-ops") };
         var sC = Session.Create(headerC.Id, header: headerC);
         sC.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("deepseek", "vision")), RequestHeaderReasons.Initial));
@@ -1499,7 +1499,6 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         var prefixCountC = (int)permanentGapTrigger.Seq + 1;
         var tailEventsC = allC.Skip(prefixCountC).ToList();
         var gapReadsC = 0;
-        var clockC = new ManualClock();
         var windowC = Session.FromWindow(
             sC.Id,
             new SessionWindow(prefixCountC, allC.Count, tailEventsC, seq =>
@@ -1514,8 +1513,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
             headerC,
             0,
             new SurfaceFoldSnapshot([userPreRevoked.Seq, userPreTailTarget.Seq, revertAnchorC.Seq], prefixCountC, prefixCountC, 1, OffloadTracked: false),
-            sealSeed: false,
-            clock: clockC);
+            sealSeed: false);
 
         var msgsC = windowC.DeriveMessages();
         _ = windowC.DeriveMessages();
@@ -1523,7 +1521,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         _ = windowC.SurfaceManager.OffloadedIndexesFor(userPreTailTarget.Seq);
         Assert.Equal(1, gapReadsC);
         _ = meter.Measure(windowC);
-        var readsAfterMeasureC = gapReadsC;
+        Assert.Equal(1, gapReadsC);
         Assert.False(windowC.SurfaceManager.IsOffloadSynced);
         Assert.Equal(2, msgsC.Count);
         // Partially loaded prefix offload within the reverted range must be undone immediately even while gap remains unreadable.
@@ -1532,21 +1530,8 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         // Tail offload targeting a retained prefix node must take effect immediately even while prefix remains incomplete.
         Assert.True(Assert.IsType<ImageBlock>(msgsC[1].Content[0]).Offloaded);
         Assert.Equal([0], windowC.SurfaceManager.OffloadedIndexesFor(userPreTailTarget.Seq));
-        Assert.Equal(readsAfterMeasureC, gapReadsC);
-
-        // Exponential backoff doubles cooldown after each gap miss (1s -> 2s).
-        clockC.Advance(TimeSpan.FromMilliseconds(500));
         _ = windowC.DeriveMessages();
-        Assert.Equal(readsAfterMeasureC, gapReadsC);
-        clockC.Advance(TimeSpan.FromSeconds(1));
-        _ = windowC.DeriveMessages();
-        Assert.Equal(readsAfterMeasureC + 1, gapReadsC);
-        clockC.Advance(TimeSpan.FromSeconds(1));
-        _ = windowC.DeriveMessages();
-        Assert.Equal(readsAfterMeasureC + 1, gapReadsC);
-        clockC.Advance(TimeSpan.FromSeconds(1));
-        _ = windowC.DeriveMessages();
-        Assert.Equal(readsAfterMeasureC + 2, gapReadsC);
+        Assert.Equal(1, gapReadsC);
     }
 
     [Fact]
@@ -2109,13 +2094,69 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
     }
 
     [Fact]
-    public async Task Surface_SyncPrefixOffloads_CoalescesConcurrentCallers_AndHonorsConfigurableRetryPolicy()
+    public async Task ProviderFiles_ReentrantResolveBytes_InDeferredOrBatchPath_DoesNotDeadlockOrThrowNullTask()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var bytes = AttachmentTests.PngBytes(32);
+        var att = FakeImageRef("rb", 32, 10, 10, "batch-reentrant.png");
+        var uploads = 0;
+        var uploadReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new StubHttpHandler(async (_, reqCt) =>
+        {
+            var n = Interlocked.Increment(ref uploads);
+            await uploadReady.Task.WaitAsync(reqCt);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($$"""{"id":"file_batch_reentrant_{{n}}","type":"file","mime_type":"image/png","size_bytes":32,"created_at":"2026-01-01T00:00:00Z","filename":"dsh-rb.png"}""", Encoding.UTF8, "application/json"),
+            };
+        });
+        var store = new ProviderFileStore(ProviderUploadIndex.CreateInMemory());
+        using var http = new HttpClient(handler);
+        var conn = new ProviderFileConnection("https://example.invalid/anthropic", FilesApiSpec.Anthropic, new LlmCredential("k-batch-reentrant", LlmCredentialScheme.ApiKey), HttpClient: http);
+        var policy = new ProviderFilePolicy(UploadConcurrency: 1, UploadTimeoutMs: 5_000, UploadMaxRetries: 0);
+
+        var entered = 0;
+        var reentrantReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<ProviderUploadRecord>? reentrantEnsureTask = null;
+        Task<Dictionary<string, string>>? reentrantBatchTask = null;
+        var batchCoordinator = new ProviderRequestFiles(store, conn, policy, ct);
+        var batchTask = batchCoordinator.ResolveAllAsync(
+            [att],
+            _ =>
+            {
+                if (Interlocked.Exchange(ref entered, 1) == 0)
+                {
+                    reentrantEnsureTask = store.EnsureUploadedAsync(att, () => bytes, conn, policy, ct);
+                    reentrantBatchTask = new ProviderRequestFiles(store, conn, policy, ct).ResolveAllAsync([att], _ => bytes);
+                    reentrantReady.TrySetResult();
+                }
+                return bytes;
+            });
+
+        await reentrantReady.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.NotNull(reentrantEnsureTask);
+        Assert.NotNull(reentrantBatchTask);
+        Assert.False(reentrantEnsureTask!.IsFaulted);
+        Assert.False(reentrantBatchTask!.IsFaulted);
+
+        uploadReady.TrySetResult();
+        var batchIds = await batchTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        var ensuredRecord = await reentrantEnsureTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        var reentrantBatchIds = await reentrantBatchTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Equal("file_batch_reentrant_1", batchIds[att.AttachmentId]);
+        Assert.Equal("file_batch_reentrant_1", ensuredRecord.FileId);
+        Assert.Equal("file_batch_reentrant_1", reentrantBatchIds[att.AttachmentId]);
+        Assert.Equal(1, Volatile.Read(ref uploads));
+    }
+
+    [Fact]
+    public async Task Surface_SyncPrefixOffloads_CoalescesConcurrentCallers_AndKeepsSyncDeferredOnGap()
     {
         var ct = TestContext.Current.CancellationToken;
         var header = new SessionHeader
         {
             Version = SessionHeader.SessionFormatVersion,
-            Id = SessionId.Create("sync-coalesce-policy"),
+            Id = SessionId.Create("sync-coalesce-gap"),
             CreatedAt = 1_700_000_000_000,
             Cwd = _root,
             IsSeeded = false,
@@ -2162,18 +2203,82 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         Assert.True(singleFlightWindow.SurfaceManager.IsOffloadSynced);
         Assert.Equal([0], singleFlightWindow.SurfaceManager.OffloadedIndexesFor(user.Seq));
 
-        // 2. Custom PrefixOffloadRetryPolicy controls exponential backoff progression and cap (250ms -> 500ms -> 500ms).
-        var clock = new ManualClock();
-        var policyReads = 0;
-        var retryPolicy = new PrefixOffloadRetryPolicy(TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(500), maxBackgroundRetries: 2);
-        var policyWindow = Session.FromWindow(
+        // 2. Gap failure keeps sync deferred for DeriveMessages while allowing immediate explicit SyncPrefixOffloads retry after page recovery.
+        var gapMiss = true;
+        var gapReads = 0;
+        var gapWindow = Session.FromWindow(
             header.Id,
             new SessionWindow(all.Count, all.Count, [], seq =>
             {
                 if (seq == tailTrigger.Seq)
                 {
-                    Interlocked.Increment(ref policyReads);
-                    throw new SessionEventUnavailableException(seq);
+                    Interlocked.Increment(ref gapReads);
+                    if (Volatile.Read(ref gapMiss))
+                        throw new SessionEventUnavailableException(seq);
+                }
+                return [all[(int)seq]];
+            }),
+            header,
+            0,
+            new SurfaceFoldSnapshot([user.Seq], all.Count, all.Count, 1, OffloadTracked: false),
+            sealSeed: false);
+
+        Assert.False(gapWindow.SurfaceManager.SyncPrefixOffloads());
+        Assert.Equal(1, Volatile.Read(ref gapReads));
+        Assert.False(gapWindow.SurfaceManager.IsOffloadSynced);
+
+        // Ordinary derive/index lookups do not re-scan the prefix while deferred after a gap failure.
+        _ = gapWindow.DeriveMessages();
+        _ = gapWindow.SurfaceManager.OffloadedIndexesFor(user.Seq);
+        Assert.Equal(1, Volatile.Read(ref gapReads));
+
+        Volatile.Write(ref gapMiss, false);
+        _ = gapWindow.DeriveMessages();
+        Assert.Equal(1, Volatile.Read(ref gapReads));
+        Assert.True(gapWindow.SurfaceManager.SyncPrefixOffloads());
+        Assert.Equal(2, Volatile.Read(ref gapReads));
+        Assert.True(gapWindow.SurfaceManager.IsOffloadSynced);
+        Assert.Equal([0], gapWindow.SurfaceManager.OffloadedIndexesFor(user.Seq));
+    }
+
+    [Fact]
+    public async Task Surface_WaitActiveOffloadSync_DegradesForegroundOnSyncException_AndCleansUpPreparationFailures()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var header = new SessionHeader
+        {
+            Version = SessionHeader.SessionFormatVersion,
+            Id = SessionId.Create("sync-exception-degrade"),
+            CreatedAt = 1_700_000_000_000,
+            Cwd = _root,
+            IsSeeded = false,
+        };
+        var img = FakeImageRef("se", 512, 10, 10, "err.png");
+        var source = Session.Create(header.Id, header: header);
+        source.Append(new TurnStartPayload(1));
+        var user = source.Append(new UserMessagePayload(MessageFactory.CreateUserMessage([new ImageBlock(img)])), new SurfaceOp.Append());
+        var offload = source.Append(new ImageOffloadPayload([new ImageOffloadTarget(user.Seq, [0])]));
+        source.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        var all = source.SnapshotEvents();
+
+        // 1. Non-SessionEventUnavailableException thrown by the single-flight owner propagates to explicit SyncPrefixOffloads callers while foreground derivation degrades safely.
+        var throwOnScan = true;
+        var scanReads = 0;
+        var scanStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseScan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = Session.FromWindow(
+            header.Id,
+            new SessionWindow(all.Count, all.Count, [], seq =>
+            {
+                if (seq == offload.Seq)
+                {
+                    Interlocked.Increment(ref scanReads);
+                    if (Volatile.Read(ref throwOnScan))
+                    {
+                        scanStarted.TrySetResult();
+                        releaseScan.Task.GetAwaiter().GetResult();
+                        throw new TimeoutException("simulated prefix read timeout");
+                    }
                 }
                 return [all[(int)seq]];
             }),
@@ -2181,26 +2286,49 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
             0,
             new SurfaceFoldSnapshot([user.Seq], all.Count, all.Count, 1, OffloadTracked: false),
             sealSeed: false,
-            clock: clock,
-            offloadRetryPolicy: retryPolicy);
+            deferOffloadSync: false);
 
-        Assert.False(policyWindow.SurfaceManager.SyncPrefixOffloads());
-        Assert.Equal(1, policyReads);
-        clock.Advance(TimeSpan.FromMilliseconds(200));
-        Assert.False(policyWindow.SurfaceManager.SyncPrefixOffloads());
-        Assert.Equal(1, policyReads);
-        clock.Advance(TimeSpan.FromMilliseconds(50));
-        Assert.False(policyWindow.SurfaceManager.SyncPrefixOffloads());
-        Assert.Equal(2, policyReads);
-        clock.Advance(TimeSpan.FromMilliseconds(450));
-        Assert.False(policyWindow.SurfaceManager.SyncPrefixOffloads());
-        Assert.Equal(2, policyReads);
-        clock.Advance(TimeSpan.FromMilliseconds(50));
-        Assert.False(policyWindow.SurfaceManager.SyncPrefixOffloads());
-        Assert.Equal(3, policyReads);
-        clock.Advance(TimeSpan.FromMilliseconds(500));
-        Assert.False(policyWindow.SurfaceManager.SyncPrefixOffloads());
-        Assert.Equal(4, policyReads);
+        var ownerTask = Task.Run(() => window.SurfaceManager.SyncPrefixOffloads(), ct);
+        await scanStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        var coalescedTask = Task.Run(() => window.SurfaceManager.SyncPrefixOffloads(), ct);
+        var deriveTask = Task.Run(() => window.DeriveMessages(), ct);
+        var indexTask = Task.Run(() => window.SurfaceManager.OffloadedIndexesFor(user.Seq), ct);
+        await Task.Delay(30, ct);
+        Assert.Equal(1, Volatile.Read(ref scanReads));
+
+        releaseScan.TrySetResult();
+        await Assert.ThrowsAsync<TimeoutException>(async () => await ownerTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        await Assert.ThrowsAsync<TimeoutException>(async () => await coalescedTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        var derived = await deriveTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        var indexes = await indexTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Single(derived);
+        Assert.False(Assert.IsType<ImageBlock>(derived[0].Content[0]).Offloaded);
+        Assert.Null(indexes);
+        Assert.False(window.SurfaceManager.IsOffloadSynced);
+        Assert.NotEmpty(window.SurfaceManager.Damage);
+
+        Volatile.Write(ref throwOnScan, false);
+        Assert.True(window.SurfaceManager.SyncPrefixOffloads());
+        Assert.True(window.SurfaceManager.IsOffloadSynced);
+        Assert.Equal([0], window.SurfaceManager.OffloadedIndexesFor(user.Seq));
+        Assert.True(Assert.IsType<ImageBlock>(window.DeriveMessages()[0].Content[0]).Offloaded);
+
+        // 2. Exception during explicit sync preparation never leaks _activeOffloadSync to hang subsequent callers.
+        var throwOnLog = true;
+        var manager = new Surface.Manager(
+            () => Volatile.Read(ref throwOnLog) ? throw new InvalidOperationException("log unavailable") : all,
+            0,
+            seq => all[(int)seq],
+            all.Count,
+            new SurfaceFoldSnapshot([user.Seq], all.Count, all.Count, 1, OffloadTracked: false),
+            deferOffloadSync: false);
+        Assert.Throws<InvalidOperationException>(() => manager.SyncPrefixOffloads());
+
+        Volatile.Write(ref throwOnLog, false);
+        var recoverySync = Task.Run(() => manager.SyncPrefixOffloads(), ct);
+        Assert.True(await recoverySync.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.True(manager.IsOffloadSynced);
+        Assert.Equal([0], manager.OffloadedIndexesFor(user.Seq));
     }
 
     private sealed class TryReadOnlyAttachmentStore : IAttachmentStore

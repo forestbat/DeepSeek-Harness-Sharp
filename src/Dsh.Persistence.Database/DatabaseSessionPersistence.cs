@@ -93,7 +93,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         }
     }
 
-    private EventStore Store
+    internal EventStore Store
     {
         get
         {
@@ -804,40 +804,8 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                 statement.BindText(1, id.Value);
                 statement.BindInt(2, row.Generation);
             },
-            statement =>
-            {
-                try
-                {
-                    var nodes = SurfaceFoldCodec.DecodeAll(statement.Bytes(2) ?? []);
-                    SurfaceFoldMeta? meta = null;
-                    if (statement.Bytes(3) is { Length: > 0 } rawMeta)
-                    {
-                        meta = SurfaceFoldCodec.DecodeMeta(rawMeta);
-                        if (meta is null)
-                        {
-                            Warn?.Invoke($"session \"{id}\": 折叠检查点元数据损坏，这次整份打开");
-                            snapshot = null;
-                            return;
-                        }
-                    }
-                    var written = statement.Int(0);
-                    snapshot = new SurfaceFoldSnapshot(
-                        nodes,
-                        written,
-                        written,
-                        checked((int)statement.Int(1)),
-                        meta?.RequestHeader,
-                        meta?.RequestContext,
-                        meta?.ToolHistory,
-                        meta?.ToolHistoryLastSeq,
-                        meta?.OffloadedImages,
-                        OffloadTracked: SurfaceFoldCodec.ResolveOffloadTracked(meta));
-                }
-                catch (FormatException)
-                {
-                    snapshot = null;
-                }
-            });
+            statement => snapshot = DecodeSurfaceFoldRow(
+                id, statement.Int(0), statement.Int(1), statement.Bytes(2), statement.Bytes(3)));
         // 条数是写检查点时的折叠进度: 库只追加, 现在的条数不小于它; 变短(回退/重导)就让缓存作废。
         if (snapshot is not { } loaded)
             return null;
@@ -851,6 +819,40 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         return loaded;
     }
 
+    private SurfaceFoldSnapshot? DecodeSurfaceFoldRow(
+        SessionId id, long eventCount, long replaceGeneration, byte[]? rawNodes, byte[]? rawMeta)
+    {
+        try
+        {
+            var nodes = SurfaceFoldCodec.DecodeAll(rawNodes ?? []);
+            SurfaceFoldMeta? meta = null;
+            if (rawMeta is { Length: > 0 })
+            {
+                meta = SurfaceFoldCodec.DecodeMeta(rawMeta);
+                if (meta is null)
+                {
+                    Warn?.Invoke($"session \"{id}\": 折叠检查点元数据损坏，这次整份打开");
+                    return null;
+                }
+            }
+            return new SurfaceFoldSnapshot(
+                nodes,
+                eventCount,
+                eventCount,
+                checked((int)replaceGeneration),
+                meta?.RequestHeader,
+                meta?.RequestContext,
+                meta?.ToolHistory,
+                meta?.ToolHistoryLastSeq,
+                meta?.OffloadedImages,
+                OffloadTracked: SurfaceFoldCodec.ResolveOffloadTracked(meta));
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+    }
+
     public void SaveSurfaceFold(SessionId id, SurfaceFoldSnapshot fold)
         => SaveSurfaceFoldCore(id, fold, rejectStale: false);
 
@@ -859,52 +861,118 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
 
     private bool SaveSurfaceFoldCore(SessionId id, SurfaceFoldSnapshot fold, bool rejectStale)
     {
-        var row = ReadRow(id);
-        if (row is null)
-            return false;
-        // 检查点只能描述**已落盘**的事件: 恢复出来的会话常带着尚未落盘的内存事件(合成收尾、end-seed 标记),
-        // 折进去的节点会指向日志之外。按已落盘条数裁掉那一截(与 JSONL 后端同一个 `ClipTo`) ——
-        // 整份丢弃会让"每次恢复都白折一遍"(库这边冷开就是整份重折), 而裁过的那段仍然有效。
-        if (fold.ClipTo(row.DurabilitySeq) is not { } durable)
-            return false;
-        var encodedNodes = SurfaceFoldCodec.EncodeNodes(durable.Nodes);
-        var meta = SurfaceFoldCodec.EncodeMeta(durable);
         var saved = false;
         Store.Admin(connection =>
         {
-            if (rejectStale)
+            connection.Execute("BEGIN");
+            try
             {
-                var currentGeneration = 0L;
-                var currentCount = -1L;
-                connection.Query(
-                    "SELECT generation, event_count FROM surface_fold WHERE session_id = ?1",
-                    statement => statement.BindText(1, id.Value),
-                    statement =>
-                    {
-                        currentGeneration = statement.Int(0);
-                        currentCount = statement.Int(1);
-                    });
-                if (currentCount > durable.TotalEvents && currentGeneration == row.Generation)
-                    return;
-            }
-            connection.Execute(
-                "INSERT OR REPLACE INTO surface_fold(session_id, generation, event_count, replace_generation, nodes, fold_meta, updated_at) " +
-                "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                statement =>
+                // Read authoritative generation, durability_seq, and existing fold inside the transaction so concurrent ImportLog or backfill writes cannot race.
+                if (ReadLogFoldState(connection, id) is not { } logState
+                    || fold.ClipTo(logState.DurabilitySeq) is not { } durable)
                 {
-                    statement.BindText(1, id.Value);
-                    statement.BindInt(2, row.Generation);
-                    // 记的是**折叠进度**, 不是日志总长: 部分检查点读回来从折到的地方接着折。
-                    statement.BindInt(3, durable.TotalEvents);
-                    statement.BindInt(4, durable.ReplaceGeneration);
-                    statement.BindBlob(5, encodedNodes);
-                    // 与 JSONL 的 `.surface` 第三帧同一份编码: 同一份检查点在两个后端之间可以互换。
-                    statement.BindBlob(6, meta.Span);
-                    statement.BindInt(7, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                });
-            saved = true;
+                    connection.Execute("ROLLBACK");
+                    return;
+                }
+                var (accepted, toWrite) = ResolveFoldToWrite(connection, id, logState.Generation, durable, rejectStale);
+                if (!accepted)
+                {
+                    connection.Execute("ROLLBACK");
+                    return;
+                }
+                if (toWrite is not null)
+                    WriteSurfaceFoldRow(connection, id, logState.Generation, toWrite);
+                connection.Execute("COMMIT");
+                saved = true;
+            }
+            catch
+            {
+                connection.Execute("ROLLBACK");
+                throw;
+            }
         });
         return saved;
+    }
+
+    private (bool Accepted, SurfaceFoldSnapshot? ToWrite) ResolveFoldToWrite(
+        TursoConnection connection,
+        SessionId id,
+        long logGeneration,
+        SurfaceFoldSnapshot durable,
+        bool rejectStale)
+    {
+        if (ReadExistingSurfaceFold(connection, id, rejectStale, logGeneration, durable.TotalEvents) is not { } existing)
+            return (true, durable);
+        if (existing.Generation > logGeneration)
+            return (false, null);
+        if (!rejectStale || existing.Generation < logGeneration)
+            return (true, durable);
+        if (existing.EventCount > durable.TotalEvents)
+            return (false, null);
+        if (existing.EventCount == durable.TotalEvents && existing.Snapshot is { } current)
+        {
+            var merged = durable.MergeBackfillWith(current);
+            return merged.BackfillEquivalentTo(current) ? (true, null) : (true, merged);
+        }
+        return (true, durable);
+    }
+
+    private static (long Generation, long DurabilitySeq)? ReadLogFoldState(TursoConnection connection, SessionId id)
+    {
+        (long Generation, long DurabilitySeq)? state = null;
+        connection.Query(
+            "SELECT generation, durability_seq FROM log WHERE session_id = ?1",
+            statement => statement.BindText(1, id.Value),
+            statement => state = (statement.Int(0), statement.Int(1)));
+        return state;
+    }
+
+    private (long Generation, long EventCount, SurfaceFoldSnapshot? Snapshot)? ReadExistingSurfaceFold(
+        TursoConnection connection,
+        SessionId id,
+        bool decodeAtSameCount,
+        long logGeneration,
+        long targetEvents)
+    {
+        (long Generation, long EventCount, SurfaceFoldSnapshot? Snapshot)? existing = null;
+        connection.Query(
+            "SELECT generation, event_count, replace_generation, nodes, fold_meta FROM surface_fold WHERE session_id = ?1",
+            statement => statement.BindText(1, id.Value),
+            statement =>
+            {
+                var generation = statement.Int(0);
+                var eventCount = statement.Int(1);
+                var snapshot = decodeAtSameCount && generation == logGeneration && eventCount == targetEvents
+                    ? DecodeSurfaceFoldRow(id, eventCount, statement.Int(2), statement.Bytes(3), statement.Bytes(4))
+                    : null;
+                existing = (generation, eventCount, snapshot);
+            });
+        return existing;
+    }
+
+    private static void WriteSurfaceFoldRow(
+        TursoConnection connection,
+        SessionId id,
+        long generation,
+        SurfaceFoldSnapshot durable)
+    {
+        var encodedNodes = SurfaceFoldCodec.EncodeNodes(durable.Nodes);
+        var meta = SurfaceFoldCodec.EncodeMeta(durable);
+        connection.Execute(
+            "INSERT OR REPLACE INTO surface_fold(session_id, generation, event_count, replace_generation, nodes, fold_meta, updated_at) " +
+            "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            statement =>
+            {
+                statement.BindText(1, id.Value);
+                statement.BindInt(2, generation);
+                // 记的是**折叠进度**, 不是日志总长: 部分检查点读回来从折到的地方接着折。
+                statement.BindInt(3, durable.TotalEvents);
+                statement.BindInt(4, durable.ReplaceGeneration);
+                statement.BindBlob(5, encodedNodes);
+                // 与 JSONL 的 `.surface` 第三帧同一份编码: 同一份检查点在两个后端之间可以互换。
+                statement.BindBlob(6, meta.Span);
+                statement.BindInt(7, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            });
     }
 
     public void DropSurfaceFold(SessionId id)

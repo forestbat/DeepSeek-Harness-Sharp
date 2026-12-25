@@ -169,11 +169,21 @@ public interface ISessionPersistence
     {
     }
 
-    /** Persists a background backfill checkpoint unless a newer checkpoint with more folded events already exists. */
+    /** Persists a background backfill checkpoint without regressing folded event count or completed metadata. */
     bool TrySaveBackfillSurfaceFold(SessionId id, SurfaceFoldSnapshot fold)
     {
-        if (TryLoadSurfaceFold(id) is { } current && current.TotalEvents > fold.TotalEvents)
-            return false;
+        if (TryLoadSurfaceFold(id) is { } current)
+        {
+            if (current.TotalEvents > fold.TotalEvents)
+                return false;
+            if (current.TotalEvents == fold.TotalEvents)
+            {
+                var merged = fold.MergeBackfillWith(current);
+                if (!merged.BackfillEquivalentTo(current))
+                    SaveSurfaceFold(id, merged);
+                return true;
+            }
+        }
         SaveSurfaceFold(id, fold);
         return true;
     }
@@ -283,6 +293,110 @@ public sealed record SurfaceFoldSnapshot(
         };
     }
 
+    /** Merges completed backfill metadata from an existing same-length checkpoint so concurrent saves never regress. */
+    internal SurfaceFoldSnapshot MergeBackfillWith(SurfaceFoldSnapshot existing)
+    {
+        if (existing.TotalEvents != TotalEvents)
+            return existing.TotalEvents > TotalEvents ? existing : this;
+        var (toolHistory, toolHistoryLastSeq) = MergeToolHistory(existing, this);
+        return this with
+        {
+            Nodes = Nodes.Count >= existing.Nodes.Count ? Nodes : existing.Nodes,
+            LogLength = Math.Max(existing.LogLength, LogLength),
+            ReplaceGeneration = Math.Max(existing.ReplaceGeneration, ReplaceGeneration),
+            RequestHeader = RequestHeader ?? existing.RequestHeader,
+            RequestContext = RequestContext ?? existing.RequestContext,
+            ToolHistory = toolHistory,
+            ToolHistoryLastSeq = toolHistoryLastSeq,
+            OffloadedImages = MergeOffloadedImages(existing.OffloadedImages, OffloadedImages, TotalEvents),
+            OffloadTracked = existing.OffloadTracked || OffloadTracked,
+            MetaCache = default,
+        };
+    }
+
+    internal bool BackfillEquivalentTo(SurfaceFoldSnapshot other)
+        => TotalEvents == other.TotalEvents
+            && ReplaceGeneration == other.ReplaceGeneration
+            && OffloadTracked == other.OffloadTracked
+            && ToolHistoryLastSeq == other.ToolHistoryLastSeq
+            && Nodes.SequenceEqual(other.Nodes)
+            && Equals(RequestContext, other.RequestContext)
+            && SurfaceFoldMetaCache.HeaderMatches(RequestHeader, other.RequestHeader)
+            && SurfaceFoldMetaCache.HistoryMatches(ToolHistory, other.ToolHistory)
+            && SurfaceFoldMetaCache.OffloadedMatches(OffloadedImages, other.OffloadedImages);
+
+    private static (ToolHistory? History, long? LastSeq) MergeToolHistory(
+        SurfaceFoldSnapshot existing,
+        SurfaceFoldSnapshot incoming)
+    {
+        if (incoming.ToolHistory is null)
+            return existing.ToolHistory is not null ? (existing.ToolHistory, existing.ToolHistoryLastSeq) : (null, incoming.ToolHistoryLastSeq ?? existing.ToolHistoryLastSeq);
+        if (existing.ToolHistory is null)
+            return (incoming.ToolHistory, incoming.ToolHistoryLastSeq);
+        if (incoming.ToolHistory.IsComplete != existing.ToolHistory.IsComplete)
+            return incoming.ToolHistory.IsComplete ? (incoming.ToolHistory, incoming.ToolHistoryLastSeq) : (existing.ToolHistory, existing.ToolHistoryLastSeq);
+        var incomingSeq = incoming.ToolHistoryLastSeq ?? -1;
+        var existingSeq = existing.ToolHistoryLastSeq ?? -1;
+        if (incomingSeq != existingSeq)
+            return incomingSeq > existingSeq ? (incoming.ToolHistory, incoming.ToolHistoryLastSeq) : (existing.ToolHistory, existing.ToolHistoryLastSeq);
+        var existingFuller = existing.ToolHistory.Updates.Count > incoming.ToolHistory.Updates.Count
+            || (existing.ToolHistory.Updates.Count == incoming.ToolHistory.Updates.Count && existing.ToolHistory.Tools.Count > incoming.ToolHistory.Tools.Count);
+        return existingFuller ? (existing.ToolHistory, existing.ToolHistoryLastSeq) : (incoming.ToolHistory, incoming.ToolHistoryLastSeq);
+    }
+
+    private static IReadOnlyList<ImageOffloadTarget>? MergeOffloadedImages(
+        IReadOnlyList<ImageOffloadTarget>? existing,
+        IReadOnlyList<ImageOffloadTarget>? incoming,
+        long totalEvents)
+    {
+        if (existing is not { Count: > 0 })
+            return incoming;
+        if (incoming is not { Count: > 0 })
+            return existing;
+        var byTarget = new Dictionary<long, Dictionary<int, long?>>();
+        CollectOffloadTargets(byTarget, existing, totalEvents);
+        CollectOffloadTargets(byTarget, incoming, totalEvents);
+        if (byTarget.Count == 0)
+            return null;
+        var merged = new List<ImageOffloadTarget>(byTarget.Count);
+        foreach (var (targetSeq, indexes) in byTarget.OrderBy(pair => pair.Key))
+        {
+            foreach (var group in indexes.GroupBy(entry => entry.Value).OrderBy(group => group.Key))
+                merged.Add(new ImageOffloadTarget(targetSeq, [.. group.Select(entry => entry.Key).Order()], group.Key));
+        }
+        return merged.Count == 0 ? null : merged;
+    }
+
+    private static void CollectOffloadTargets(
+        Dictionary<long, Dictionary<int, long?>> byTarget,
+        IReadOnlyList<ImageOffloadTarget> targets,
+        long totalEvents)
+    {
+        foreach (var target in targets)
+        {
+            if (target is null
+                || target.Seq < 0
+                || target.Seq >= totalEvents
+                || target.ImageIndexes is not { Count: > 0 }
+                || (target.SourceSeq is { } src && (src <= target.Seq || src >= totalEvents)))
+            {
+                continue;
+            }
+            if (!byTarget.TryGetValue(target.Seq, out var indexMap))
+            {
+                indexMap = [];
+                byTarget[target.Seq] = indexMap;
+            }
+            foreach (var imageIndex in target.ImageIndexes)
+            {
+                if (imageIndex < 0)
+                    continue;
+                if (!indexMap.TryGetValue(imageIndex, out var existingSource) || (existingSource is null && target.SourceSeq is not null))
+                    indexMap[imageIndex] = target.SourceSeq;
+            }
+        }
+    }
+
     [JsonIgnore]
     internal SurfaceFoldCacheSlot MetaCache { get; init; }
 }
@@ -330,12 +444,12 @@ internal sealed class SurfaceFoldMetaCache
             && HistoryMatches(c.ToolHistory, f.ToolHistory)
             && OffloadedMatches(c.OffloadedImages, f.OffloadedImages);
 
-    private static bool HeaderMatches(EpochHeader? a, EpochHeader? b)
+    internal static bool HeaderMatches(EpochHeader? a, EpochHeader? b)
         => a is null || b is null
             ? a is null && b is null
             : a.Config.Equals(b.Config) && Equals(a.AdapterDefaults, b.AdapterDefaults) && ToolsMatch(a.Tools, b.Tools);
 
-    private static bool HistoryMatches(ToolHistory? a, ToolHistory? b)
+    internal static bool HistoryMatches(ToolHistory? a, ToolHistory? b)
     {
         if (a is null || b is null) return a is null && b is null;
         if (!ToolsMatch(a.Tools, b.Tools) || a.Updates.Count != b.Updates.Count) return false;
@@ -356,7 +470,7 @@ internal sealed class SurfaceFoldMetaCache
         return true;
     }
 
-    private static bool OffloadedMatches(IReadOnlyList<ImageOffloadTarget>? a, IReadOnlyList<ImageOffloadTarget>? b)
+    internal static bool OffloadedMatches(IReadOnlyList<ImageOffloadTarget>? a, IReadOnlyList<ImageOffloadTarget>? b)
     {
         if (a is null || b is null) return a is null && b is null;
         if (a.Count != b.Count) return false;
