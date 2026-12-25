@@ -935,6 +935,8 @@ public sealed class MainViewModelTests
     {
         var environment = await GuiTestEnvironment.CreateIsolatedAsync();
         await using var environmentScope = environment;
+        environment.Agent.Session.Append(
+            new UserMessagePayload(MessageFactory.CreateUserText("baseline session title")), new SurfaceOp.Append());
         await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
         environment.Agent.Session.Append(
             new UserMessagePayload(MessageFactory.CreateUserText("unique-platypus-token")), new SurfaceOp.Append());
@@ -945,14 +947,13 @@ public sealed class MainViewModelTests
         Assert.True(viewModel.IsSearchOpen);
         viewModel.SearchText = "platypus";
 
-        if (FindNode(viewModel, environment.Agent.Id) is { } searchNode)
-            await GuiTestEnvironment.WaitForAsync(searchNode, () => searchNode.HasMatchSnippet);
-        else
-            await GuiTestEnvironment.WaitForAsync(viewModel.Workspaces,
-                () => FindNode(viewModel, environment.Agent.Id) is { HasMatchSnippet: true });
+        if (FindNode(viewModel, environment.Agent.Id) is null)
+            await GuiTestEnvironment.WaitForAsync(viewModel.Workspaces, () => FindNode(viewModel, environment.Agent.Id) is not null);
         var node = FindNode(viewModel, environment.Agent.Id);
-
         Assert.NotNull(node);
+        if (!node.HasMatchSnippet)
+            await GuiTestEnvironment.WaitForAsync(node, () => node.HasMatchSnippet);
+
         Assert.Contains("platypus", node.MatchSnippet);
 
         viewModel.ToggleSearchCommand.Execute(null);
