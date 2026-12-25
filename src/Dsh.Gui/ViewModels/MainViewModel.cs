@@ -58,8 +58,48 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private IReadOnlyList<string> _skillNames = [];
     private readonly Dictionary<string, string> _contentMatches = new(StringComparer.Ordinal);
     private readonly Dictionary<ToolCallId, (string Name, string Arguments, MessageViewModel Message)> _pendingToolCalls = [];
-    private readonly Dictionary<string, DecisionViewModel?> _pendingDialogs = new(StringComparer.Ordinal);
+    private readonly record struct PendingRequestKey(string Machine, string SessionId, string RequestId);
+
+    private enum PendingDialogPhase
+    {
+        Open,
+        Submitting,
+        Dismissing,
+        Completed,
+    }
+
+    private sealed class PendingDialogState(DecisionViewModel? dialog)
+    {
+        public DecisionViewModel? Dialog { get; set; } = dialog;
+        public PendingDialogPhase Phase { get; set; } = PendingDialogPhase.Open;
+    }
+
+    private sealed record FlushedSummarySegment(int InsertOffset, string InsertedText);
+    private sealed record PendingDismissEntry(AskUserQuestionAnswer Answer, int OnlineAttempts, long NextRetryAtMs);
+
+    private sealed class PendingQuestionState(PendingRequestKey key)
+    {
+        public PendingRequestKey Key { get; } = key;
+        public Dictionary<string, AskUserQuestionDraft> SavedDrafts { get; } = new(StringComparer.Ordinal);
+        public FlushedSummarySegment? FlushedSummary { get; set; }
+        public bool SubmitTimedOut { get; set; }
+        public PendingDismissEntry? DismissRetry { get; set; }
+        public bool DismissInFlight { get; set; }
+    }
+
+    private readonly Dictionary<PendingRequestKey, PendingDialogState> _pendingDialogs = [];
+    private readonly Dictionary<PendingRequestKey, PendingQuestionState> _pendingQuestions = [];
+    private bool _pendingDismissRetryScheduled;
+    private readonly CancellationTokenSource _disposeCancellation = new();
+    internal TimeSpan QueuedMutationTimeout { get; set; } = TimeSpan.FromSeconds(10);
+    internal Func<int, TimeSpan>? DismissRetryBackoff { get; set; }
+    internal int MaxOnlineDismissRetries { get; set; } = ReconnectSettings.DefaultMaxAttempts;
+    private readonly Dictionary<(string Machine, string SessionId), (string? Epoch, int Turn)> _lastAutoAckedTurn = [];
+    private readonly PendingReadStateTracker<string> _localReadTracker = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string?> _lastConnectionIds = new(StringComparer.Ordinal);
+    private readonly Lock _contentSearchGate = new();
     private CancellationTokenSource? _contentSearch;
+    private long _contentSearchGeneration;
     private CancellationTokenSource? _switchCancellation;
 
     private readonly HostChatSession _chat;
@@ -120,24 +160,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private string _editingQueuedOriginal = "";
     private string _editingQueuedDraft = "";
     private readonly HashSet<(string SessionId, string MessageId)> _suppressQueueReclaimIds = [];
-    private sealed record FlushedQuestionState(string Machine, string SessionId, int InsertOffset, string InsertedText);
-    private sealed record PendingDismissEntry(AskUserQuestionAnswer Answer, int OnlineAttempts, long NextRetryAtMs);
-
-    private readonly Dictionary<string, Dictionary<string, AskUserQuestionDraft>> _askUserDrafts = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, (string Machine, string SessionId)> _pendingDialogSessions = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _submittedDecisionRequestIds = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, FlushedQuestionState> _flushedQuestions = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, (string Machine, string SessionId, string DraftKey)> _pendingSubmitTimeouts = new(StringComparer.Ordinal);
-    private readonly Dictionary<(string Machine, string SessionId, string RequestId), PendingDismissEntry> _pendingDismissCancels = [];
-    private readonly HashSet<(string Machine, string SessionId, string RequestId)> _dismissCancelInFlight = [];
-    private bool _pendingDismissRetryScheduled;
-    private readonly CancellationTokenSource _disposeCancellation = new();
-    internal TimeSpan QueuedMutationTimeout { get; set; } = TimeSpan.FromSeconds(10);
-    internal Func<int, TimeSpan>? DismissRetryBackoff { get; set; }
-    internal int MaxOnlineDismissRetries { get; set; } = ReconnectSettings.DefaultMaxAttempts;
-    private readonly Dictionary<(string Machine, string SessionId), int> _lastAutoAckedTurn = [];
-    private readonly PendingReadStateTracker<string> _localReadTracker = new(StringComparer.Ordinal);
-    private string? _lastLocalConnectionId;
     private readonly Dictionary<string, RemoteSessionSummary> _lastNodeSummaries = new(StringComparer.Ordinal);
     private readonly Dictionary<SessionId, SessionNodeViewModel> _sessionNodes = [];
     private readonly Dictionary<string, WorkspaceGroupViewModel> _workspaceGroups = new(StringComparer.Ordinal);
@@ -554,41 +576,83 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     /** 标题/workspace 立即过滤; 内容命中走防抖后的 FTS 查询, 结果回来再刷新一次。 */
     private void ScheduleContentSearch(string query)
     {
-        _contentSearch?.Cancel();
-        _contentSearch?.Dispose();
-        _contentSearch = null;
-        _contentMatches.Clear();
         var trimmed = query.Trim();
-        if (trimmed.Length < MinContentQueryLength)
-            return;
-        var signal = new CancellationTokenSource();
-        _contentSearch = signal;
-        _ = SearchContentAsync(trimmed, signal.Token);
+        long generation;
+        CancellationTokenSource? signal = null;
+        lock (_contentSearchGate)
+        {
+            generation = ++_contentSearchGeneration;
+            _contentSearch?.Cancel();
+            if (trimmed.Length >= MinContentQueryLength && !_disposed)
+            {
+                signal = new CancellationTokenSource();
+                _contentSearch = signal;
+            }
+            else
+            {
+                _contentSearch = null;
+            }
+        }
+        _contentMatches.Clear();
+        if (signal is not null)
+            _ = SearchContentAsync(trimmed, generation, signal);
     }
 
-    private async Task SearchContentAsync(string query, CancellationToken signal)
+    private void CancelContentSearch()
+    {
+        lock (_contentSearchGate)
+        {
+            _contentSearchGeneration++;
+            _contentSearch?.Cancel();
+            _contentSearch = null;
+        }
+    }
+
+    private bool IsCurrentContentSearch(long generation)
+    {
+        lock (_contentSearchGate)
+            return !_disposed && generation == _contentSearchGeneration;
+    }
+
+    private async Task SearchContentAsync(string query, long generation, CancellationTokenSource signal)
     {
         try
         {
-            await Task.Delay(ContentSearchDebounceMs, signal);
+            var token = signal.Token;
+            await Task.Delay(ContentSearchDebounceMs, token);
             // 索引与库都在 host: 客户端只发查询、收命中。
-            var hits = await (await _chat.ClientAsync()).SessionEditing
-                .SearchSessionsAsync(query, ContentSearchLimit, signal);
-            foreach (var hit in hits)
-                _contentMatches.TryAdd(hit.SessionId, hit.Snippet);
-            if (_disposed || signal.IsCancellationRequested)
+            var hits = await (await _chat.ClientAsync(token)).SessionEditing
+                .SearchSessionsAsync(query, ContentSearchLimit, token);
+            if (!IsCurrentContentSearch(generation) || token.IsCancellationRequested)
                 return;
-            if (Dispatcher.UIThread.CheckAccess())
+            void ApplyHits()
+            {
+                if (!IsCurrentContentSearch(generation))
+                    return;
+                _contentMatches.Clear();
+                foreach (var hit in hits)
+                    _contentMatches.TryAdd(hit.SessionId, hit.Snippet);
                 RefreshSessions();
+            }
+            if (Dispatcher.UIThread.CheckAccess())
+                ApplyHits();
             else
-                Dispatcher.UIThread.Post(() =>
-                {
-                    if (!_disposed && !signal.IsCancellationRequested)
-                        RefreshSessions();
-                });
+                Dispatcher.UIThread.Post(ApplyHits);
         }
         catch (OperationCanceledException)
         {
+        }
+        catch (Exception error) when (IsSessionMutationFailure(error))
+        {
+        }
+        finally
+        {
+            lock (_contentSearchGate)
+            {
+                if (ReferenceEquals(_contentSearch, signal))
+                    _contentSearch = null;
+                signal.Dispose();
+            }
         }
     }
 
@@ -655,6 +719,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 _sessionNodes.Remove(stale);
                 _localReadTracker.Remove(stale.Value);
                 _lastNodeSummaries.Remove(stale.Value);
+                _lastAutoAckedTurn.Remove((MachineSpec.LocalName, stale.Value));
             }
         }
         foreach (var node in catalog)
@@ -1228,11 +1293,18 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _lastNodeSummaries[summary.SessionId] = summary;
         var focused = IsSessionFocused(MachineSpec.LocalName, summary.SessionId);
         node.ApplyUnread(summary, focused);
-        if (!summary.ManualUnread && summary.ReadTurn >= summary.CompletedTurn)
-        {
-            var key = (MachineSpec.LocalName, summary.SessionId);
-            _lastAutoAckedTurn[key] = Math.Max(_lastAutoAckedTurn.GetValueOrDefault(key), summary.ReadTurn);
-        }
+        RecordAutoAckedTurn((MachineSpec.LocalName, summary.SessionId), summary);
+    }
+
+    private void RecordAutoAckedTurn((string Machine, string SessionId) key, RemoteSessionSummary summary)
+    {
+        if (summary.ManualUnread || summary.ReadTurn < summary.CompletedTurn)
+            return;
+        var nextTurn = _lastAutoAckedTurn.TryGetValue(key, out var existing)
+            && string.Equals(existing.Epoch, summary.ReadStateEpoch, StringComparison.Ordinal)
+            ? Math.Max(existing.Turn, summary.ReadTurn)
+            : summary.ReadTurn;
+        _lastAutoAckedTurn[key] = (summary.ReadStateEpoch, nextTurn);
     }
 
     private RemoteSessionSummary? LocalFleetSummary(string sessionId)
@@ -1331,8 +1403,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (clearManualUnread && !resolved.ManualUnread && resolved.CompletedTurn <= resolved.ReadTurn)
             return;
         var key = (target.Machine, target.SessionId);
-        if (!clearManualUnread && _lastAutoAckedTurn.TryGetValue(key, out var acked) && acked >= resolved.CompletedTurn)
+        if (!clearManualUnread
+            && _lastAutoAckedTurn.TryGetValue(key, out var acked)
+            && string.Equals(acked.Epoch, resolved.ReadStateEpoch, StringComparison.Ordinal)
+            && acked.Turn >= resolved.CompletedTurn)
+        {
             return;
+        }
         int? acknowledgeTurn = clearManualUnread ? int.MaxValue : resolved.CompletedTurn;
         bool? manualUnread = clearManualUnread ? false : null;
         var request = (target.Machine, target.SessionId, acknowledgeTurn, manualUnread);
@@ -1370,11 +1447,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 .SetSessionReadStateAsync(sessionId, acknowledgeThroughTurn, manualUnread, cancellation.Token);
             if (updated is not null)
             {
-                if (!updated.ManualUnread && updated.ReadTurn >= updated.CompletedTurn)
-                {
-                    var key = (machineName, sessionId);
-                    _lastAutoAckedTurn[key] = Math.Max(_lastAutoAckedTurn.GetValueOrDefault(key), updated.ReadTurn);
-                }
+                RecordAutoAckedTurn((machineName, sessionId), updated);
                 if (isLocal && localReq is { } req && _sessionNodes.TryGetValue(SessionId.Create(sessionId), out var node))
                     CompleteNodeReadState(node, sessionId, req.Seq, req.Baseline, updated);
                 Workspace.Dashboard.CompleteReadStateUpdate(machineName, sessionId, dashSeq, dashBaseline, updated);
@@ -1741,10 +1814,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         _disposed = true;
         _disposeCancellation.Cancel();
-        _pendingDismissCancels.Clear();
-        _dismissCancelInFlight.Clear();
-        _flushedQuestions.Clear();
-        _pendingSubmitTimeouts.Clear();
+        _pendingQuestions.Clear();
         Workbench.DetachViewModel(this);
         if (_ownsWorkbench)
             Workbench.Dispose();
@@ -1766,8 +1836,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         await _editorClientBinding.DisposeAsync();
         Preferences.BeginNetworkShutdown();
         Workspace.Machines.BeginNetworkShutdown();
-        foreach (var dialog in _pendingDialogs.Values)
-            dialog?.Invalidate();
+        foreach (var entry in _pendingDialogs.Values)
+            entry.Dialog?.Invalidate();
         _pendingDialogs.Clear();
         _chat.Fleet.Changed -= OnFleetChanged;
         _chat.Reset -= ShowSessionAsync;
@@ -1775,8 +1845,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _chat.Received -= OnChatReceived;
         _chat.Filled -= ApplyFilled;
         _chat.Failed -= OnChatFailed;
-        _contentSearch?.Cancel();
-        _contentSearch?.Dispose();
+        CancelContentSearch();
         Composer.PropertyChanged -= OnComposerPropertyChanged;
         _settings.Changed -= OnSettingsChanged;
         Subagents.Changed -= PopulateSubagentCards;
@@ -2047,7 +2116,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (current is not null)
             SessionTitle = current.Title ?? _chat.Id.Value;
         ReconcileBusyWithHost(machine, current);
-        ResetLocalReadTrackerIfReconnected();
+        ResetReadTrackersIfReconnected();
         RefreshSessions();
         AutoAcknowledgeFocusedOnFleetChange();
         Subagents.Refresh();
@@ -2112,136 +2181,157 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         SyncSubagentWatch();
     }
 
-    private void ResetLocalReadTrackerIfReconnected()
+    private void ResetReadTrackersIfReconnected()
     {
-        if (_chat.Fleet.Find(MachineSpec.LocalName) is not { State: MachineConnectionState.Connected, Hello.ConnectionId: { } connId })
-            return;
-        if (_lastLocalConnectionId is not null && !string.Equals(_lastLocalConnectionId, connId, StringComparison.Ordinal))
-            _localReadTracker.Clear();
-        _lastLocalConnectionId = connId;
+        foreach (var machine in _chat.Fleet.Client.Machines)
+        {
+            if (machine.State != MachineConnectionState.Connected || machine.Hello?.ConnectionId is not { } connId)
+                continue;
+            var name = machine.Machine.Name;
+            if (_lastConnectionIds.TryGetValue(name, out var previous)
+                && previous is not null
+                && !string.Equals(previous, connId, StringComparison.Ordinal))
+            {
+                if (string.Equals(name, MachineSpec.LocalName, StringComparison.Ordinal))
+                {
+                    _localReadTracker.Clear();
+                    _lastNodeSummaries.Clear();
+                }
+                foreach (var key in _lastAutoAckedTurn.Keys.Where(entry => string.Equals(entry.Machine, name, StringComparison.Ordinal)).ToList())
+                    _lastAutoAckedTurn.Remove(key);
+            }
+            _lastConnectionIds[name] = connId;
+        }
     }
 
     /** Host broadcasts are authoritative: another client's answer closes this client's outstanding dialog. */
     public void RefreshPendingDialogs()
     {
         var allPending = _chat.Fleet.Client.Pending();
-        var allPendingByKey = new Dictionary<(string Machine, string SessionId, string RequestId), FleetPendingItem>();
+        var allPendingByKey = new Dictionary<PendingRequestKey, FleetPendingItem>();
         foreach (var entry in allPending)
-            allPendingByKey.TryAdd((entry.Machine, entry.SessionId, entry.RequestId), entry);
+            allPendingByKey.TryAdd(new PendingRequestKey(entry.Machine, entry.SessionId, entry.RequestId), entry);
         var machine = _chat.Fleet.Find(_chat.Machine);
         var activeMachineConnected = machine?.State == MachineConnectionState.Connected;
         var pending = activeMachineConnected
             ? allPending.Where(item => item.Machine == _chat.Machine && item.SessionId == _chat.Id.Value).ToList()
             : [];
-        var present = pending.Select(item => item.RequestId).ToHashSet(StringComparer.Ordinal);
-        foreach (var (id, timedOut) in _pendingSubmitTimeouts.ToList())
-        {
-            if (_pendingDialogs.ContainsKey(id))
-                continue;
-            var ownerMachine = _chat.Fleet.Find(timedOut.Machine);
-            if (ownerMachine is { State: MachineConnectionState.Connected }
-                && !allPendingByKey.ContainsKey((timedOut.Machine, timedOut.SessionId, id)))
-            {
-                _pendingSubmitTimeouts.Remove(id);
-                _askUserDrafts.Remove(timedOut.DraftKey);
-                RemoveFlushedQuestionSummary(id);
-            }
-        }
-        foreach (var id in _pendingDialogs.Keys.Where(id => !present.Contains(id)).ToList())
-        {
-            var dialog = _pendingDialogs[id];
-            var targetExists = _pendingDialogSessions.TryGetValue(id, out var targetSession);
-            var connectedTarget = targetExists && _chat.Fleet.Find(targetSession.Machine)?.State == MachineConnectionState.Connected;
-            var stillPendingAnywhere = targetExists && allPendingByKey.ContainsKey((targetSession.Machine, targetSession.SessionId, id));
-            // Keep in-flight local submission/dismiss entries (dialog is null) intact across disconnect until AnswerPendingAsync catches the RPC failure.
-            if (dialog is null && (!connectedTarget || stillPendingAnywhere))
-                continue;
-            _pendingDialogs.Remove(id);
-            var submittedHere = _submittedDecisionRequestIds.Remove(id);
-            if (_pendingDialogSessions.Remove(id, out targetSession))
-            {
-                var key = AskUserDraftKey(targetSession.Machine, targetSession.SessionId, id);
-                if (submittedHere || (connectedTarget && !stillPendingAnywhere && _pendingSubmitTimeouts.Remove(id)))
-                {
-                    _askUserDrafts.Remove(key);
-                    RemoveFlushedQuestionSummary(id);
-                }
-                else if (connectedTarget && stillPendingAnywhere)
-                {
-                    // Switched to another session while this request stays active on a connected host: preserve dialog draft for return.
-                }
-                else
-                {
-                    FlushUnfinishedQuestionDraft(id, targetSession.Machine, targetSession.SessionId, key, dialog, clearSavedDraft: connectedTarget);
-                }
-            }
-            dialog?.Invalidate();
-        }
-        foreach (var (id, flushed) in _flushedQuestions.ToList())
-        {
-            if (_pendingDialogs.ContainsKey(id)
-                || _pendingSubmitTimeouts.ContainsKey(id)
-                || _pendingDismissCancels.ContainsKey((flushed.Machine, flushed.SessionId, id)))
-                continue;
-            var ownerMachine = _chat.Fleet.Find(flushed.Machine);
-            if (ownerMachine is { State: MachineConnectionState.Connected }
-                && !allPendingByKey.ContainsKey((flushed.Machine, flushed.SessionId, id)))
-            {
-                _flushedQuestions.Remove(id);
-            }
-        }
-        foreach (var key in _pendingDismissCancels.Keys.ToList())
-        {
-            var ownerMachine = _chat.Fleet.Find(key.Machine);
-            if (ownerMachine is null || (ownerMachine.State == MachineConnectionState.Connected && !allPendingByKey.ContainsKey(key)))
-            {
-                _pendingDismissCancels.Remove(key);
-            }
-            else if (ownerMachine.State != MachineConnectionState.Connected)
-            {
-                var existingCancel = _pendingDismissCancels[key];
-                if (existingCancel.OnlineAttempts != 0 || existingCancel.NextRetryAtMs != 0)
-                    _pendingDismissCancels[key] = existingCancel with { OnlineAttempts = 0, NextRetryAtMs = 0 };
-            }
-        }
-        if (!_disposed)
-        {
-            var now = Environment.TickCount64;
-            foreach (var (key, pendingCancel) in _pendingDismissCancels.ToList())
-            {
-                if (_chat.Fleet.Find(key.Machine)?.State == MachineConnectionState.Connected
-                    && allPendingByKey.TryGetValue(key, out var item)
-                    && now >= pendingCancel.NextRetryAtMs
-                    && _dismissCancelInFlight.Add(key))
-                    _ = RetryDismissQuestionAsync(item, pendingCancel);
-            }
-        }
+        var present = pending.Select(item => new PendingRequestKey(item.Machine, item.SessionId, item.RequestId)).ToHashSet();
+        ReconcileClosedDialogs(present, allPendingByKey);
+        ReconcileOrphanedQuestions(allPendingByKey);
+        StartPendingDismissRetries(allPendingByKey);
         if (_disposed || DecisionRequested is null)
             return;
+        OpenPendingDialogs(pending, machine);
+    }
+
+    private void ReconcileClosedDialogs(
+        HashSet<PendingRequestKey> present,
+        Dictionary<PendingRequestKey, FleetPendingItem> allPendingByKey)
+    {
+        foreach (var key in _pendingDialogs.Keys.Where(key => !present.Contains(key)).ToList())
+        {
+            var entry = _pendingDialogs[key];
+            var connectedTarget = _chat.Fleet.Find(key.Machine)?.State == MachineConnectionState.Connected;
+            var stillPendingAnywhere = allPendingByKey.ContainsKey(key);
+            // Keep in-flight submission, dismiss, and completed entries intact until resolved on a connected host.
+            if (entry.Phase != PendingDialogPhase.Open && (!connectedTarget || stillPendingAnywhere))
+                continue;
+            _pendingDialogs.Remove(key);
+            switch (entry.Phase)
+            {
+                case PendingDialogPhase.Completed:
+                    break;
+                case PendingDialogPhase.Submitting:
+                    ClearPendingQuestion(key);
+                    break;
+                case PendingDialogPhase.Dismissing:
+                    CommitDismissToComposer(key, entry.Dialog);
+                    break;
+                case PendingDialogPhase.Open when connectedTarget && !stillPendingAnywhere:
+                    if (_pendingQuestions.TryGetValue(key, out var state) && state.SubmitTimedOut)
+                        ClearPendingQuestion(key);
+                    else
+                        CommitDismissToComposer(key, entry.Dialog);
+                    break;
+                case PendingDialogPhase.Open when connectedTarget && stillPendingAnywhere:
+                    // Switched to another session while this request stays active on a connected host: preserve dialog draft for return.
+                    break;
+                default:
+                    SaveDraftToComposer(key, entry.Dialog);
+                    break;
+            }
+            entry.Dialog?.Invalidate();
+        }
+    }
+
+    private void ReconcileOrphanedQuestions(Dictionary<PendingRequestKey, FleetPendingItem> allPendingByKey)
+    {
+        foreach (var state in _pendingQuestions.Values.ToList())
+        {
+            var key = state.Key;
+            var ownerMachine = _chat.Fleet.Find(key.Machine);
+            if (state.DismissRetry is { } pendingCancel)
+            {
+                if (ownerMachine is null || (ownerMachine.State == MachineConnectionState.Connected && !allPendingByKey.ContainsKey(key)))
+                {
+                    _pendingDialogs.Remove(key);
+                    FinalizeDismissedQuestion(key);
+                }
+                else if (ownerMachine.State != MachineConnectionState.Connected
+                    && (pendingCancel.OnlineAttempts != 0 || pendingCancel.NextRetryAtMs != 0))
+                {
+                    state.DismissRetry = pendingCancel with { OnlineAttempts = 0, NextRetryAtMs = 0 };
+                }
+                continue;
+            }
+            if (_pendingDialogs.ContainsKey(key))
+                continue;
+            if (ownerMachine is { State: MachineConnectionState.Connected } && !allPendingByKey.ContainsKey(key))
+                ClearPendingQuestion(key);
+        }
+    }
+
+    private void StartPendingDismissRetries(Dictionary<PendingRequestKey, FleetPendingItem> allPendingByKey)
+    {
+        if (_disposed)
+            return;
+        var now = Environment.TickCount64;
+        foreach (var state in _pendingQuestions.Values.ToList())
+        {
+            if (state.DismissRetry is not { } pendingCancel || state.DismissInFlight)
+                continue;
+            var key = state.Key;
+            if (_chat.Fleet.Find(key.Machine)?.State == MachineConnectionState.Connected
+                && allPendingByKey.TryGetValue(key, out var item)
+                && now >= pendingCancel.NextRetryAtMs)
+            {
+                state.DismissInFlight = true;
+                _ = RetryDismissQuestionAsync(item, pendingCancel);
+            }
+        }
+    }
+
+    private void OpenPendingDialogs(List<FleetPendingItem> pending, IWorkspaceMachine? machine)
+    {
         var supportsCancellation = machine?.Hello?.Capabilities?.Contains(DecisionProtocol.Capability) == true;
         foreach (var item in pending)
         {
-            if (_pendingDismissCancels.ContainsKey((item.Machine, item.SessionId, item.RequestId)))
+            var key = new PendingRequestKey(item.Machine, item.SessionId, item.RequestId);
+            if (_pendingQuestions.TryGetValue(key, out var questionState) && questionState.DismissRetry is not null)
                 continue;
-            if (_pendingDialogs.TryGetValue(item.RequestId, out var existing))
+            if (_pendingDialogs.TryGetValue(key, out var existing))
             {
-                existing?.SetCancellationSupported(supportsCancellation);
+                existing.Dialog?.SetCancellationSupported(supportsCancellation);
                 continue;
             }
             var decision = item.Approval is { } approval
                 ? DecisionViewModel.ForApproval(approval.Tool, approval.Arguments, approval.Reason, item.RequestId,
                     approval.Availability?.AllowOnce ?? true, approval.Availability?.AllowForSession ?? true, approval.Availability?.Reject ?? true)
                 : DecisionViewModel.ForQuestion(new AskUserQuestionRequest([.. item.Question!.Questions.Select(PendingDecisionViewModel.ToItem)]), item.RequestId);
-            _pendingDialogSessions[item.RequestId] = (item.Machine, item.SessionId);
-            if (decision.Kind == DecisionKind.Question)
-            {
-                var draftKey = AskUserDraftKey(item.Machine, item.SessionId, item.RequestId);
-                if (_askUserDrafts.TryGetValue(draftKey, out var saved))
-                    decision.RestoreDraft([.. saved.Values]);
-                decision.DraftChanged += question => UpdateAskUserDraft(draftKey, question);
-            }
+            RestorePendingQuestion(key, decision);
             decision.SetCancellationSupported(supportsCancellation);
-            _pendingDialogs[item.RequestId] = decision;
+            _pendingDialogs[key] = new PendingDialogState(decision);
             _ = AnswerPendingAsync(item, decision);
         }
     }
@@ -2254,96 +2344,165 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task AnswerPendingAsync(FleetPendingItem item, DecisionViewModel decision)
     {
-        var draftKey = AskUserDraftKey(item.Machine, item.SessionId, item.RequestId);
-        var cancelKey = (item.Machine, item.SessionId, item.RequestId);
+        var key = new PendingRequestKey(item.Machine, item.SessionId, item.RequestId);
         object? result = null;
         try
         {
             result = await DecisionRequested!(decision);
-            if (_disposed || decision.IsSuperseded || !_pendingDialogs.ContainsKey(item.RequestId))
+            if (_disposed || decision.IsSuperseded || !_pendingDialogs.TryGetValue(key, out var dialogState))
                 return;
-            _pendingSubmitTimeouts.Remove(item.RequestId);
             var isQuestionDismissed = decision.Kind == DecisionKind.Question && result is AskUserQuestionAnswer { IsDismissed: true } or null;
             var isQuestionSubmit = decision.Kind == DecisionKind.Question && result is AskUserQuestionAnswer { IsDismissed: false };
-            if (isQuestionDismissed)
+            if (decision.Kind == DecisionKind.Question)
             {
-                FlushUnfinishedQuestionDraft(item.RequestId, item.Machine, item.SessionId, draftKey, decision, clearSavedDraft: true, trackForCleanup: false);
-                _pendingDialogs[item.RequestId] = null;
+                CaptureQuestionDrafts(key, decision);
+                if (_pendingQuestions.TryGetValue(key, out var state))
+                    state.SubmitTimedOut = false;
+                dialogState.Phase = isQuestionDismissed ? PendingDialogPhase.Dismissing : PendingDialogPhase.Submitting;
             }
-            else if (isQuestionSubmit)
+            else
             {
-                _submittedDecisionRequestIds.Add(item.RequestId);
-                _pendingDialogs[item.RequestId] = null;
+                dialogState.Phase = PendingDialogPhase.Submitting;
             }
             using var timeoutCts = CreateMutationTimeout();
             var client = await ClientForMachineAsync(item.Machine, timeoutCts.Token);
-            if (_disposed || decision.IsSuperseded || !_pendingDialogs.ContainsKey(item.RequestId))
+            if (_disposed || decision.IsSuperseded || !_pendingDialogs.TryGetValue(key, out dialogState))
                 return;
-            if (item.Approval is not null && result is ApprovalOutcome outcome)
-            {
-                await client.RespondApprovalAsync(item.RequestId,
-                    outcome is ApprovalOutcome.AllowedOnce or ApprovalOutcome.AllowedForSession,
-                    cancellationToken: timeoutCts.Token,
-                    rememberForSession: outcome is ApprovalOutcome.AllowedForSession,
-                    cancelled: outcome is ApprovalOutcome.Cancelled);
-            }
-            else if (result is AskUserQuestionAnswer answer)
-            {
-                await client.RespondQuestionAsync(item.RequestId,
-                    [.. answer.Answers.Select(value => new RemoteQuestionAnswerItem(value.Id, value.Selected, value.Custom))],
-                    cancellationToken: timeoutCts.Token,
-                    status: answer.Status, reason: answer.Reason);
-            }
-            else if (decision.Kind == DecisionKind.Question)
-            {
-                await client.RespondQuestionAsync(item.RequestId, [],
-                    cancellationToken: timeoutCts.Token,
-                    status: AskUserQuestionAnswer.Dismissed.Status, reason: AskUserQuestionAnswer.Dismissed.Reason);
-            }
-            if (isQuestionSubmit)
-            {
-                _askUserDrafts.Remove(draftKey);
-                _pendingSubmitTimeouts.Remove(item.RequestId);
-                RemoveFlushedQuestionSummary(item.RequestId);
-            }
-            if (_pendingDialogs.ContainsKey(item.RequestId))
-                _pendingDialogs[item.RequestId] = null;
+            var resolved = await SendDecisionResponseAsync(client, item, decision, result, timeoutCts.Token);
+            if (_disposed || decision.IsSuperseded || !_pendingDialogs.TryGetValue(key, out dialogState))
+                return;
+            CompleteDecisionResponse(key, decision, dialogState, result, isQuestionDismissed, isQuestionSubmit, resolved);
         }
         catch (Exception error)
         {
-            _submittedDecisionRequestIds.Remove(item.RequestId);
-            if (_disposed)
-                return;
-            var hadPending = _pendingDialogs.ContainsKey(item.RequestId);
-            var isQuestionDismissed = decision.Kind == DecisionKind.Question && result is AskUserQuestionAnswer { IsDismissed: true } or null;
-            var (isHardOffline, isOnlineTimeout) = ClassifyDecisionFailure(item.Machine, error);
-            if (hadPending && isQuestionDismissed && (isHardOffline || isOnlineTimeout))
+            HandleDecisionFailure(key, item, decision, result, error);
+        }
+    }
+
+    private static async Task<bool> SendDecisionResponseAsync(
+        IWorkspaceHost client,
+        FleetPendingItem item,
+        DecisionViewModel decision,
+        object? result,
+        CancellationToken cancellationToken)
+    {
+        if (item.Approval is not null && result is ApprovalOutcome outcome)
+        {
+            return await client.RespondApprovalAsync(item.RequestId,
+                outcome is ApprovalOutcome.AllowedOnce or ApprovalOutcome.AllowedForSession,
+                cancellationToken: cancellationToken,
+                rememberForSession: outcome is ApprovalOutcome.AllowedForSession,
+                cancelled: outcome is ApprovalOutcome.Cancelled);
+        }
+        if (result is AskUserQuestionAnswer answer)
+        {
+            return await client.RespondQuestionAsync(item.RequestId,
+                [.. answer.Answers.Select(value => new RemoteQuestionAnswerItem(value.Id, value.Selected, value.Custom))],
+                cancellationToken: cancellationToken,
+                status: answer.Status,
+                reason: answer.Reason);
+        }
+        if (decision.Kind == DecisionKind.Question)
+        {
+            return await client.RespondQuestionAsync(item.RequestId, [],
+                cancellationToken: cancellationToken,
+                status: AskUserQuestionAnswer.Dismissed.Status,
+                reason: AskUserQuestionAnswer.Dismissed.Reason);
+        }
+        return true;
+    }
+
+    private void CompleteDecisionResponse(
+        PendingRequestKey key,
+        DecisionViewModel decision,
+        PendingDialogState dialogState,
+        object? result,
+        bool isQuestionDismissed,
+        bool isQuestionSubmit,
+        bool resolved)
+    {
+        if (!resolved && IsPendingOnFleet(key))
+        {
+            if (isQuestionDismissed)
             {
                 var answer = result as AskUserQuestionAnswer ?? AskUserQuestionAnswer.Dismissed;
-                _pendingDialogs[item.RequestId] = null;
-                var delay = RecordDismissCancelRetry(cancelKey, new PendingDismissEntry(answer, 0, 0), isHardOffline);
-                StatusText = isHardOffline ? $"取消请求将在重连后重试: {error.Message}" : $"取消请求超时，正在重试: {error.Message}";
-                if (delay is { } backoffDelay)
-                    ScheduleDismissCancelRetry(backoffDelay);
+                ScheduleDismissRetryForFailure(key, dialogState, decision, answer, isHardOffline: false, "取消请求未被宿主确认，正在重试");
                 return;
             }
-            if (hadPending)
-            {
-                if (decision.Kind == DecisionKind.Question && !isQuestionDismissed)
-                {
-                    foreach (var question in decision.Questions)
-                        UpdateAskUserDraft(draftKey, question);
-                    if (isHardOffline)
-                        FlushUnfinishedQuestionDraft(item.RequestId, item.Machine, item.SessionId, draftKey, decision, clearSavedDraft: false);
-                    _pendingSubmitTimeouts[item.RequestId] = (item.Machine, item.SessionId, draftKey);
-                }
-                _pendingDialogs.Remove(item.RequestId);
-                _pendingDialogSessions.Remove(item.RequestId);
-            }
-            StatusText = $"决定提交失败: {error.Message}";
-            if (hadPending && !isHardOffline)
-                TryRefreshPendingDialogsSafely();
+            _pendingDialogs.Remove(key);
+            if (decision.Kind == DecisionKind.Question)
+                GetOrCreateQuestionState(key).SubmitTimedOut = true;
+            TryRefreshPendingDialogsSafely();
+            return;
         }
+        if (isQuestionDismissed)
+            CommitDismissToComposer(key, decision);
+        else if (isQuestionSubmit)
+            ClearPendingQuestion(key);
+        dialogState.Phase = PendingDialogPhase.Completed;
+        dialogState.Dialog = null;
+    }
+
+    private void HandleDecisionFailure(
+        PendingRequestKey key,
+        FleetPendingItem item,
+        DecisionViewModel decision,
+        object? result,
+        Exception error)
+    {
+        if (_disposed)
+            return;
+        var hadPending = _pendingDialogs.TryGetValue(key, out var dialogState);
+        var isQuestionDismissed = decision.Kind == DecisionKind.Question && result is AskUserQuestionAnswer { IsDismissed: true } or null;
+        var (isHardOffline, isOnlineTimeout) = ClassifyDecisionFailure(item.Machine, error);
+        if (hadPending && isQuestionDismissed && (isHardOffline || isOnlineTimeout))
+        {
+            var answer = result as AskUserQuestionAnswer ?? AskUserQuestionAnswer.Dismissed;
+            var status = isHardOffline ? $"取消请求将在重连后重试: {error.Message}" : $"取消请求超时，正在重试: {error.Message}";
+            ScheduleDismissRetryForFailure(key, dialogState!, decision, answer, isHardOffline, status);
+            return;
+        }
+        if (hadPending)
+        {
+            if (decision.Kind == DecisionKind.Question)
+            {
+                CaptureQuestionDrafts(key, decision);
+                if (!isQuestionDismissed)
+                {
+                    if (isHardOffline)
+                        SaveDraftToComposer(key, decision);
+                    GetOrCreateQuestionState(key).SubmitTimedOut = true;
+                }
+            }
+            _pendingDialogs.Remove(key);
+        }
+        StatusText = $"决定提交失败: {error.Message}";
+        if (hadPending && !isHardOffline)
+            TryRefreshPendingDialogsSafely();
+    }
+
+    private void ScheduleDismissRetryForFailure(
+        PendingRequestKey key,
+        PendingDialogState dialogState,
+        DecisionViewModel decision,
+        AskUserQuestionAnswer answer,
+        bool isHardOffline,
+        string status)
+    {
+        SaveDraftToComposer(key, decision);
+        dialogState.Phase = PendingDialogPhase.Dismissing;
+        dialogState.Dialog = null;
+        var delay = RecordDismissCancelRetry(key, new PendingDismissEntry(answer, 0, 0), isHardOffline);
+        if (delay == TimeSpan.MinValue)
+            _pendingDialogs.Remove(key);
+        StatusText = status;
+        if (delay == TimeSpan.MinValue)
+        {
+            TryRefreshPendingDialogsSafely();
+            return;
+        }
+        if (delay is { } backoffDelay)
+            ScheduleDismissCancelRetry(backoffDelay);
     }
 
     private (bool HardOffline, bool OnlineTimeout) ClassifyDecisionFailure(string machineName, Exception error)
@@ -2356,25 +2515,27 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     private TimeSpan? RecordDismissCancelRetry(
-        (string Machine, string SessionId, string RequestId) cancelKey,
+        PendingRequestKey key,
         PendingDismissEntry current,
         bool isHardOffline)
     {
-        var connected = _chat.Fleet.Find(cancelKey.Machine)?.State == MachineConnectionState.Connected;
+        var state = GetOrCreateQuestionState(key);
+        var connected = _chat.Fleet.Find(key.Machine)?.State == MachineConnectionState.Connected;
         if (isHardOffline)
         {
-            _pendingDismissCancels[cancelKey] = current with { OnlineAttempts = 0, NextRetryAtMs = 0 };
+            state.DismissRetry = current with { OnlineAttempts = 0, NextRetryAtMs = 0 };
             return connected ? ReconnectSettings.Backoff(0) : null;
         }
         var nextAttempt = current.OnlineAttempts + 1;
         if (nextAttempt > MaxOnlineDismissRetries)
         {
-            _pendingDismissCancels.Remove(cancelKey);
+            state.DismissRetry = null;
+            PruneQuestionStateIfEmpty(state);
             return TimeSpan.MinValue;
         }
         var delay = DismissRetryBackoff?.Invoke(nextAttempt) ?? ReconnectSettings.Backoff(nextAttempt - 1);
         var nextRetryAt = Environment.TickCount64 + Math.Max(0, (long)delay.TotalMilliseconds);
-        _pendingDismissCancels[cancelKey] = current with { OnlineAttempts = nextAttempt, NextRetryAtMs = nextRetryAt };
+        state.DismissRetry = current with { OnlineAttempts = nextAttempt, NextRetryAtMs = nextRetryAt };
         return delay;
     }
 
@@ -2397,7 +2558,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 _pendingDismissRetryScheduled = false;
-                if (!_disposed && _pendingDismissCancels.Count > 0)
+                if (!_disposed && _pendingQuestions.Values.Any(state => state.DismissRetry is not null))
                     RefreshPendingDialogs();
             });
         }
@@ -2416,13 +2577,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task RetryDismissQuestionAsync(FleetPendingItem item, PendingDismissEntry pendingEntry)
     {
-        var cancelKey = (item.Machine, item.SessionId, item.RequestId);
+        var key = new PendingRequestKey(item.Machine, item.SessionId, item.RequestId);
         TimeSpan? nextDelay = null;
         try
         {
             if (_chat.Fleet.Find(item.Machine) is not { State: MachineConnectionState.Connected })
             {
-                _pendingDismissCancels[cancelKey] = pendingEntry with { OnlineAttempts = 0, NextRetryAtMs = 0 };
+                if (_pendingQuestions.TryGetValue(key, out var disconnectedState) && disconnectedState.DismissRetry is not null)
+                    disconnectedState.DismissRetry = pendingEntry with { OnlineAttempts = 0, NextRetryAtMs = 0 };
                 return;
             }
             using var timeoutCts = CreateMutationTimeout();
@@ -2438,24 +2600,15 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 reason: cancelAnswer.Reason);
             if (_disposed)
                 return;
-            if (resolved)
+            if (resolved || !IsPendingOnFleet(key))
             {
-                _pendingDismissCancels.Remove(cancelKey);
+                CompleteRetryDismiss(key);
                 return;
             }
-            var stillPending = _chat.Fleet.Client.Pending().Any(p =>
-                string.Equals(p.Machine, item.Machine, StringComparison.Ordinal)
-                && string.Equals(p.SessionId, item.SessionId, StringComparison.Ordinal)
-                && string.Equals(p.RequestId, item.RequestId, StringComparison.Ordinal));
-            if (!stillPending)
-            {
-                _pendingDismissCancels.Remove(cancelKey);
-                return;
-            }
-            nextDelay = RecordDismissCancelRetry(cancelKey, pendingEntry, isHardOffline: false);
+            nextDelay = RecordDismissCancelRetry(key, pendingEntry, isHardOffline: false);
             if (nextDelay == TimeSpan.MinValue)
             {
-                CloseExhaustedDismissDialog(item, "取消请求未被宿主确认，已达到重试上限");
+                CloseExhaustedDismissDialog(key, "取消请求未被宿主确认，已达到重试上限");
                 nextDelay = null;
             }
         }
@@ -2466,33 +2619,52 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             var (isHardOffline, isOnlineTimeout) = ClassifyDecisionFailure(item.Machine, error);
             if (isHardOffline || isOnlineTimeout)
             {
-                nextDelay = RecordDismissCancelRetry(cancelKey, pendingEntry, isHardOffline);
+                nextDelay = RecordDismissCancelRetry(key, pendingEntry, isHardOffline);
                 if (nextDelay == TimeSpan.MinValue)
                 {
-                    CloseExhaustedDismissDialog(item, $"取消请求重试上限已达，最后错误: {error.Message}");
+                    CloseExhaustedDismissDialog(key, $"取消请求重试上限已达，最后错误: {error.Message}");
                     nextDelay = null;
                 }
                 return;
             }
-            _pendingDismissCancels.Remove(cancelKey);
-            CloseExhaustedDismissDialog(item, $"取消请求失败: {error.Message}");
+            CloseExhaustedDismissDialog(key, $"取消请求失败: {error.Message}");
         }
         finally
         {
-            _dismissCancelInFlight.Remove(cancelKey);
-            if (nextDelay is { } retryDelay && _pendingDismissCancels.ContainsKey(cancelKey))
+            if (_pendingQuestions.TryGetValue(key, out var state))
+                state.DismissInFlight = false;
+            if (nextDelay is { } retryDelay
+                && _pendingQuestions.TryGetValue(key, out var activeState)
+                && activeState.DismissRetry is not null)
+            {
                 ScheduleDismissCancelRetry(retryDelay);
+            }
         }
     }
 
-    private void CloseExhaustedDismissDialog(FleetPendingItem item, string status)
+    private bool IsPendingOnFleet(PendingRequestKey key)
+        => _chat.Fleet.Client.Pending().Any(item =>
+            string.Equals(item.Machine, key.Machine, StringComparison.Ordinal)
+            && string.Equals(item.SessionId, key.SessionId, StringComparison.Ordinal)
+            && string.Equals(item.RequestId, key.RequestId, StringComparison.Ordinal));
+
+    private void CompleteRetryDismiss(PendingRequestKey key)
     {
-        if (string.Equals(_chat.Machine, item.Machine, StringComparison.Ordinal)
-            && string.Equals(_chat.Id.Value, item.SessionId, StringComparison.Ordinal))
+        FinalizeDismissedQuestion(key);
+        if (IsPendingOnFleet(key))
+            _pendingDialogs[key] = new PendingDialogState(null) { Phase = PendingDialogPhase.Completed };
+        else
+            _pendingDialogs.Remove(key);
+    }
+
+    private void CloseExhaustedDismissDialog(PendingRequestKey key, string status)
+    {
+        if (_pendingQuestions.TryGetValue(key, out var state))
         {
-            _pendingDialogs.Remove(item.RequestId);
-            _pendingDialogSessions.Remove(item.RequestId);
+            state.DismissRetry = null;
+            PruneQuestionStateIfEmpty(state);
         }
+        _pendingDialogs.Remove(key);
         StatusText = status;
         TryRefreshPendingDialogsSafely();
     }
@@ -2509,29 +2681,89 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    private void FlushUnfinishedQuestionDraft(
-        string requestId,
-        string machine,
-        string sessionId,
-        string draftKey,
-        DecisionViewModel? dialog,
-        bool clearSavedDraft = true,
-        bool trackForCleanup = true)
+    private PendingQuestionState GetOrCreateQuestionState(PendingRequestKey key)
     {
-        if (clearSavedDraft)
-            _askUserDrafts.Remove(draftKey);
-        if (!trackForCleanup)
-            _flushedQuestions.Remove(requestId);
+        if (!_pendingQuestions.TryGetValue(key, out var state))
+            _pendingQuestions[key] = state = new PendingQuestionState(key);
+        return state;
+    }
+
+    private void PruneQuestionStateIfEmpty(PendingQuestionState state)
+    {
+        if (state.SavedDrafts.Count == 0
+            && state.FlushedSummary is null
+            && !state.SubmitTimedOut
+            && state.DismissRetry is null
+            && !state.DismissInFlight)
+        {
+            _pendingQuestions.Remove(state.Key);
+        }
+    }
+
+    private void CaptureQuestionDrafts(PendingRequestKey key, DecisionViewModel? dialog)
+    {
         if (dialog is not { Kind: DecisionKind.Question })
             return;
-        if (trackForCleanup && _flushedQuestions.ContainsKey(requestId))
+        var state = GetOrCreateQuestionState(key);
+        foreach (var question in dialog.Questions)
+            state.SavedDrafts[question.Item.Id] = question.CaptureDraft();
+    }
+
+    private void RestorePendingQuestion(PendingRequestKey key, DecisionViewModel decision)
+    {
+        if (decision.Kind != DecisionKind.Question)
             return;
-        if (dialog.BuildIncompleteDraftSummary() is { Length: > 0 } summary)
+        if (_pendingQuestions.TryGetValue(key, out var state) && state.SavedDrafts.Count > 0)
+            decision.RestoreDraft([.. state.SavedDrafts.Values]);
+        decision.DraftChanged += question => UpdateAskUserDraft(key, question);
+    }
+
+    private void SaveDraftToComposer(PendingRequestKey key, DecisionViewModel? dialog)
+    {
+        if (dialog is not { Kind: DecisionKind.Question })
+            return;
+        var summary = dialog.BuildIncompleteDraftSummary()?.Trim();
+        _pendingQuestions.TryGetValue(key, out var state);
+        if (string.IsNullOrEmpty(summary))
         {
-            var (offset, insertedText) = AppendQuestionSummaryToSessionDraft(sessionId, summary);
-            if (trackForCleanup && insertedText.Length > 0)
-                _flushedQuestions[requestId] = new FlushedQuestionState(machine, sessionId, offset, insertedText);
+            if (state?.FlushedSummary is { } stale)
+            {
+                RemoveFlushedSummarySegment(key.SessionId, stale);
+                state.FlushedSummary = null;
+                PruneQuestionStateIfEmpty(state);
+            }
+            return;
         }
+        state ??= GetOrCreateQuestionState(key);
+        if (state.FlushedSummary is { } existing)
+        {
+            if (string.Equals(existing.InsertedText.Trim(), summary, StringComparison.Ordinal))
+                return;
+            RemoveFlushedSummarySegment(key.SessionId, existing);
+            state.FlushedSummary = null;
+        }
+        var (offset, insertedText) = AppendQuestionSummaryToSessionDraft(key.SessionId, summary);
+        if (insertedText.Length > 0)
+            state.FlushedSummary = new FlushedSummarySegment(offset, insertedText);
+        else
+            PruneQuestionStateIfEmpty(state);
+    }
+
+    private void CommitDismissToComposer(PendingRequestKey key, DecisionViewModel? dialog)
+    {
+        SaveDraftToComposer(key, dialog);
+        FinalizeDismissedQuestion(key);
+    }
+
+    private void FinalizeDismissedQuestion(PendingRequestKey key)
+        => _pendingQuestions.Remove(key);
+
+    private void ClearPendingQuestion(PendingRequestKey key)
+    {
+        if (!_pendingQuestions.Remove(key, out var state))
+            return;
+        if (state.FlushedSummary is { } flushed)
+            RemoveFlushedSummarySegment(key.SessionId, flushed);
     }
 
     private (int InsertOffset, string InsertedText) AppendQuestionSummaryToSessionDraft(string sessionId, string summary)
@@ -2556,11 +2788,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         return (draftOffset, draftInserted);
     }
 
-    private void RemoveFlushedQuestionSummary(string requestId)
+    private void RemoveFlushedSummarySegment(string sessionId, FlushedSummarySegment entry)
     {
-        if (!_flushedQuestions.Remove(requestId, out var entry))
-            return;
-        if (_shownSession is null || string.Equals(_shownSession, entry.SessionId, StringComparison.Ordinal))
+        if (_shownSession is null || string.Equals(_shownSession, sessionId, StringComparison.Ordinal))
         {
             var cleaned = RemoveInsertedSegment(Composer.Input, entry.InsertOffset, entry.InsertedText);
             if (!string.Equals(cleaned, Composer.Input, StringComparison.Ordinal))
@@ -2570,10 +2800,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             }
             return;
         }
-        if (_drafts.TryGetValue(entry.SessionId, out var existing))
+        if (_drafts.TryGetValue(sessionId, out var existing))
         {
             var cleaned = RemoveInsertedSegment(existing.Text, entry.InsertOffset, entry.InsertedText);
-            _drafts[entry.SessionId] = new ComposerDraft(cleaned, Math.Clamp(existing.Caret, 0, cleaned.Length), existing.Attachments);
+            _drafts[sessionId] = new ComposerDraft(cleaned, Math.Clamp(existing.Caret, 0, cleaned.Length), existing.Attachments);
         }
     }
 
@@ -2595,15 +2825,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         return current;
     }
 
-    private void UpdateAskUserDraft(string draftKey, DecisionQuestionViewModel question)
+    private void UpdateAskUserDraft(PendingRequestKey key, DecisionQuestionViewModel question)
     {
-        if (!_askUserDrafts.TryGetValue(draftKey, out var byQuestion))
-            _askUserDrafts[draftKey] = byQuestion = new Dictionary<string, AskUserQuestionDraft>(StringComparer.Ordinal);
-        byQuestion[question.Item.Id] = question.CaptureDraft();
+        var state = GetOrCreateQuestionState(key);
+        state.SavedDrafts[question.Item.Id] = question.CaptureDraft();
     }
-
-    private static string AskUserDraftKey(string machine, string sessionId, string requestId)
-        => $"{machine}:{sessionId}:{requestId}";
     private void OnComposerPropertyChanged(object? sender, PropertyChangedEventArgs args)
     {
         if (args.PropertyName == nameof(ComposerViewModel.CaretIndex))

@@ -962,6 +962,252 @@ public sealed class MainViewModelTests
         Assert.True(FindNode(viewModel, environment.Agent.Id) is { HasMatchSnippet: false });
     });
 
+    [Fact]
+    public async Task SessionSearch_LateStaleResponse_DoesNotPolluteNewQueryOrCloseSearch() => await HeadlessGui.RunAsync(async () =>
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var host = await HarnessHostFixture.CreateAsync("srchrace", ct);
+        await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
+        var options = FleetConnectionTests.TestOptions with { ClientName = "ux-gui-search-race" };
+        var platypusEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var platypusRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var walrusFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var targetSessionId = "";
+
+        await using var fleet = new FleetWorkspace(new SearchInterceptWorkspaceServices(
+            new FleetWorkspaceServices(
+                new MachineStore(gui.App.Home),
+                options,
+                () => new FleetClient([MachineSpec.Local(host.Root)], options)),
+            (query, _, _) =>
+            {
+                if (string.Equals(query, "platypus", StringComparison.Ordinal))
+                {
+                    platypusEntered.TrySetResult();
+                    return WaitAndReturnStaleAsync(platypusRelease.Task, targetSessionId);
+                }
+                if (string.Equals(query, "walrus", StringComparison.Ordinal))
+                {
+                    walrusFinished.TrySetResult();
+                    return Task.FromResult<IReadOnlyList<RemoteSessionSearchHit>>([]);
+                }
+                return Task.FromResult<IReadOnlyList<RemoteSessionSearchHit>>([]);
+            }));
+        fleet.Start();
+        var chat = await HostChatSession.OpenAsync(fleet, host.Environment.App.Home.Root, null, ct);
+        targetSessionId = chat.Id.Value;
+        await using var viewModel = new MainViewModel(gui.App, chat);
+        await GuiTestEnvironment.WaitForAsync(viewModel.Workspaces, () => FindNode(viewModel, chat.Id) is not null);
+
+        // 1. Late response for query A ("platypus") arriving after query B ("walrus") completed must not pollute _contentMatches.
+        viewModel.ToggleSearchCommand.Execute(null);
+        viewModel.SearchText = "platypus";
+        await GuiTestEnvironment.PumpAsync(platypusEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), ct));
+
+        viewModel.SearchText = "walrus";
+        await GuiTestEnvironment.PumpAsync(walrusFinished.Task.WaitAsync(TimeSpan.FromSeconds(10), ct));
+        platypusRelease.TrySetResult();
+        await GuiTestEnvironment.PumpAsync(Task.Delay(100, ct));
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Empty(viewModel.Workspaces);
+        viewModel.SearchText = "";
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(FindNode(viewModel, chat.Id) is { HasMatchSnippet: false });
+
+        // 2. Late response arriving after closing search must not write snippets or throw ObjectDisposedException.
+        platypusEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        platypusRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        viewModel.SearchText = "platypus";
+        await GuiTestEnvironment.PumpAsync(platypusEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), ct));
+        viewModel.ToggleSearchCommand.Execute(null);
+        platypusRelease.TrySetResult();
+        await GuiTestEnvironment.PumpAsync(Task.Delay(100, ct));
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.False(viewModel.IsSearchOpen);
+        Assert.True(FindNode(viewModel, chat.Id) is { HasMatchSnippet: false });
+
+        static async Task<IReadOnlyList<RemoteSessionSearchHit>> WaitAndReturnStaleAsync(Task release, string sessionId)
+        {
+            await release.ConfigureAwait(false);
+            return [new RemoteSessionSearchHit(sessionId, 1, SessionEventTypes.UserMessage, "stale platypus hit")];
+        }
+    });
+
+    private sealed class SearchInterceptWorkspaceServices(
+        IWorkspaceServices inner,
+        Func<string, int, CancellationToken, Task<IReadOnlyList<RemoteSessionSearchHit>>> onSearch) : IWorkspaceServices
+    {
+        public HarnessHome? LocalHome => inner.LocalHome;
+        public IMachineCatalog Store => inner.Store;
+        public IMachineAdministration Administration => inner.Administration;
+        public IWorkspaceClient CreateClient() => new SearchInterceptWorkspaceClient(inner.CreateClient(), onSearch);
+        public IWorkspaceProxyProbe CreateProxyProbe() => inner.CreateProxyProbe();
+        public Task SelectBorrowedOutboundAsync(string? machine, CancellationToken cancellationToken) => inner.SelectBorrowedOutboundAsync(machine, cancellationToken);
+        public Task<ProxyProbeResult> ProbeBorrowedOutboundAsync(string machine, Guid operationId, CancellationToken cancellationToken) => inner.ProbeBorrowedOutboundAsync(machine, operationId, cancellationToken);
+    }
+
+    private sealed class SearchInterceptWorkspaceClient : IWorkspaceClient
+    {
+        private readonly IWorkspaceClient _inner;
+        private readonly IReadOnlyList<SearchInterceptWorkspaceMachine> _machines;
+        private readonly Action _onChanged;
+
+        public SearchInterceptWorkspaceClient(
+            IWorkspaceClient inner,
+            Func<string, int, CancellationToken, Task<IReadOnlyList<RemoteSessionSearchHit>>> onSearch)
+        {
+            _inner = inner;
+            _machines = [.. inner.Machines.Select(machine => new SearchInterceptWorkspaceMachine(machine, onSearch))];
+            _onChanged = () => Changed?.Invoke();
+            _inner.Changed += _onChanged;
+        }
+
+        public Task WhenDisposed => _inner.WhenDisposed;
+        public event Action? Changed;
+        public IReadOnlyList<IWorkspaceMachine> Machines => _machines;
+        public IWorkspaceMachine? Find(string name) => _machines.FirstOrDefault(machine => string.Equals(machine.Machine.Name, name, StringComparison.Ordinal));
+        public void Start() => _inner.Start();
+        public Task WaitSettledAsync(CancellationToken cancellationToken) => _inner.WaitSettledAsync(cancellationToken);
+        public IReadOnlyList<FleetMachineStatus> Statuses() => _inner.Statuses();
+        public IReadOnlyList<FleetSession> Sessions() => _inner.Sessions();
+        public IReadOnlyList<FleetMachineGroup> Groups() => _inner.Groups();
+        public IReadOnlyList<FleetPendingItem> Pending() => _inner.Pending();
+
+        public async ValueTask DisposeAsync()
+        {
+            _inner.Changed -= _onChanged;
+            await _inner.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private sealed class SearchInterceptWorkspaceMachine : IWorkspaceMachine
+    {
+        private readonly IWorkspaceMachine _inner;
+        private readonly Func<string, int, CancellationToken, Task<IReadOnlyList<RemoteSessionSearchHit>>> _onSearch;
+        private readonly Action<IWorkspaceMachine> _onStateChanged;
+        private readonly Action<IWorkspaceMachine> _onSessionsChanged;
+        private readonly Action<IWorkspaceMachine> _onSubagentsChanged;
+        private readonly Action<IWorkspaceMachine> _onPendingChanged;
+        private readonly Action<IWorkspaceMachine, RemoteNotificationChange?> _onNotificationsChanged;
+
+        public SearchInterceptWorkspaceMachine(
+            IWorkspaceMachine inner,
+            Func<string, int, CancellationToken, Task<IReadOnlyList<RemoteSessionSearchHit>>> onSearch)
+        {
+            _inner = inner;
+            _onSearch = onSearch;
+            _onStateChanged = _ => StateChanged?.Invoke(this);
+            _onSessionsChanged = _ => SessionsChanged?.Invoke(this);
+            _onSubagentsChanged = _ => SubagentsChanged?.Invoke(this);
+            _onPendingChanged = _ => PendingChanged?.Invoke(this);
+            _onNotificationsChanged = (_, change) => NotificationsChanged?.Invoke(this, change);
+            _inner.StateChanged += _onStateChanged;
+            _inner.SessionsChanged += _onSessionsChanged;
+            _inner.SubagentsChanged += _onSubagentsChanged;
+            _inner.PendingChanged += _onPendingChanged;
+            _inner.NotificationsChanged += _onNotificationsChanged;
+        }
+
+        public MachineSpec Machine => _inner.Machine;
+        public MachineConnectionState State => _inner.State;
+        public string? Detail => _inner.Detail;
+        public HostInfo? Info => _inner.Info;
+        public HostHelloResponse? Hello => _inner.Hello;
+        public IReadOnlyList<RemoteSessionSummary> Sessions => _inner.Sessions;
+        public RemotePendingList Pending => _inner.Pending;
+        public RemoteNotifyPage? Notifications => _inner.Notifications;
+        public int UnreadNotifications => _inner.UnreadNotifications;
+        public IWorkspaceMachineNetwork Network => _inner.Network;
+        public event Action<IWorkspaceMachine>? StateChanged;
+        public event Action<IWorkspaceMachine>? SessionsChanged;
+        public event Action<IWorkspaceMachine>? SubagentsChanged;
+        public event Action<IWorkspaceMachine>? PendingChanged;
+        public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged;
+        public void Start() => _inner.Start();
+        public void RequestReconnect() => _inner.RequestReconnect();
+        public Task WaitSettledAsync(CancellationToken cancellationToken) => _inner.WaitSettledAsync(cancellationToken);
+
+        public async Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
+        {
+            var lease = await _inner.WaitConnectedAsync(cancellationToken).ConfigureAwait(false);
+            return lease with { Client = new SearchInterceptWorkspaceHost(lease.Client, _onSearch) };
+        }
+
+        public IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken)
+            => _inner.SubscribeAsync(sessionId, fromSeq, cancellationToken);
+
+        public Task AttachPtyAsync(string ptyId, Stream input, Stream output, CancellationToken cancellationToken, Func<IWorkspaceHost, CancellationToken, Task>? prepare = null)
+            => _inner.AttachPtyAsync(ptyId, input, output, cancellationToken, prepare);
+
+        public async ValueTask DisposeAsync()
+        {
+            _inner.StateChanged -= _onStateChanged;
+            _inner.SessionsChanged -= _onSessionsChanged;
+            _inner.SubagentsChanged -= _onSubagentsChanged;
+            _inner.PendingChanged -= _onPendingChanged;
+            _inner.NotificationsChanged -= _onNotificationsChanged;
+            await _inner.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private sealed class SearchInterceptWorkspaceHost(
+        IWorkspaceHost inner,
+        Func<string, int, CancellationToken, Task<IReadOnlyList<RemoteSessionSearchHit>>> onSearch) : IWorkspaceHost
+    {
+        public HostHelloResponse Hello => inner.Hello;
+        public bool Supports(string capability) => inner.Supports(capability);
+        public Task<long> PingAsync(CancellationToken cancellationToken = default) => inner.PingAsync(cancellationToken);
+        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default) => inner.InfoAsync(cancellationToken);
+        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => inner.ShutdownAsync(cancellationToken);
+        public IWorkspaceAgents Agent => inner.Agent;
+        public T? GetCapability<T>() where T : class => inner.GetCapability<T>();
+        public IWorkspaceFiles Files => inner.Files;
+        public IWorkspaceGit Git => inner.Git;
+        public IWorkspaceNotifications Notifications => inner.Notifications;
+        public IWorkspaceSessionEditing SessionEditing { get; } = new SearchInterceptSessionEditing(inner.SessionEditing, onSearch);
+        public IWorkspacePlugins Plugins => inner.Plugins;
+        public IWorkspaceNetwork Network => inner.Network;
+        public IWorkspaceTerminals Pty => inner.Pty;
+        public IWorkspaceSoftware Software => inner.Software;
+        public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default) => inner.ListSessionsAsync(cancellationToken);
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null) => inner.CreateSessionAsync(cwd, cancellationToken, route, provider);
+        public Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken = default) => inner.CreateSessionAsync(request, cancellationToken);
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null) => inner.ResumeSessionAsync(sessionId, cancellationToken, route, provider);
+        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default) => inner.GetSessionSnapshotAsync(sessionId, cancellationToken);
+        public Task<RemoteSessionSnapshot> GetSessionSnapshotFromAsync(string sessionId, long fromEvent, CancellationToken cancellationToken = default) => inner.GetSessionSnapshotFromAsync(sessionId, fromEvent, cancellationToken);
+        public IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken = default) => inner.SubscribeAsync(sessionId, fromSeq, cancellationToken);
+        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default) => inner.SendMessageAsync(sessionId, text, images, cancellationToken);
+        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, string? messageId, CancellationToken cancellationToken = default) => inner.SendMessageAsync(sessionId, text, images, messageId, cancellationToken);
+        public Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default) => inner.InterruptAsync(sessionId, cancellationToken);
+        public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken = default) => inner.ListToolsAsync(sessionId, cancellationToken);
+        public IAsyncEnumerable<RemotePendingChange> PendingChangesAsync(CancellationToken cancellationToken = default) => inner.PendingChangesAsync(cancellationToken);
+        public Task<bool> RespondApprovalAsync(string requestId, bool allow, string? reason = null, CancellationToken cancellationToken = default, bool rememberForSession = false, bool cancelled = false) => inner.RespondApprovalAsync(requestId, allow, reason, cancellationToken, rememberForSession, cancelled);
+        public Task<bool> RespondQuestionAsync(string requestId, IReadOnlyList<RemoteQuestionAnswerItem> answers, CancellationToken cancellationToken = default, string status = "answered", string? reason = null) => inner.RespondQuestionAsync(requestId, answers, cancellationToken, status, reason);
+        public Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken = default) => inner.ListPendingAsync(cancellationToken);
+        public Task<IReadOnlyList<RemoteSessionSummary>> ListHostSessionsAsync(CancellationToken cancellationToken = default) => inner.ListHostSessionsAsync(cancellationToken);
+        public IAsyncEnumerable<RemoteSessionChange> HostSessionChangesAsync(CancellationToken cancellationToken = default) => inner.HostSessionChangesAsync(cancellationToken);
+        public IAsyncEnumerable<RemoteSubagentChange> SubagentChangesAsync(CancellationToken cancellationToken = default) => inner.SubagentChangesAsync(cancellationToken);
+    }
+
+    private sealed class SearchInterceptSessionEditing(
+        IWorkspaceSessionEditing inner,
+        Func<string, int, CancellationToken, Task<IReadOnlyList<RemoteSessionSearchHit>>> onSearch) : IWorkspaceSessionEditing
+    {
+        public Task<RemoteCommandResult> ExecuteSessionCommandAsync(string sessionId, string line, CancellationToken cancellationToken = default) => inner.ExecuteSessionCommandAsync(sessionId, line, cancellationToken);
+        public Task<IReadOnlyList<RemoteCommandDescriptor>> ListSessionCommandsAsync(string sessionId, CancellationToken cancellationToken = default) => inner.ListSessionCommandsAsync(sessionId, cancellationToken);
+        public Task RenameSessionAsync(string sessionId, string title, CancellationToken cancellationToken = default) => inner.RenameSessionAsync(sessionId, title, cancellationToken);
+        public Task DeleteSessionAsync(string sessionId, CancellationToken cancellationToken = default) => inner.DeleteSessionAsync(sessionId, cancellationToken);
+        public Task SetSessionApprovalPolicyAsync(string sessionId, string policy, CancellationToken cancellationToken = default) => inner.SetSessionApprovalPolicyAsync(sessionId, policy, cancellationToken);
+        public Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(string rootSessionId, CancellationToken cancellationToken = default) => inner.ListSubagentsAsync(rootSessionId, cancellationToken);
+        public Task<IReadOnlyList<RemoteTimelineEntry>> SessionTimelineAsync(string sessionId, CancellationToken cancellationToken = default) => inner.SessionTimelineAsync(sessionId, cancellationToken);
+        public Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(string query, int limit, CancellationToken cancellationToken = default) => onSearch(query, limit, cancellationToken);
+        public Task<RemoteInboxMutationResult> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken = default) => inner.EditQueuedMessageAsync(sessionId, messageId, text, cancellationToken);
+        public Task<RemoteInboxMutationResult> CancelQueuedMessageAsync(string sessionId, string messageId, CancellationToken cancellationToken = default) => inner.CancelQueuedMessageAsync(sessionId, messageId, cancellationToken);
+        public Task<RemoteSessionSummary> SetSessionReadStateAsync(string sessionId, int? acknowledgeThroughTurn = null, bool? manualUnread = null, CancellationToken cancellationToken = default) => inner.SetSessionReadStateAsync(sessionId, acknowledgeThroughTurn, manualUnread, cancellationToken);
+    }
+
     private static SessionNodeViewModel? FindNode(MainViewModel viewModel, SessionId id)
         => viewModel.Workspaces.SelectMany(group => group.Sessions).FirstOrDefault(node => node.SessionId == id)
             ?? viewModel.FileSystemNodes.SelectMany(group => group.Sessions).FirstOrDefault(node => node.SessionId == id);

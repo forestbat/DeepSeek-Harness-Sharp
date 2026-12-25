@@ -16,7 +16,10 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
     {
         var seq = ++_nextSeq;
         _latestRequestSeq[key] = seq;
-        var baseline = _pending.TryGetValue(key, out var existing) ? existing.Baseline : fleetBaseline;
+        var baseline = _pending.TryGetValue(key, out var existing)
+            && (fleetBaseline is null || SameEpoch(existing.Pending.ReadStateEpoch, fleetBaseline.ReadStateEpoch))
+            ? existing.Baseline
+            : fleetBaseline;
         return (seq, baseline);
     }
 
@@ -40,9 +43,15 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
             _pending.Remove(key);
             return true;
         }
-        var fleetBaseline = _pending.TryGetValue(key, out var existing) ? existing.Baseline : capturedBaseline;
+        var fleetBaseline = SelectEpochBaseline(key, merged, capturedBaseline, latestFleet);
         var pending = new PendingEntry(fleetBaseline, merged);
-        var fleetCaughtUp = latestFleet is not null && IsPendingResolved(pending, latestFleet);
+        var fleetSamePreEpoch = latestFleet is not null
+            && !SameEpoch(latestFleet.ReadStateEpoch, merged.ReadStateEpoch)
+            && (SameEpoch(latestFleet.ReadStateEpoch, current.ReadStateEpoch)
+                || SameEpoch(latestFleet.ReadStateEpoch, capturedBaseline.ReadStateEpoch));
+        var fleetCaughtUp = latestFleet is not null
+            && !fleetSamePreEpoch
+            && IsPendingResolved(pending, latestFleet);
         if (fleetCaughtUp || (merged.ReadStateVersion == 0 && MatchesReadState(fleetBaseline, merged)))
             _pending.Remove(key);
         else
@@ -90,7 +99,21 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
     }
 
     public static RemoteSessionSummary MergeReadState(RemoteSessionSummary current, RemoteSessionSummary readStateSource)
-        => current with
+    {
+        if (readStateSource.ReadStateEpoch is not null
+            && !SameEpoch(current.ReadStateEpoch, readStateSource.ReadStateEpoch))
+        {
+            return current with
+            {
+                CompletedTurn = readStateSource.CompletedTurn,
+                LastCompletionFailed = readStateSource.LastCompletionFailed,
+                ReadTurn = readStateSource.ReadTurn,
+                ManualUnread = readStateSource.ManualUnread,
+                ReadStateVersion = readStateSource.ReadStateVersion,
+                ReadStateEpoch = readStateSource.ReadStateEpoch,
+            };
+        }
+        return current with
         {
             CompletedTurn = Math.Max(current.CompletedTurn, readStateSource.CompletedTurn),
             LastCompletionFailed = readStateSource.CompletedTurn > current.CompletedTurn
@@ -101,10 +124,29 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
             ReadStateVersion = Math.Max(current.ReadStateVersion, readStateSource.ReadStateVersion),
             ReadStateEpoch = readStateSource.ReadStateEpoch ?? current.ReadStateEpoch,
         };
+    }
+
+    private RemoteSessionSummary SelectEpochBaseline(
+        TKey key,
+        RemoteSessionSummary merged,
+        RemoteSessionSummary capturedBaseline,
+        RemoteSessionSummary? latestFleet)
+    {
+        if (_pending.TryGetValue(key, out var existing)
+            && SameEpoch(existing.Pending.ReadStateEpoch, merged.ReadStateEpoch))
+        {
+            return existing.Baseline;
+        }
+        if (SameEpoch(capturedBaseline.ReadStateEpoch, merged.ReadStateEpoch))
+            return capturedBaseline;
+        if (latestFleet is not null && SameEpoch(latestFleet.ReadStateEpoch, merged.ReadStateEpoch))
+            return latestFleet;
+        return merged;
+    }
 
     private static bool IsPendingResolved(PendingEntry entry, RemoteSessionSummary incoming)
     {
-        if (!string.Equals(entry.Pending.ReadStateEpoch, incoming.ReadStateEpoch, StringComparison.Ordinal))
+        if (!SameEpoch(entry.Pending.ReadStateEpoch, incoming.ReadStateEpoch))
             return true;
         if (entry.Pending.ReadStateVersion > 0 && incoming.ReadStateVersion > 0)
         {
@@ -118,6 +160,9 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
             && ReachedPendingTurns(incoming, entry.Pending)
             && incoming.ManualUnread == entry.Pending.ManualUnread;
     }
+
+    private static bool SameEpoch(string? left, string? right)
+        => string.Equals(left, right, StringComparison.Ordinal);
 
     private static bool ReachedPendingTurns(RemoteSessionSummary incoming, RemoteSessionSummary target)
         => incoming.CompletedTurn >= target.CompletedTurn && incoming.ReadTurn >= target.ReadTurn;

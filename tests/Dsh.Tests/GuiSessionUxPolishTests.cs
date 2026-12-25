@@ -731,6 +731,422 @@ public sealed class GuiSessionUxPolishTests
         });
 
     [Fact]
+    public async Task PendingReadStateTracker_CrossEpochTryComplete_ResetsPseudoVersionAndPreservesNewEpochUpdates()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            static RemoteSessionSummary EpochSummary(
+                string id,
+                int completed,
+                int read,
+                bool manualUnread,
+                bool lastFailed,
+                long readStateVersion,
+                string readStateEpoch) => new()
+            {
+                Header = new SessionHeader
+                {
+                    Id = SessionId.Create(id),
+                    Version = SessionHeader.SessionFormatVersion,
+                    CreatedAt = 1_700_000_000_000,
+                    Cwd = "/tmp",
+                    IsSeeded = false,
+                },
+                Status = HostSessionStatuses.Idle,
+                LastActivityAt = 1_700_000_000_000,
+                CompletedTurn = completed,
+                ReadTurn = read,
+                LastCompletionFailed = lastFailed,
+                ManualUnread = manualUnread,
+                ReadStateVersion = readStateVersion,
+                ReadStateEpoch = readStateEpoch,
+            };
+
+            var tracker = new PendingReadStateTracker<string>(StringComparer.Ordinal);
+            var oldEpochCurrent = EpochSummary("s1", completed: 5, read: 5, manualUnread: true, lastFailed: true, readStateVersion: 10, readStateEpoch: "epoch-1");
+            var newEpochResponse = EpochSummary("s1", completed: 3, read: 2, manualUnread: false, lastFailed: false, readStateVersion: 5, readStateEpoch: "epoch-2");
+
+            // 1. Direct MergeReadState resets version, turns, failure flag, and epoch instead of taking Math.Max across epochs.
+            var directMerged = PendingReadStateTracker<string>.MergeReadState(oldEpochCurrent, newEpochResponse);
+            Assert.Equal("epoch-2", directMerged.ReadStateEpoch);
+            Assert.Equal(5, directMerged.ReadStateVersion);
+            Assert.Equal(3, directMerged.CompletedTurn);
+            Assert.Equal(2, directMerged.ReadTurn);
+            Assert.False(directMerged.LastCompletionFailed);
+            Assert.False(directMerged.ManualUnread);
+
+            // 2. TryComplete with old-epoch current (v=10) + new-epoch response (v=5) and stale new-epoch fleet (v=4) stores true v=5 and lets v=6 resolve.
+            var (seq1, baseline1) = tracker.BeginRequest("s1", oldEpochCurrent);
+            var staleNewEpochFleet = EpochSummary("s1", completed: 3, read: 1, manualUnread: true, lastFailed: false, readStateVersion: 4, readStateEpoch: "epoch-2");
+            Assert.True(tracker.TryComplete("s1", seq1, oldEpochCurrent, newEpochResponse, baseline1, staleNewEpochFleet, out var completed1));
+            Assert.Equal(5, completed1.ReadStateVersion);
+            Assert.Equal("epoch-2", completed1.ReadStateEpoch);
+            Assert.Equal(3, completed1.CompletedTurn);
+            Assert.Equal(2, completed1.ReadTurn);
+            Assert.False(completed1.LastCompletionFailed);
+
+            var heldAtV4 = tracker.Resolve("s1", staleNewEpochFleet);
+            Assert.False(heldAtV4.ManualUnread);
+            Assert.Equal(5, heldAtV4.ReadStateVersion);
+
+            var externalNewEpochUpdate = EpochSummary("s1", completed: 3, read: 2, manualUnread: true, lastFailed: false, readStateVersion: 6, readStateEpoch: "epoch-2");
+            var resolvedExternal = tracker.Resolve("s1", externalNewEpochUpdate);
+            Assert.True(resolvedExternal.ManualUnread);
+            Assert.Equal(6, resolvedExternal.ReadStateVersion);
+
+            // 3. TryComplete when latestFleet still holds pre-restart E1 snapshot must neither forge v=10 nor drop E2 pending.
+            var (seq2, baseline2) = tracker.BeginRequest("s2", oldEpochCurrent with { Header = new SessionHeader { Id = SessionId.Create("s2"), Version = SessionHeader.SessionFormatVersion, CreatedAt = 1_700_000_000_000, Cwd = "/tmp", IsSeeded = false } });
+            var e2Response = newEpochResponse with { Header = new SessionHeader { Id = SessionId.Create("s2"), Version = SessionHeader.SessionFormatVersion, CreatedAt = 1_700_000_000_000, Cwd = "/tmp", IsSeeded = false } };
+            var stalePreRestartFleet = oldEpochCurrent with { Header = new SessionHeader { Id = SessionId.Create("s2"), Version = SessionHeader.SessionFormatVersion, CreatedAt = 1_700_000_000_000, Cwd = "/tmp", IsSeeded = false } };
+            Assert.True(tracker.TryComplete("s2", seq2, stalePreRestartFleet, e2Response, baseline2, stalePreRestartFleet, out var completed2));
+            Assert.Equal(5, completed2.ReadStateVersion);
+            Assert.Equal("epoch-2", completed2.ReadStateEpoch);
+
+            var e2StaleV4 = staleNewEpochFleet with { Header = e2Response.Header };
+            Assert.False(tracker.Resolve("s2", e2StaleV4).ManualUnread);
+            Assert.Equal(5, tracker.Resolve("s2", e2StaleV4).ReadStateVersion);
+            var e2ExternalV6 = externalNewEpochUpdate with { Header = e2Response.Header };
+            Assert.True(tracker.Resolve("s2", e2ExternalV6).ManualUnread);
+            Assert.Equal(6, tracker.Resolve("s2", e2ExternalV6).ReadStateVersion);
+            await Task.CompletedTask;
+        });
+
+    [Fact]
+    public async Task Gui_AskUser_OfflineFlushThenReconnectDismiss_KeepsSingleSummaryInComposer()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            await using var host = await HarnessHostFixture.CreateAsync("gaskoffdis", Ct);
+            await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
+            var fastReconnect = FleetConnectionTests.TestOptions with
+            {
+                ClientName = "ux-gui-offdis",
+                InitialBackoff = TimeSpan.FromMilliseconds(50),
+                MaxBackoff = TimeSpan.FromMilliseconds(150),
+            };
+            await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
+                new MachineStore(gui.App.Home),
+                fastReconnect,
+                () => new FleetClient([MachineSpec.Local(host.Root)], fastReconnect)));
+            fleet.Start();
+            var chat = await HostChatSession.OpenAsync(fleet, host.Environment.App.Home.Root, null, Ct);
+            await using var viewModel = new MainViewModel(gui.App, chat);
+            viewModel.ShowChatCommand.Execute(null);
+            viewModel.Composer.Input = "prefix line\n";
+            var questions = host.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
+            var agent = RemoteHostMultiClientTests.Agent(host, viewModel.CurrentSessionId.Value);
+
+            // 1. Offline flush followed by reconnect + dismiss without edits keeps the summary exactly once.
+            var attempt1 = 0;
+            var opened1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release1 = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var restoredOnReconnect1 = "";
+            Task<object?> Round1Handler(DecisionViewModel decision)
+            {
+                if (Interlocked.Increment(ref attempt1) == 1)
+                {
+                    decision.Questions[0].CustomText = "offline then reconnect dismiss";
+                    opened1.TrySetResult();
+                    return release1.Task;
+                }
+                restoredOnReconnect1 = decision.Questions[0].CustomText;
+                return Task.FromResult<object?>(AskUserQuestionAnswer.Dismissed);
+            }
+            viewModel.DecisionRequested += Round1Handler;
+            var ask1 = questions.Ask(new AskUserQuestionRequest([new("q1", "Reconnect dismiss")], agent), Ct);
+            await GuiTestEnvironment.PumpAsync(opened1.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+
+            await host.PauseListenerAsync();
+            await GuiTestEnvironment.WaitForAsync(
+                viewModel.Composer,
+                () => viewModel.Composer.Input.Contains("offline then reconnect dismiss", StringComparison.Ordinal));
+            Assert.Equal(1, CountOccurrences(viewModel.Composer.Input, "offline then reconnect dismiss"));
+
+            host.ResumeListener(Ct);
+            var ans1 = await GuiTestEnvironment.PumpAsync(ask1.WaitAsync(TimeSpan.FromSeconds(15), Ct));
+            release1.TrySetResult(null);
+            await GuiTestEnvironment.PumpAsync(Task.Delay(100, Ct));
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            viewModel.DecisionRequested -= Round1Handler;
+            Assert.True(ans1.IsDismissed);
+            Assert.Equal("offline then reconnect dismiss", restoredOnReconnect1);
+            Assert.Equal(2, attempt1);
+            Assert.StartsWith("prefix line\n", viewModel.Composer.Input, StringComparison.Ordinal);
+            Assert.Equal(1, CountOccurrences(viewModel.Composer.Input, "offline then reconnect dismiss"));
+
+            // 2. Offline flush followed by reconnect, draft edit, and dismiss replaces the prior summary once.
+            viewModel.Composer.Input = "prefix two\n";
+            var attempt2 = 0;
+            var release2 = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var questions2 = new AskUserQuestionRequest([new("q2", "Reconnect edit dismiss")], agent);
+            var openedSecondRound = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task<object?> Round2Handler(DecisionViewModel decision)
+            {
+                if (Interlocked.Increment(ref attempt2) == 1)
+                {
+                    decision.Questions[0].CustomText = "draft before disconnect";
+                    openedSecondRound.TrySetResult();
+                    return release2.Task;
+                }
+                Assert.Equal("draft before disconnect", decision.Questions[0].CustomText);
+                decision.Questions[0].CustomText = "draft edited before dismiss";
+                return Task.FromResult<object?>(AskUserQuestionAnswer.Dismissed);
+            }
+            viewModel.DecisionRequested += Round2Handler;
+            var ask2 = questions.Ask(questions2, Ct);
+            await GuiTestEnvironment.PumpAsync(openedSecondRound.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+
+            await host.PauseListenerAsync();
+            await GuiTestEnvironment.WaitForAsync(
+                viewModel.Composer,
+                () => viewModel.Composer.Input.Contains("draft before disconnect", StringComparison.Ordinal));
+
+            host.ResumeListener(Ct);
+            var ans2 = await GuiTestEnvironment.PumpAsync(ask2.WaitAsync(TimeSpan.FromSeconds(15), Ct));
+            release2.TrySetResult(null);
+            await GuiTestEnvironment.WaitForAsync(
+                viewModel.Composer,
+                () => viewModel.Composer.Input.Contains("draft edited before dismiss", StringComparison.Ordinal));
+            viewModel.DecisionRequested -= Round2Handler;
+            Assert.True(ans2.IsDismissed);
+            Assert.StartsWith("prefix two\n", viewModel.Composer.Input, StringComparison.Ordinal);
+            Assert.Equal(0, CountOccurrences(viewModel.Composer.Input, "draft before disconnect"));
+            Assert.Equal(1, CountOccurrences(viewModel.Composer.Input, "draft edited before dismiss"));
+        });
+
+    [Fact]
+    public async Task Gui_AskUser_OnlineNonTimeoutDismissRejection_PreservesDraftAndReopensForSubmit()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            await using var host = await HarnessHostFixture.CreateAsync("gaskonrej", Ct);
+            await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
+            var fastReconnect = FleetConnectionTests.TestOptions with
+            {
+                ClientName = "ux-gui-onrej",
+                InitialBackoff = TimeSpan.FromMilliseconds(50),
+                MaxBackoff = TimeSpan.FromMilliseconds(150),
+            };
+            var rpcCall = 0;
+            await using var fleet = new FleetWorkspace(new DelayQuestionWorkspaceServices(
+                new FleetWorkspaceServices(
+                    new MachineStore(gui.App.Home),
+                    fastReconnect,
+                    () => new FleetClient([MachineSpec.Local(host.Root)], fastReconnect)),
+                async (_, _, invokeInner) =>
+                {
+                    var call = Interlocked.Increment(ref rpcCall);
+                    if (call is 1 or 3)
+                        throw new InvalidOperationException("host rejected dismiss");
+                    return await invokeInner();
+                }));
+            fleet.Start();
+            var chat = await HostChatSession.OpenAsync(fleet, host.Environment.App.Home.Root, null, Ct);
+            await using var viewModel = new MainViewModel(gui.App, chat);
+            viewModel.ShowChatCommand.Execute(null);
+            var questions = host.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
+            var agent = RemoteHostMultiClientTests.Agent(host, viewModel.CurrentSessionId.Value);
+
+            // 1. Online non-timeout dismiss rejection preserves draft without polluting Composer and reopens for submit.
+            var attempt = 0;
+            var reopenedAfterReject = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondSeenDraft = "";
+            var releaseSecond = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task<object?> Round1Handler(DecisionViewModel decision)
+            {
+                var current = Interlocked.Increment(ref attempt);
+                if (current == 1)
+                {
+                    decision.Questions[0].CustomText = "survives online dismiss rejection";
+                    return Task.FromResult<object?>(AskUserQuestionAnswer.Dismissed);
+                }
+                secondSeenDraft = decision.Questions[0].CustomText;
+                reopenedAfterReject.TrySetResult();
+                return releaseSecond.Task;
+            }
+            viewModel.DecisionRequested += Round1Handler;
+            var ask1 = questions.Ask(new AskUserQuestionRequest([new("q1", "Online dismiss reject")], agent), Ct);
+            await GuiTestEnvironment.PumpAsync(reopenedAfterReject.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            Assert.Equal("survives online dismiss rejection", secondSeenDraft);
+            Assert.DoesNotContain("survives online dismiss rejection", viewModel.Composer.Input, StringComparison.Ordinal);
+
+            releaseSecond.TrySetResult(new AskUserQuestionAnswer([new AskUserQuestionAnswerItem("q1", [], secondSeenDraft)]));
+            var ans1 = await GuiTestEnvironment.PumpAsync(ask1.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            viewModel.DecisionRequested -= Round1Handler;
+            Assert.Equal("survives online dismiss rejection", Assert.Single(ans1.Answers).Custom);
+            Assert.Equal("", viewModel.Composer.Input);
+
+            // 2. Prior offline flush + reconnect + online dismiss rejection + reopen + submit cleans up earlier flushed summary.
+            viewModel.Composer.Input = "keep prior\n";
+            var attempt2 = 0;
+            var openedOffline = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseOffline = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reopened2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseFinalSubmit = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var restoredDraft2 = "";
+            Task<object?> Round2Handler(DecisionViewModel decision)
+            {
+                var current = Interlocked.Increment(ref attempt2);
+                if (current == 1)
+                {
+                    decision.Questions[0].CustomText = "flushed before online rejection";
+                    openedOffline.TrySetResult();
+                    return releaseOffline.Task;
+                }
+                if (current == 2)
+                {
+                    Assert.Equal("flushed before online rejection", decision.Questions[0].CustomText);
+                    return Task.FromResult<object?>(AskUserQuestionAnswer.Dismissed);
+                }
+                restoredDraft2 = decision.Questions[0].CustomText;
+                reopened2.TrySetResult();
+                return releaseFinalSubmit.Task;
+            }
+            viewModel.DecisionRequested += Round2Handler;
+            var ask2 = questions.Ask(new AskUserQuestionRequest([new("q2", "Offline then online reject")], agent), Ct);
+            await GuiTestEnvironment.PumpAsync(openedOffline.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            await host.PauseListenerAsync();
+            await GuiTestEnvironment.WaitForAsync(
+                viewModel.Composer,
+                () => viewModel.Composer.Input.Contains("flushed before online rejection", StringComparison.Ordinal));
+
+            host.ResumeListener(Ct);
+            await GuiTestEnvironment.PumpAsync(reopened2.Task.WaitAsync(TimeSpan.FromSeconds(15), Ct));
+            releaseOffline.TrySetResult(null);
+            Assert.Equal("flushed before online rejection", restoredDraft2);
+
+            releaseFinalSubmit.TrySetResult(new AskUserQuestionAnswer([new AskUserQuestionAnswerItem("q2", [], restoredDraft2)]));
+            var ans2 = await GuiTestEnvironment.PumpAsync(ask2.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            viewModel.DecisionRequested -= Round2Handler;
+            Assert.Equal("flushed before online rejection", Assert.Single(ans2.Answers).Custom);
+            await GuiTestEnvironment.WaitForAsync(
+                viewModel.Composer,
+                () => !viewModel.Composer.Input.Contains("flushed before online rejection", StringComparison.Ordinal));
+            Assert.Equal("keep prior\n", viewModel.Composer.Input);
+        });
+
+    [Fact]
+    public async Task Gui_AskUser_OfflineFlushThenExternalResolution_CleansSummaryOnReconnect()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            await using var host = await HarnessHostFixture.CreateAsync("gaskextcln", Ct);
+            await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
+            var fastReconnect = FleetConnectionTests.TestOptions with
+            {
+                ClientName = "ux-gui-extcln",
+                InitialBackoff = TimeSpan.FromMilliseconds(50),
+                MaxBackoff = TimeSpan.FromMilliseconds(150),
+            };
+            await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
+                new MachineStore(gui.App.Home),
+                fastReconnect,
+                () => new FleetClient([MachineSpec.Local(host.Root)], fastReconnect)));
+            fleet.Start();
+            var chat = await HostChatSession.OpenAsync(fleet, host.Environment.App.Home.Root, null, Ct);
+            await using var viewModel = new MainViewModel(gui.App, chat);
+            viewModel.ShowChatCommand.Execute(null);
+            viewModel.Composer.Input = "keep existing draft\n";
+
+            var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holdDialog = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            viewModel.DecisionRequested += decision =>
+            {
+                decision.Questions[0].CustomText = "offline peer resolved draft";
+                opened.TrySetResult();
+                return holdDialog.Task;
+            };
+
+            var questions = host.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
+            var agent = RemoteHostMultiClientTests.Agent(host, viewModel.CurrentSessionId.Value);
+            var askTask = questions.Ask(new AskUserQuestionRequest([new("qext", "Peer resolves offline")], agent), Ct);
+            await GuiTestEnvironment.PumpAsync(opened.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+
+            await host.PauseListenerAsync();
+            await GuiTestEnvironment.WaitForAsync(
+                viewModel.Composer,
+                () => viewModel.Composer.Input.Contains("offline peer resolved draft", StringComparison.Ordinal));
+
+            var pendingItem = Assert.Single(host.Backend.Pending.List().Questions, item => item.SessionId == viewModel.CurrentSessionId.Value);
+            Assert.True(host.Backend.Pending.RespondQuestion(
+                new RemoteQuestionResponse(pendingItem.RequestId, [new RemoteQuestionAnswerItem("qext", [], "peer answer")]),
+                new PendingResolver("peer", "peer-conn")));
+
+            host.ResumeListener(Ct);
+            var answer = await GuiTestEnvironment.PumpAsync(askTask.WaitAsync(TimeSpan.FromSeconds(15), Ct));
+            holdDialog.TrySetResult(null);
+            Assert.Equal("peer answer", Assert.Single(answer.Answers).Custom);
+            await GuiTestEnvironment.WaitForAsync(
+                viewModel.Composer,
+                () => !viewModel.Composer.Input.Contains("offline peer resolved draft", StringComparison.Ordinal));
+            Assert.Equal("keep existing draft\n", viewModel.Composer.Input);
+        });
+
+    [Fact]
+    public async Task Gui_UnreadState_HostRestartEpochRollback_InvalidatesAutoAckCacheAndAcknowledgesFocus()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            await using var host = await HarnessHostFixture.CreateAsync("gunreadepoch", Ct);
+            await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
+            var fastReconnect = FleetConnectionTests.TestOptions with
+            {
+                ClientName = "ux-gui-epochack",
+                InitialBackoff = TimeSpan.FromMilliseconds(50),
+                MaxBackoff = TimeSpan.FromMilliseconds(150),
+            };
+            await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
+                new MachineStore(gui.App.Home),
+                fastReconnect,
+                () => new FleetClient([MachineSpec.Local(host.Root)], fastReconnect)));
+            fleet.Start();
+            var lease = await fleet.Find(MachineSpec.LocalName)!.WaitConnectedAsync(Ct);
+            var cwd = host.Environment.App.Home.Root;
+            var session1 = await lease.Client.CreateSessionAsync(cwd, Ct);
+            var session2 = await lease.Client.CreateSessionAsync(cwd, Ct);
+
+            var agent1 = RemoteHostMultiClientTests.Agent(host, session1.Id);
+            agent1.Session.Append(new UserMessagePayload(MessageFactory.CreateUserText("seed")), new SurfaceOp.Append());
+            await host.Environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(agent1.Session);
+
+            var chat = await HostChatSession.OpenAsync(fleet, cwd, session2.Id, Ct);
+            await using var viewModel = new MainViewModel(gui.App, chat);
+            viewModel.ShowChatCommand.Execute(null);
+            await GuiTestEnvironment.WaitForAsync(viewModel.Workspaces, () => FindNode(viewModel, session1.Id) is not null);
+
+            agent1.Session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+            agent1.Session.Append(new TurnEndPayload(2, new TurnEndReason.Completed()));
+            _ = await lease.Client.SessionEditing.SetSessionReadStateAsync(session1.Id, acknowledgeThroughTurn: 1, manualUnread: null, Ct);
+            await GuiTestEnvironment.PumpAsync(host.Backend.Sessions.FlushAsync());
+            var registryPath = Path.Combine(host.Environment.App.Home.HostPath, "sessions.json");
+            var crashSnapshot = Path.Combine(host.Environment.App.Home.Root, "crash-sessions.json");
+            File.Copy(registryPath, crashSnapshot, overwrite: true);
+
+            // Switch focus to session1 and acknowledge turns 2 and 3 so _lastAutoAckedTurn reaches 3 in epoch-1.
+            viewModel.OpenSessionCommand.Execute(FindNode(viewModel, session1.Id)!);
+            await GuiTestEnvironment.WaitForAsync(
+                fleet,
+                () => viewModel.CurrentSessionId.Value == session1.Id
+                    && host.Backend.Sessions.Get(session1.Id) is { CompletedTurn: 2, ReadTurn: 2 });
+            agent1.Session.Append(new TurnEndPayload(3, new TurnEndReason.Completed()));
+            await GuiTestEnvironment.WaitForAsync(
+                fleet,
+                () => host.Backend.Sessions.Get(session1.Id) is { CompletedTurn: 3, ReadTurn: 3 });
+            var epoch1 = host.Backend.Sessions.Get(session1.Id)!.ReadStateEpoch;
+
+            // Simulate crash rollback: restarted host loads crashSnapshot (CompletedTurn=2, ReadTurn=1, new ReadStateEpoch).
+            await host.StopHostAsync();
+            File.Copy(crashSnapshot, registryPath, overwrite: true);
+            await host.StartHostAsync(Ct);
+
+            await GuiTestEnvironment.WaitForAsync(
+                fleet,
+                () => host.Backend.Sessions.Get(session1.Id) is { CompletedTurn: 2, ReadTurn: 2 } summary
+                    && !string.Equals(summary.ReadStateEpoch, epoch1, StringComparison.Ordinal));
+            var restoredNode = FindNode(viewModel, session1.Id);
+            Assert.NotNull(restoredNode);
+            Assert.False(restoredNode.HasUnreadCompletion);
+        });
+
+    private static int CountOccurrences(string text, string value)
+        => string.IsNullOrEmpty(text) ? 0 : text.Split(value, StringSplitOptions.None).Length - 1;
+
+    [Fact]
     public async Task Gui_AskUser_CrossMachineDismissRetryRoutesToOwningMachine_AndBoundedFalseRetryAndSwitchDraftCleanup()
         => await HeadlessGui.RunAsync(async () =>
         {
