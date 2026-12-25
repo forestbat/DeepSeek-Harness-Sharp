@@ -3,6 +3,9 @@ using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Persistence;
+using Dsh.Persistence.Database;
+using Dsh.Runtime;
+using Dsh.Runtime.Logging;
 
 namespace Dsh.Tests;
 
@@ -335,10 +338,30 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         using (var reader = failingPrefix.Open(header.Id, SessionAccess.Read))
             explicitRestored = SessionRestore.Restore(header.Id, failingPrefix, reader);
         var deadline = DateTime.UtcNow.AddSeconds(5);
-        while (explicitRestored.RequestHeader() is null && DateTime.UtcNow < deadline)
+        while ((explicitRestored.RequestHeader() is null
+                || persistence.TryLoadSurfaceFold(header.Id)?.RequestHeader is null)
+               && DateTime.UtcNow < deadline)
             await Task.Delay(15, ct);
         Assert.NotNull(explicitRestored.RequestHeader());
         Assert.Equal("deepseek-chat", explicitRestored.RequestContext()?.Model);
+        var upgradedMeta = persistence.TryLoadSurfaceFold(header.Id)!;
+        Assert.False(upgradedMeta.OffloadTracked);
+        Assert.Equal(expectedHeader.Config.Model, upgradedMeta.RequestHeader?.Config.Model);
+        Assert.Equal(expectedContext.Model, upgradedMeta.RequestContext?.Model);
+
+        var secondOpenTailReads = 0;
+        var secondOpenCounter = new CountingWindowPersistence(
+            persistence,
+            onReadPage: () => { },
+            onTailRead: () => Interlocked.Increment(ref secondOpenTailReads));
+        using (var reader = secondOpenCounter.Open(header.Id, SessionAccess.Read))
+        {
+            var secondRestored = SessionRestore.Restore(header.Id, secondOpenCounter, reader);
+            Assert.Equal(expectedHeader.Config.Model, secondRestored.RequestHeader()?.Config.Model);
+            Assert.Equal(expectedContext.Model, secondRestored.RequestContext()?.Model);
+        }
+        await Task.Delay(50, ct);
+        Assert.Equal(0, Volatile.Read(ref secondOpenTailReads));
     }
 
     [Fact]
@@ -453,14 +476,301 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         Assert.DoesNotContain(offloadSeq, seqsRead);
     }
 
+    [Fact]
+    public async Task ExplicitFalseOffloadTracked_KeepsSyncDeferredAfterGapFailure_UntilBackgroundRetryRecovers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var persistence = new JsonlSessionPersistence(_root, compression: JsonlCompression.Zstd);
+        var header = NewHeader();
+        var expectedHeader = new EpochHeader(new LlmCallConfig(Provider: "deepseek", Model: "deepseek-chat"));
+        var expectedContext = new RequestContextPayload("deepseek", "deepseek-chat", 128_000);
+        var img = new ImageAttachmentRef(new string('b', 64), "image/png", 1024, 512, 512, "deferred-gap.png");
+        SessionEvent? imgUser = null;
+        SessionEvent? lastResidentUser = null;
+        using (var handle = persistence.Create(header))
+        {
+            var session = Session.Create(header.Id, header: header);
+            session.AttachSequencer(handle.Sequencer);
+            handle.Append([
+                session.Append(new RequestHeaderPayload(expectedHeader, RequestHeaderReasons.Initial)),
+                session.Append(expectedContext),
+                session.Append(new TurnStartPayload(1)),
+                imgUser = session.Append(new UserMessagePayload(MessageFactory.CreateUserMessage([new ImageBlock(img)])), new SurfaceOp.Append()),
+                session.Append(new TurnEndPayload(1, new TurnEndReason.Completed())),
+            ]);
+            handle.Flush();
+            handle.Append([
+                session.Append(new ImageOffloadPayload([new ImageOffloadTarget(imgUser.Seq, [0])])),
+            ]);
+            handle.Flush();
+            for (var turn = 2; turn <= 4; turn += 1)
+            {
+                handle.Append([
+                    session.Append(new TurnStartPayload(turn)),
+                    lastResidentUser = session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"turn {turn}")), new SurfaceOp.Append()),
+                    session.Append(new TurnEndPayload(turn, new TurnEndReason.Completed())),
+                ]);
+                handle.Flush();
+            }
+            _ = session.DeriveMessages();
+            persistence.SaveSurfaceFold(header.Id, session.FoldSnapshotIfDue()!);
+        }
+
+        var saved = persistence.TryLoadSurfaceFold(header.Id)!;
+        persistence.SaveSurfaceFold(header.Id, saved with { OffloadedImages = null, OffloadTracked = false });
+
+        var offloadSeq = imgUser!.Seq + 2;
+        var offloadAttempts = 0;
+        var miss = true;
+        var retryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRetry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var counted = new CountingWindowPersistence(
+            persistence,
+            onReadPage: () => { },
+            interceptPage: (seq, innerRead) =>
+            {
+                if (seq == offloadSeq)
+                {
+                    var attempt = Interlocked.Increment(ref offloadAttempts);
+                    if (attempt == 1 && miss)
+                        throw new SessionEventUnavailableException(seq);
+                    if (attempt == 2)
+                    {
+                        retryEntered.TrySetResult();
+                        releaseRetry.Task.GetAwaiter().GetResult();
+                    }
+                }
+                return innerRead(seq);
+            });
+
+        var retryPolicy = new PrefixOffloadRetryPolicy(TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(80), maxBackgroundRetries: 3);
+        Session restored;
+        using (var reader = counted.Open(header.Id, SessionAccess.Read))
+            restored = SessionRestore.Restore(header.Id, counted, reader, retryPolicy: retryPolicy);
+
+        // Background retry reaches attempt 2 after initial gap failure and pauses at releaseRetry; derive path stays deferred without blocking or reading prefix.
+        await retryEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await Task.Delay(35, ct);
+        var deriveElapsed = System.Diagnostics.Stopwatch.StartNew();
+        var derivedDuringGap = restored.DeriveMessages();
+        var offloadsDuringGap = restored.SurfaceManager.OffloadedIndexesFor(lastResidentUser!.Seq);
+        deriveElapsed.Stop();
+        Assert.Equal(4, derivedDuringGap.Count);
+        Assert.Null(offloadsDuringGap);
+        Assert.False(restored.SurfaceManager.IsOffloadSynced);
+        Assert.Equal(2, Volatile.Read(ref offloadAttempts));
+        Assert.True(deriveElapsed.Elapsed < TimeSpan.FromSeconds(1), $"DeriveMessages blocked for {deriveElapsed.Elapsed}");
+
+        // Recover page and release background retry: offload sync succeeds, clears defer, and upgrades persisted checkpoint.
+        miss = false;
+        releaseRetry.TrySetResult();
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while ((!restored.SurfaceManager.IsOffloadSynced || persistence.TryLoadSurfaceFold(header.Id)?.OffloadTracked != true)
+               && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(15, ct);
+        }
+        Assert.True(restored.SurfaceManager.IsOffloadSynced);
+        var upgraded = persistence.TryLoadSurfaceFold(header.Id)!;
+        Assert.True(upgraded.OffloadTracked);
+        Assert.NotNull(upgraded.OffloadedImages);
+        Assert.True(Assert.IsType<ImageBlock>(restored.DeriveMessages()[0].Content[0]).Offloaded);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BackfillFoldMeta_PersistsHeaderContextOnlyUpgrade_AndDoesNotOverwriteNewerCheckpoints(bool useDatabase)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        ISessionPersistence rawPersistence = useDatabase
+            ? new DatabaseSessionPersistence(Path.Combine(_root, "sessions.db"))
+            : new JsonlSessionPersistence(_root, compression: JsonlCompression.Zstd);
+        try
+        {
+            var header = NewHeader();
+            var expectedHeader = new EpochHeader(new LlmCallConfig(Provider: "deepseek", Model: "deepseek-chat"));
+            var expectedContext = new RequestContextPayload("deepseek", "deepseek-chat", 128_000);
+            using (var handle = rawPersistence.Create(header))
+            {
+                var session = Session.Create(header.Id, header: header);
+                session.AttachSequencer(handle.Sequencer);
+                handle.Append([
+                    session.Append(new RequestHeaderPayload(expectedHeader, RequestHeaderReasons.Initial)),
+                    session.Append(expectedContext),
+                ]);
+                handle.Flush();
+                for (var turn = 1; turn <= 4; turn += 1)
+                {
+                    handle.Append([
+                        session.Append(new TurnStartPayload(turn)),
+                        session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"turn {turn}")), new SurfaceOp.Append()),
+                        session.Append(new TurnEndPayload(turn, new TurnEndReason.Completed())),
+                    ]);
+                    handle.Flush();
+                }
+                _ = session.DeriveMessages();
+                rawPersistence.SaveSurfaceFold(header.Id, session.FoldSnapshotIfDue()!);
+            }
+
+            // 1. Header/context-only upgrade with OffloadTracked: true persists backfilled meta and eliminates tail scans on subsequent opens.
+            var fullCheckpoint = rawPersistence.TryLoadSurfaceFold(header.Id)!;
+            Assert.True(fullCheckpoint.OffloadTracked);
+            rawPersistence.SaveSurfaceFold(header.Id, fullCheckpoint with { RequestHeader = null, RequestContext = null });
+
+            using (var reader = rawPersistence.Open(header.Id, SessionAccess.Read))
+                _ = SessionRestore.Restore(header.Id, rawPersistence, reader);
+
+            var metaDeadline = DateTime.UtcNow.AddSeconds(5);
+            while (rawPersistence.TryLoadSurfaceFold(header.Id)?.RequestHeader is null && DateTime.UtcNow < metaDeadline)
+                await Task.Delay(15, ct);
+            var metaPersisted = rawPersistence.TryLoadSurfaceFold(header.Id)!;
+            Assert.Equal(expectedHeader.Config.Model, metaPersisted.RequestHeader?.Config.Model);
+            Assert.Equal(expectedContext.Model, metaPersisted.RequestContext?.Model);
+            Assert.True(metaPersisted.OffloadTracked);
+
+            var secondOpenTailReads = 0;
+            var secondOpenCounter = new CountingWindowPersistence(
+                rawPersistence,
+                onReadPage: () => { },
+                onTailRead: () => Interlocked.Increment(ref secondOpenTailReads));
+            using (var reader = secondOpenCounter.Open(header.Id, SessionAccess.Read))
+            {
+                var reopened = SessionRestore.Restore(header.Id, secondOpenCounter, reader);
+                Assert.Equal(expectedHeader.Config.Model, reopened.RequestHeader()?.Config.Model);
+                Assert.Equal(expectedContext.Model, reopened.RequestContext()?.Model);
+            }
+            await Task.Delay(50, ct);
+            Assert.Equal(0, Volatile.Read(ref secondOpenTailReads));
+
+            // 2. Concurrent foreground advance while background backfill is scanning tail must not regress TotalEvents to stale counts.
+            var initialTotal = rawPersistence.TryLoadSurfaceFold(header.Id)!.TotalEvents;
+            rawPersistence.SaveSurfaceFold(header.Id, metaPersisted with { RequestHeader = null, RequestContext = null });
+            var tailStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseTail = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var saveAttempted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var concurrentPersistence = new CountingWindowPersistence(
+                rawPersistence,
+                onReadPage: () => { },
+                interceptTailRead: (offset, length, innerRead) =>
+                {
+                    tailStarted.TrySetResult();
+                    releaseTail.Task.GetAwaiter().GetResult();
+                    return innerRead(offset, length);
+                },
+                onSaveBackfill: (id, fold) =>
+                {
+                    var result = rawPersistence.TrySaveBackfillSurfaceFold(id, fold);
+                    saveAttempted.TrySetResult();
+                    return result;
+                });
+
+            Session liveSession;
+            using (var reader = concurrentPersistence.Open(header.Id, SessionAccess.Read))
+                liveSession = SessionRestore.Restore(header.Id, concurrentPersistence, reader);
+
+            await tailStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            long advancedTotal;
+            using (var logging = LoggingSetup.Create(new LoggingOptions { Level = "Error" }))
+            {
+                var context = new Context(logging);
+                using var wiring = PersistenceWiring.WirePersistence(context, rawPersistence);
+                await context.Events.Parallel(new SessionCreatedNotification(liveSession));
+                liveSession.Append(new TurnStartPayload(5));
+                liveSession.Append(new UserMessagePayload(MessageFactory.CreateUserText("turn 5")), new SurfaceOp.Append());
+                liveSession.Append(new TurnEndPayload(5, new TurnEndReason.Completed()));
+                await context.Events.Parallel(new SessionFlushNotification(liveSession));
+                _ = liveSession.DeriveMessages();
+                var newerFold = liveSession.FoldSnapshot()!;
+                advancedTotal = newerFold.TotalEvents;
+                Assert.True(advancedTotal > initialTotal);
+                rawPersistence.SaveSurfaceFold(header.Id, newerFold);
+                await context.Events.Parallel(new SessionDisposedNotification(liveSession));
+            }
+
+            // Simulate an even newer checkpoint written by another writer before releasing paused backfill: TrySaveBackfillSurfaceFold refuses stale snapshot.
+            var snapshotBeforeRelease = rawPersistence.TryLoadSurfaceFold(header.Id)!;
+            Assert.False(rawPersistence.TrySaveBackfillSurfaceFold(header.Id, snapshotBeforeRelease with { TotalEvents = initialTotal }));
+            Assert.Equal(advancedTotal, rawPersistence.TryLoadSurfaceFold(header.Id)!.TotalEvents);
+
+            releaseTail.TrySetResult();
+            await saveAttempted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            var afterBackfill = rawPersistence.TryLoadSurfaceFold(header.Id)!;
+            Assert.Equal(advancedTotal, afterBackfill.TotalEvents);
+            Assert.Equal(expectedHeader.Config.Model, afterBackfill.RequestHeader?.Config.Model);
+            Assert.Equal(expectedContext.Model, afterBackfill.RequestContext?.Model);
+            // 3. External writer advancing checkpoint while paused backfill has stale session TotalEvents must not overwrite newer TotalEvents on disk.
+            var extTailStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var extReleaseTail = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var extSaveAttempted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var extPersistence = new CountingWindowPersistence(
+                rawPersistence,
+                onReadPage: () => { },
+                interceptTailRead: (offset, length, innerRead) =>
+                {
+                    extTailStarted.TrySetResult();
+                    extReleaseTail.Task.GetAwaiter().GetResult();
+                    return innerRead(offset, length);
+                },
+                onSaveBackfill: (id, fold) =>
+                {
+                    var result = rawPersistence.TrySaveBackfillSurfaceFold(id, fold);
+                    extSaveAttempted.TrySetResult();
+                    return result;
+                });
+            rawPersistence.SaveSurfaceFold(header.Id, rawPersistence.TryLoadSurfaceFold(header.Id)! with { RequestHeader = null, RequestContext = null });
+            using (var reader = extPersistence.Open(header.Id, SessionAccess.Read))
+                _ = SessionRestore.Restore(header.Id, extPersistence, reader);
+
+            await extTailStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            long extNewerTotal;
+            using (var logging = LoggingSetup.Create(new LoggingOptions { Level = "Error" }))
+            {
+                var context = new Context(logging);
+                using var wiring = PersistenceWiring.WirePersistence(context, rawPersistence);
+                Session extSession;
+                using (var extHandle = rawPersistence.Open(header.Id, SessionAccess.Read))
+                    extSession = Session.FromRestore(header.Id, extHandle.Read(), extHandle.Header, extHandle.InheritedEventCount);
+                await context.Events.Parallel(new SessionCreatedNotification(extSession));
+                extSession.Append(new TurnStartPayload(6));
+                extSession.Append(new UserMessagePayload(MessageFactory.CreateUserText("turn 6")), new SurfaceOp.Append());
+                extSession.Append(new TurnEndPayload(6, new TurnEndReason.Completed()));
+                await context.Events.Parallel(new SessionFlushNotification(extSession));
+                _ = extSession.DeriveMessages();
+                var extFold = extSession.FoldSnapshot()!;
+                extNewerTotal = extFold.TotalEvents;
+                Assert.True(extNewerTotal > advancedTotal);
+                rawPersistence.SaveSurfaceFold(header.Id, extFold);
+                await context.Events.Parallel(new SessionDisposedNotification(extSession));
+            }
+            extReleaseTail.TrySetResult();
+            await extSaveAttempted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(extNewerTotal, rawPersistence.TryLoadSurfaceFold(header.Id)!.TotalEvents);
+        }
+        finally
+        {
+            if (rawPersistence is IDisposable disposable)
+                disposable.Dispose();
+        }
+    }
+
     private sealed class CountingWindowPersistence(
         ISessionPersistence inner,
         Action onReadPage,
         bool throwOnPage = false,
-        Func<long, SessionEventBlockReader, IReadOnlyList<SessionEvent>>? interceptPage = null) : ISessionPersistence
+        Func<long, SessionEventBlockReader, IReadOnlyList<SessionEvent>>? interceptPage = null,
+        Action? onTailRead = null,
+        Func<long, long?, Func<long, long?, IReadOnlyList<SessionEvent>>, IReadOnlyList<SessionEvent>>? interceptTailRead = null,
+        Func<SessionId, SurfaceFoldSnapshot, bool>? onSaveBackfill = null) : ISessionPersistence
     {
         public ISessionHandle Create(SessionHeader header, long? inheritedEventCount = null) => inner.Create(header, inheritedEventCount);
-        public ISessionHandle Open(SessionId id, SessionAccess access) => inner.Open(id, access);
+        public ISessionHandle Open(SessionId id, SessionAccess access)
+        {
+            var handle = inner.Open(id, access);
+            return access == SessionAccess.Read && (onTailRead is not null || interceptTailRead is not null)
+                ? new CountingSessionHandle(handle, onTailRead, interceptTailRead)
+                : handle;
+        }
         public SessionPersistenceSnapshot? Stat(SessionId id) => inner.Stat(id);
         public IReadOnlyList<SessionPersistenceSnapshot> List() => inner.List();
         public long StoredEventCount(SessionId id) => inner.StoredEventCount(id);
@@ -473,7 +783,35 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         }
         public SurfaceFoldSnapshot? TryLoadSurfaceFold(SessionId id) => inner.TryLoadSurfaceFold(id);
         public void SaveSurfaceFold(SessionId id, SurfaceFoldSnapshot fold) => inner.SaveSurfaceFold(id, fold);
+        public bool TrySaveBackfillSurfaceFold(SessionId id, SurfaceFoldSnapshot fold)
+            => onSaveBackfill?.Invoke(id, fold) ?? inner.TrySaveBackfillSurfaceFold(id, fold);
         public void DropSurfaceFold(SessionId id) => inner.DropSurfaceFold(id);
+
+        private sealed class CountingSessionHandle(
+            ISessionHandle inner,
+            Action? onTailRead,
+            Func<long, long?, Func<long, long?, IReadOnlyList<SessionEvent>>, IReadOnlyList<SessionEvent>>? interceptTailRead) : ISessionHandle
+        {
+            public SessionId Id => inner.Id;
+            public SessionHeader Header => inner.Header;
+            public long InheritedEventCount => inner.InheritedEventCount;
+            public SessionAccess Access => inner.Access;
+            public long Count => inner.Count;
+            public Func<long, IReadOnlyList<SessionEvent>>? TailSource { get => inner.TailSource; set => inner.TailSource = value; }
+            public Func<long, IReadOnlyList<SessionEvent>>? RebaseSource { get => inner.RebaseSource; set => inner.RebaseSource = value; }
+            public ISessionSequencer? Sequencer => inner.Sequencer;
+            public IReadOnlyList<SessionEvent> Read(long offset = 0, long? length = null)
+            {
+                onTailRead?.Invoke();
+                return interceptTailRead is not null
+                    ? interceptTailRead(offset, length, (off, len) => inner.Read(off, len))
+                    : inner.Read(offset, length);
+            }
+            public void Append(IReadOnlyList<SessionEvent> events) => inner.Append(events);
+            public void Flush() => inner.Flush();
+            public void Close() => inner.Close();
+            public void Dispose() => inner.Dispose();
+        }
 
         public SessionWindow? TryOpenWindow(SessionId id)
         {

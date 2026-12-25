@@ -2060,6 +2060,149 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         Assert.Equal(MissingImages.OmittedText(missingAtt), text.Text);
     }
 
+    [Fact]
+    public async Task ProviderFiles_ReentrantResolveBytes_DoesNotDeadlockOrThrowNullTask()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var bytes = AttachmentTests.PngBytes(32);
+        var att = FakeImageRef("re", 32, 10, 10, "reentrant.png");
+        var uploads = 0;
+        var uploadReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new StubHttpHandler(async (request, reqCt) =>
+        {
+            var n = Interlocked.Increment(ref uploads);
+            await uploadReady.Task.WaitAsync(reqCt);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($$"""{"id":"file_reentrant_{{n}}","type":"file","mime_type":"image/png","size_bytes":32,"created_at":"2026-01-01T00:00:00Z","filename":"dsh-re.png"}""", Encoding.UTF8, "application/json"),
+            };
+        });
+        var store = new ProviderFileStore(ProviderUploadIndex.CreateInMemory());
+        using var http = new HttpClient(handler);
+        var conn = new ProviderFileConnection("https://example.invalid/anthropic", FilesApiSpec.Anthropic, new LlmCredential("k-reentrant", LlmCredentialScheme.ApiKey), HttpClient: http);
+        var policy = new ProviderFilePolicy(UploadConcurrency: 1, UploadTimeoutMs: 5_000, UploadMaxRetries: 0);
+
+        var entered = 0;
+        Task<ProviderUploadRecord>? reentrantTask = null;
+        var outerTask = store.EnsureUploadedAsync(
+            att,
+            () =>
+            {
+                if (Interlocked.Exchange(ref entered, 1) == 0)
+                {
+                    // Same-thread re-entrant caller hits published SharedUpload outside created.Gate and observes initialized Task instead of NullReferenceException.
+                    reentrantTask = store.EnsureUploadedAsync(att, () => bytes, conn, policy, ct);
+                }
+                return bytes;
+            },
+            conn,
+            policy,
+            ct);
+
+        Assert.NotNull(reentrantTask);
+        Assert.False(reentrantTask!.IsFaulted);
+        uploadReady.TrySetResult();
+        var results = await Task.WhenAll(outerTask, reentrantTask).WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Equal("file_reentrant_1", results[0].FileId);
+        Assert.Equal("file_reentrant_1", results[1].FileId);
+        Assert.Equal(1, Volatile.Read(ref uploads));
+    }
+
+    [Fact]
+    public async Task Surface_SyncPrefixOffloads_CoalescesConcurrentCallers_AndHonorsConfigurableRetryPolicy()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var header = new SessionHeader
+        {
+            Version = SessionHeader.SessionFormatVersion,
+            Id = SessionId.Create("sync-coalesce-policy"),
+            CreatedAt = 1_700_000_000_000,
+            Cwd = _root,
+            IsSeeded = false,
+        };
+        var img = FakeImageRef("sc", 512, 10, 10, "sync.png");
+        var source = Session.Create(header.Id, header: header);
+        source.Append(new TurnStartPayload(1));
+        var user = source.Append(new UserMessagePayload(MessageFactory.CreateUserMessage([new ImageBlock(img)])), new SurfaceOp.Append());
+        var offload = source.Append(new ImageOffloadPayload([new ImageOffloadTarget(user.Seq, [0])]));
+        var tailTrigger = source.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        var all = source.SnapshotEvents();
+
+        // 1. Concurrent SyncPrefixOffloads callers coalesce into a single prefix read pass and share completion.
+        var offloadReads = 0;
+        var scanStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseScan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var singleFlightWindow = Session.FromWindow(
+            header.Id,
+            new SessionWindow(all.Count, all.Count, [], seq =>
+            {
+                if (seq == offload.Seq)
+                {
+                    Interlocked.Increment(ref offloadReads);
+                    scanStarted.TrySetResult();
+                    releaseScan.Task.GetAwaiter().GetResult();
+                }
+                return [all[(int)seq]];
+            }),
+            header,
+            0,
+            new SurfaceFoldSnapshot([user.Seq], all.Count, all.Count, 1, OffloadTracked: false),
+            sealSeed: false,
+            deferOffloadSync: true);
+
+        var firstSync = Task.Run(() => singleFlightWindow.SurfaceManager.SyncPrefixOffloads(), ct);
+        await scanStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        var secondSync = Task.Run(() => singleFlightWindow.SurfaceManager.SyncPrefixOffloads(), ct);
+        await Task.Delay(30, ct);
+        Assert.Equal(1, Volatile.Read(ref offloadReads));
+        releaseScan.TrySetResult();
+        var synced = await Task.WhenAll(firstSync, secondSync).WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Equal([true, true], synced);
+        Assert.Equal(1, Volatile.Read(ref offloadReads));
+        Assert.True(singleFlightWindow.SurfaceManager.IsOffloadSynced);
+        Assert.Equal([0], singleFlightWindow.SurfaceManager.OffloadedIndexesFor(user.Seq));
+
+        // 2. Custom PrefixOffloadRetryPolicy controls exponential backoff progression and cap (250ms -> 500ms -> 500ms).
+        var clock = new ManualClock();
+        var policyReads = 0;
+        var retryPolicy = new PrefixOffloadRetryPolicy(TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(500), maxBackgroundRetries: 2);
+        var policyWindow = Session.FromWindow(
+            header.Id,
+            new SessionWindow(all.Count, all.Count, [], seq =>
+            {
+                if (seq == tailTrigger.Seq)
+                {
+                    Interlocked.Increment(ref policyReads);
+                    throw new SessionEventUnavailableException(seq);
+                }
+                return [all[(int)seq]];
+            }),
+            header,
+            0,
+            new SurfaceFoldSnapshot([user.Seq], all.Count, all.Count, 1, OffloadTracked: false),
+            sealSeed: false,
+            clock: clock,
+            offloadRetryPolicy: retryPolicy);
+
+        Assert.False(policyWindow.SurfaceManager.SyncPrefixOffloads());
+        Assert.Equal(1, policyReads);
+        clock.Advance(TimeSpan.FromMilliseconds(200));
+        Assert.False(policyWindow.SurfaceManager.SyncPrefixOffloads());
+        Assert.Equal(1, policyReads);
+        clock.Advance(TimeSpan.FromMilliseconds(50));
+        Assert.False(policyWindow.SurfaceManager.SyncPrefixOffloads());
+        Assert.Equal(2, policyReads);
+        clock.Advance(TimeSpan.FromMilliseconds(450));
+        Assert.False(policyWindow.SurfaceManager.SyncPrefixOffloads());
+        Assert.Equal(2, policyReads);
+        clock.Advance(TimeSpan.FromMilliseconds(50));
+        Assert.False(policyWindow.SurfaceManager.SyncPrefixOffloads());
+        Assert.Equal(3, policyReads);
+        clock.Advance(TimeSpan.FromMilliseconds(500));
+        Assert.False(policyWindow.SurfaceManager.SyncPrefixOffloads());
+        Assert.Equal(4, policyReads);
+    }
+
     private sealed class TryReadOnlyAttachmentStore : IAttachmentStore
     {
         private readonly Dictionary<string, byte[]> _entries = new(StringComparer.Ordinal);

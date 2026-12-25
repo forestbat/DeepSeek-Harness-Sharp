@@ -11,8 +11,15 @@ namespace Dsh.Agent;
  */
 public static class SessionRestore
 {
-    public static Session Restore(SessionId id, ISessionPersistence persistence, ISessionHandle handle)
+    public static Session Restore(
+        SessionId id,
+        ISessionPersistence persistence,
+        ISessionHandle handle,
+        TimeProvider? clock = null,
+        PrefixOffloadRetryPolicy? retryPolicy = null)
     {
+        var resolvedClock = clock ?? TimeProvider.System;
+        var policy = retryPolicy ?? PrefixOffloadRetryPolicy.Default;
         var adopted = persistence.TryLoadSurfaceFold(id);
         if (adopted is not null && persistence.TryOpenWindow(id) is { } paged)
         {
@@ -27,13 +34,15 @@ public static class SessionRestore
             var windowed = Session.FromWindow(id,
                 paged with { Resident = resident, TotalEvents = paged.TotalEvents + closers.Count },
                 handle.Header, handle.InheritedEventCount, adopted,
-                deferOffloadSync: !adopted.OffloadTracked);
+                deferOffloadSync: !adopted.OffloadTracked,
+                clock: resolvedClock,
+                offloadRetryPolicy: policy);
             // 旧检查点里没有请求头/请求上下文(那时还不进快照): 从日志尾部往前找最近的那两条补上,
             // 而不是"缺这两项就整份恢复"—— 那会把 2 秒的冷启动变成 5 秒, 换来一个后台就能补的字段。
             if (adopted.RequestHeader is null || adopted.RequestContext is null || !adopted.OffloadTracked)
             {
                 // Backfill missing header/context or legacy offload tracking off the synchronous open path.
-                _ = Task.Run(() => BackfillFoldMetaAsync(persistence, id, windowed, adopted.OffloadTracked), CancellationToken.None);
+                _ = Task.Run(() => BackfillFoldMetaAsync(persistence, id, windowed, adopted.OffloadTracked, resolvedClock, policy), CancellationToken.None);
             }
             return windowed;
         }
@@ -77,41 +86,67 @@ public static class SessionRestore
             persistence.SaveSurfaceFold(id, durable);
     }
 
-    /** 从日志里补回请求头/上下文(后台): 从尾部往前按页找, 找到就停; 有上限, 找不到就算了(按 Options 走)。 */
-    private static async Task BackfillFoldMetaAsync(ISessionPersistence persistence, SessionId id, Session session, bool offloadTracked)
+    /** Backfills missing header/context and legacy offload tracking in the background, retrying gap failures off the UI/derive thread. */
+    private static async Task BackfillFoldMetaAsync(
+        ISessionPersistence persistence,
+        SessionId id,
+        Session session,
+        bool offloadTracked,
+        TimeProvider clock,
+        PrefixOffloadRetryPolicy policy)
     {
         const int page = 4096;
         const int maxPages = 16;
         await Task.Yield();
-        var syncedOffloads = offloadTracked;
-        if (!offloadTracked)
+        var syncedOffloads = offloadTracked || TrySyncPrefixOffloads(session);
+        var adoptedMeta = BackfillHeaderAndContext(persistence, id, session, page, maxPages);
+        SaveBackfilledFoldIfNeeded(persistence, id, session, hasProgress: adoptedMeta || (!offloadTracked && syncedOffloads));
+
+        for (var retry = 0; !syncedOffloads && retry < policy.MaxBackgroundRetries; retry += 1)
         {
-            try
-            {
-                syncedOffloads = session.SurfaceManager.SyncPrefixOffloads();
-            }
-            catch (Exception error) when (error is IOException or FormatException or InvalidOperationException or SessionEventUnavailableException)
-            {
-                syncedOffloads = false;
-            }
+            var delay = session.SurfaceManager.NextOffloadRetryDelay();
+            if (delay > TimeSpan.Zero)
+                await Task.Delay(delay, clock).ConfigureAwait(false);
+            if (!TrySyncPrefixOffloads(session))
+                continue;
+            syncedOffloads = true;
+            SaveBackfilledFoldIfNeeded(persistence, id, session, hasProgress: !offloadTracked);
         }
+    }
+
+    private static bool TrySyncPrefixOffloads(Session session)
+    {
+        try
+        {
+            return session.SurfaceManager.SyncPrefixOffloads();
+        }
+        catch (Exception error) when (error is IOException or FormatException or InvalidOperationException or ObjectDisposedException or SessionEventUnavailableException)
+        {
+            return false;
+        }
+    }
+
+    private static bool BackfillHeaderAndContext(
+        ISessionPersistence persistence,
+        SessionId id,
+        Session session,
+        int page,
+        int maxPages)
+    {
+        var hadHeader = session.RequestHeader() is not null;
+        var hadContext = session.RequestContext() is not null;
+        if (hadHeader && hadContext)
+            return false;
         ISessionHandle handle;
         try
         {
             handle = persistence.Open(id, SessionAccess.Read);
         }
-        catch (Exception error) when (error is IOException or InvalidOperationException)
+        catch (Exception error) when (error is IOException or InvalidOperationException or ObjectDisposedException)
         {
-            return;
+            return false;
         }
         using var _ = handle;
-        var durableCount = Math.Max(handle.Count, persistence.StoredEventCount(id));
-        if (session.RequestHeader() is not null && session.RequestContext() is not null)
-        {
-            if (!offloadTracked && syncedOffloads)
-                SaveCheckpointAfterFullRestore(persistence, id, session, durableCount);
-            return;
-        }
         EpochHeader? header = null;
         RequestContextPayload? context = null;
         var from = handle.Count;
@@ -123,11 +158,9 @@ public static class SessionRestore
             {
                 slice = handle.Read(start, (int)(from - start));
             }
-            catch (Exception error) when (error is IOException or FormatException or InvalidOperationException)
+            catch (Exception error) when (error is IOException or FormatException or InvalidOperationException or ObjectDisposedException)
             {
-                if (!offloadTracked && syncedOffloads)
-                    SaveCheckpointAfterFullRestore(persistence, id, session, durableCount);
-                return;
+                break;
             }
             for (var index = slice.Count - 1; index >= 0; index -= 1)
             {
@@ -146,8 +179,34 @@ public static class SessionRestore
             from = start;
         }
         session.AdoptFoldMeta(header, context);
-        if (!offloadTracked && syncedOffloads)
-            SaveCheckpointAfterFullRestore(persistence, id, session, durableCount);
+        return (!hadHeader && session.RequestHeader() is not null)
+            || (!hadContext && session.RequestContext() is not null);
+    }
+
+    private static void SaveBackfilledFoldIfNeeded(
+        ISessionPersistence persistence,
+        SessionId id,
+        Session session,
+        bool hasProgress)
+    {
+        if (!hasProgress)
+            return;
+        try
+        {
+            for (var attempt = 0; attempt < 2; attempt += 1)
+            {
+                var durableCount = persistence.StoredEventCount(id);
+                if (durableCount <= 0 || !session.FoldToEnd() || session.FoldSnapshot() is not { } fold)
+                    return;
+                if (fold.ClipTo(durableCount) is not { } durable)
+                    return;
+                if (persistence.TrySaveBackfillSurfaceFold(id, durable) || session.Seq <= durable.TotalEvents)
+                    return;
+            }
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or ObjectDisposedException)
+        {
+        }
     }
 }
 

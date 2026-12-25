@@ -169,6 +169,15 @@ public interface ISessionPersistence
     {
     }
 
+    /** Persists a background backfill checkpoint unless a newer checkpoint with more folded events already exists. */
+    bool TrySaveBackfillSurfaceFold(SessionId id, SurfaceFoldSnapshot fold)
+    {
+        if (TryLoadSurfaceFold(id) is { } current && current.TotalEvents > fold.TotalEvents)
+            return false;
+        SaveSurfaceFold(id, fold);
+        return true;
+    }
+
     /** 日志变短(回退/修复)时作废派生缓存。 */
     void DropSurfaceFold(SessionId id)
     {

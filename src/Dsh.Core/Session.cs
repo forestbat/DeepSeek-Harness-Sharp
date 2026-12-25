@@ -117,7 +117,8 @@ public sealed class Session
         SurfaceFoldSnapshot? adoptedSurface = null,
         bool sealSeed = true,
         bool deferOffloadSync = false,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        PrefixOffloadRetryPolicy? offloadRetryPolicy = null)
     {
         _residentFrom = window?.ResidentFrom ?? 0;
         _clock = clock ?? TimeProvider.System;
@@ -126,7 +127,7 @@ public sealed class Session
         // 压缩也就只能压到窗口内那一段。命中派生缓存时不必再折一遍(见 adoptedSurface)。
         _surfaceManager = new Surface.Manager(() => Volatile.Read(ref _snapshot), 0,
             seq => _pages?.Get(seq), _residentFrom, adoptedSurface, deferOffloadSync, _clock,
-            seq => _pages?.ClearUnavailable(seq));
+            seq => _pages?.ClearUnavailable(seq), offloadRetryPolicy);
         _readPage = window?.ReadPage;
         // 折叠检查点带来的请求头/上下文/工具历史: 尾窗里往往没有这些前缀状态, 带上它们就不必为了取值扫前缀。
         _headerFold = adoptedSurface?.RequestHeader;
@@ -243,8 +244,9 @@ public sealed class Session
         bool sealSeed = true,
         bool isMirror = false,
         bool deferOffloadSync = false,
-        TimeProvider? clock = null)
-        => new(id, null, header, inheritedEventCount, window, adoptedSurface, sealSeed, deferOffloadSync, clock) { IsMirror = isMirror };
+        TimeProvider? clock = null,
+        PrefixOffloadRetryPolicy? offloadRetryPolicy = null)
+        => new(id, null, header, inheritedEventCount, window, adoptedSurface, sealSeed, deferOffloadSync, clock, offloadRetryPolicy) { IsMirror = isMirror };
 
     /**
      * 表面折叠的派生缓存快照: 折叠已经跟上日志末尾时才有意义(否则存下来的是半截状态)。
@@ -737,10 +739,10 @@ public sealed class Session
      */
     public void AdoptFoldMeta(EpochHeader? header, RequestContextPayload? context)
     {
-        if (header is not null && Volatile.Read(ref _headerFold) is null)
-            Volatile.Write(ref _headerFold, Core.RequestHeader.Canonicalize(header));
-        if (context is not null && Volatile.Read(ref _contextFold) is null)
-            Volatile.Write(ref _contextFold, context);
+        if (header is not null)
+            Interlocked.CompareExchange(ref _headerFold, Core.RequestHeader.Canonicalize(header), null);
+        if (context is not null)
+            Interlocked.CompareExchange(ref _contextFold, context, null);
     }
 
     public RequestContextPayload? RequestContext() => Volatile.Read(ref _contextFold);

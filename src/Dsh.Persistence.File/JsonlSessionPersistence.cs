@@ -42,6 +42,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     private readonly bool _packChunks;
     private readonly JsonlCompression _compression;
     private readonly object _trackerGate = new();
+    private readonly Lock _surfaceFoldGate = new();
     private readonly Dictionary<SessionId, JsonlSessionHandle?> _writers = [];
     /** 每个写句柄一份跨进程写租约: 别的进程只能显式接管, 不能悄悄追加。 */
 
@@ -1567,8 +1568,14 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             return null;
         if (ReadSurfaceFold(path, id) is not { } snapshot)
             return null;
+        var reader = WindowReader(path);
+        if (reader is not null && !reader.TryExtend())
+        {
+            DropWindowReader(path);
+            reader = WindowReader(path);
+        }
         var currentLength = new FileInfo(path).Length;
-        var currentTotal = WindowReader(path)?.TotalEvents ?? snapshot.TotalEvents;
+        var currentTotal = reader?.TotalEvents ?? snapshot.TotalEvents;
         return snapshot.Fits(currentLength, currentTotal) ? snapshot : null;
     }
 
@@ -1584,6 +1591,23 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
 
     /** 存下表面折叠结果: 先写临时文件再原子替换, 写不成就不写(缓存永远只是加速, 不是真相)。 */
     public void SaveSurfaceFold(SessionId id, SurfaceFoldSnapshot fold)
+    {
+        lock (_surfaceFoldGate)
+            SaveSurfaceFoldLocked(id, fold);
+    }
+
+    public bool TrySaveBackfillSurfaceFold(SessionId id, SurfaceFoldSnapshot fold)
+    {
+        lock (_surfaceFoldGate)
+        {
+            if (TryLoadSurfaceFold(id) is { } current && current.TotalEvents > fold.TotalEvents)
+                return false;
+            SaveSurfaceFoldLocked(id, fold);
+            return true;
+        }
+    }
+
+    private void SaveSurfaceFoldLocked(SessionId id, SurfaceFoldSnapshot fold)
     {
         if (_compression != JsonlCompression.Zstd || fold.Nodes.Count > MaxCachedSurfaceNodes
             || FindLog(id) is not { } path)
@@ -1624,8 +1648,11 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     /** 日志变短(回退/修复)时作废派生缓存: 旧快照描述的是更长的日志。 */
     public void DropSurfaceFold(SessionId id)
     {
-        if (FindLog(id) is { } path)
-            File.Delete(SessionLogFile.SurfaceFoldPath(path));
+        lock (_surfaceFoldGate)
+        {
+            if (FindLog(id) is { } path)
+                File.Delete(SessionLogFile.SurfaceFoldPath(path));
+        }
     }
 
     /** 表面节点序号按差值 varint 存: 相邻序号通常只差几个到几百个(编码与数据库后端共用)。 */
