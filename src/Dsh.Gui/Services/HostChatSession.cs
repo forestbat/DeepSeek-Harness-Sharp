@@ -398,7 +398,8 @@ public sealed class HostChatSession : IDisposable
         SessionId id, ProjectionSaveRequest request, CancellationToken cancellationToken)
     {
         var skipped = new ProjectionSaveResult(0);
-        if (_projections is not { } projections || request.NextSeq <= 0 || !IsHarness)
+        if (_projections is not { } projections || request.NextSeq <= 0 || !IsHarness
+            || Fleet.Find(_machine) is not { State: MachineConnectionState.Connected })
             return skipped;
         if (await ClientAsync(cancellationToken).ConfigureAwait(false) is not RemoteHostClient paged)
             return skipped;

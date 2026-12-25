@@ -45,6 +45,12 @@ public sealed class SubagentDirectory(HostChatSession chat)
         }
     }
 
+    public SubagentHistory? TryGetCachedHistory(SessionId id)
+    {
+        lock (_gate)
+            return _histories.GetValueOrDefault(id);
+    }
+
     public IReadOnlyList<SessionEvent>? FindEvents(SessionId id)
     {
         lock (_gate)

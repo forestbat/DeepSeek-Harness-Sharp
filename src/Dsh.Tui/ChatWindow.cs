@@ -211,7 +211,7 @@ public sealed partial class ChatWindow : IDisposable
         // 会话持有者(本地运行时或宿主)报"子代理树变了": 清目录缓存并重画列表,
         // 于是别人开的子代理、跑完收尾的子代理都不必等用户按一次键才看得到。
         _sessions.SubagentsChanged += OnSubagentsChanged;
-        if (HostPluginSource is not null)
+        if (HostPluginQuerySource is not null)
             TriggerPluginInfosRefresh();
     }
 
@@ -1264,17 +1264,18 @@ public sealed partial class ChatWindow : IDisposable
     internal void InvalidateSessionInfos()
         => _sessionInfos = null;
 
-    private Dsh.Workspace.IWorkspaceHost? HostPluginSource
+    internal bool IsHostPluginBacked => HostPluginQuerySource is not null;
+
+    private Dsh.Workspace.IWorkspaceHost? HostPluginQuerySource
         => _ctx.GetProp("hostBackendInProcess") is not true
             && _ctx.GetProp(Dsh.Workspace.WorkspaceHostProp.Name) is Dsh.Workspace.IWorkspaceHost host
             && host.Supports(Dsh.RemoteHost.PluginsProtocol.Capability)
-            && host.Supports(Dsh.RemoteHost.SessionEditingProtocol.Capability)
             ? host
             : null;
 
     internal IReadOnlyList<MentionPluginInfo> CurrentPlugins()
     {
-        if (HostPluginSource is null)
+        if (HostPluginQuerySource is null)
         {
             return _ctx.Get<HarnessPluginManager>("pluginManager", false) is { } manager
                 ? _pluginCache.GetOrRefresh(manager)
@@ -1291,7 +1292,7 @@ public sealed partial class ChatWindow : IDisposable
         lock (_gate)
         {
             _pluginCache.Invalidate();
-            if (HostPluginSource is null)
+            if (HostPluginQuerySource is null)
                 return;
             _pluginInfosInvalidated = true;
             StartPluginInfosRefreshLocked();
@@ -1328,7 +1329,7 @@ public sealed partial class ChatWindow : IDisposable
                         return;
                     epochBefore = _pluginCache.Read(enforceTtl: false).Epoch;
                     _pluginInfosInvalidated = false;
-                    host = HostPluginSource;
+                    host = HostPluginQuerySource;
                 }
                 try
                 {
@@ -1553,19 +1554,27 @@ public sealed partial class ChatWindow : IDisposable
         {
             CommandResult? performed = null;
             var executedOnHost = false;
-            if (HostPluginSource is { } host
-                && CommandsService.ParseCommand(text) is { Name: "plugins" })
+            if (HostPluginQuerySource is { } host
+                && CommandsService.ParseCommand(text) is { Name: "plugins" } pluginsCommand)
             {
-                var remote = await PluginCommand.ExecuteWithLocalManagerSyncAsync(
-                    _ctx,
-                    skipLocalManager: false,
-                    text,
-                    () => host.SessionEditing.ExecuteSessionCommandAsync(agent.Session.Header.Id.Value, text, _lifetime.Token));
-                executedOnHost = remote.Known;
-                if (executedOnHost)
-                    performed = remote.Success == false
-                        ? new CommandResult.Error(remote.Text ?? "", remote.FollowupPrompt)
-                        : new CommandResult.Success(remote.Text, FollowupPrompt: remote.FollowupPrompt);
+                if (host.Supports(Dsh.RemoteHost.SessionEditingProtocol.Capability))
+                {
+                    var remote = await PluginCommand.ExecuteWithLocalManagerSyncAsync(
+                        _ctx,
+                        skipLocalManager: false,
+                        text,
+                        () => host.SessionEditing.ExecuteSessionCommandAsync(agent.Session.Header.Id.Value, text, _lifetime.Token));
+                    executedOnHost = remote.Known;
+                    if (executedOnHost)
+                        performed = remote.Success == false
+                            ? new CommandResult.Error(remote.Text ?? "", remote.FollowupPrompt)
+                            : new CommandResult.Success(remote.Text, FollowupPrompt: remote.FollowupPrompt);
+                }
+                else
+                {
+                    performed = await ExecuteReadOnlyHostPluginsCommandAsync(host, pluginsCommand);
+                    executedOnHost = true;
+                }
             }
             if (!executedOnHost)
             {
@@ -1578,7 +1587,7 @@ public sealed partial class ChatWindow : IDisposable
                 }
                 performed = execution.Result;
             }
-            if (PluginCommand.ParseMutationCommand(text) is not null)
+            if (performed is CommandResult.Success && PluginCommand.ParseMutationCommand(text) is not null)
                 QueueAction(InvalidatePluginInfos);
 
             // 命令结果按展示意图落地: Info 进结果浮层(单行进状态行), Silent 最多在状态行留一句。
@@ -1626,6 +1635,31 @@ public sealed partial class ChatWindow : IDisposable
                     pane.AppendRaw($"  command failed: {message}\n");
             });
         }
+    }
+
+    private async Task<CommandResult> ExecuteReadOnlyHostPluginsCommandAsync(
+        Dsh.Workspace.IWorkspaceHost host,
+        ParsedCommand command)
+    {
+        var arguments = command.Selector is { Length: > 0 } selector ? $"{selector}{command.RawInput}" : command.RawInput;
+        var tokens = arguments.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0 || tokens[0] == "list")
+        {
+            long epochBefore;
+            lock (_gate)
+                epochBefore = _pluginCache.Read(enforceTtl: false).Epoch;
+            var plugins = await Task.Run(() => host.Plugins.ListPluginsAsync(_lifetime.Token), _lifetime.Token);
+            _pluginCache.Store([.. plugins.Select(MentionPluginInfo.FromRemote)], epoch: epochBefore);
+            var ordered = plugins
+                .OrderBy(item => item.Enabled)
+                .ThenBy(item => item.Package, StringComparer.Ordinal)
+                .Select(item => $"{item.Package}: {(item.Enabled ? "enabled" : "disabled")} ({item.Description})");
+            var body = plugins.Count == 0
+                ? "(host has no plugins)"
+                : string.Join('\n', ordered);
+            return new CommandResult.Success($"[只读: Host 不支持 session.editing，仅展示 Host 插件状态，代理 recall 仍以 Host 侧为准]\n{body}");
+        }
+        return new CommandResult.Error("当前 Host 不支持 session.editing，仅以 Host 插件状态只读展示，不支持通过 TUI 修改或诊断远端插件；插件与代理 recall 仍以 Host 侧为准。");
     }
 
     private IReadOnlyList<LocalCommand>? _localCommands;

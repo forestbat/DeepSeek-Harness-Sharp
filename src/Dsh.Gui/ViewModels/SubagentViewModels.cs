@@ -59,6 +59,8 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
     private readonly SubagentDirectory _directory;
     private readonly Dictionary<SessionId, SubagentNodeViewModel> _byId = [];
     private readonly CancellationTokenSource _lifetime = new();
+    private static readonly TimeSpan DefaultOpenRpcTimeout = TimeSpan.FromSeconds(10);
+    private readonly TimeSpan _openRpcTimeout;
     private SessionId? _root;
     private bool _disposed;
     private long _refreshGeneration;
@@ -66,8 +68,11 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
     private bool _refreshRequested;
     public event Action<string>? Failed;
 
-    public SubagentPanelViewModel(HostChatSession chat)
+    public SubagentPanelViewModel(HostChatSession chat, TimeSpan? openRpcTimeout = null)
     {
+        var timeout = openRpcTimeout ?? DefaultOpenRpcTimeout;
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        _openRpcTimeout = timeout;
         _chat = chat;
         _directory = new SubagentDirectory(chat);
     }
@@ -148,6 +153,8 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
         }
     }
 
+    private bool IsCurrentMachineConnected() => _chat.Fleet.Find(_chat.Machine) is { State: MachineConnectionState.Connected };
+
     private async Task RefreshCoreAsync()
     {
         if (_disposed || _lifetime.IsCancellationRequested)
@@ -156,7 +163,7 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
         var root = _root;
         var generation = _refreshGeneration;
         // Background refreshes must not call ClientAsync when offline, otherwise WaitConnectedAsync wakes parked capped machines.
-        if (root is { } && _chat.Fleet.Find(_chat.Machine) is not { State: MachineConnectionState.Connected })
+        if (root is { } && !IsCurrentMachineConnected())
             return;
         var entries = root is { } rootId ? await _directory.DescendantsAsync(rootId, cancellationToken) : [];
         if (_disposed || root != _root || generation != _refreshGeneration)
@@ -207,6 +214,14 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
         {
             await OpenCoreAsync(node);
         }
+        catch (OperationCanceledException) when (_disposed || _lifetime.IsCancellationRequested)
+        {
+        }
+        catch (OperationCanceledException)
+        {
+            if (!_disposed)
+                Failed?.Invoke("打开子代理超时，请检查连接后重试");
+        }
         catch (Exception error)
         {
             if (!_disposed)
@@ -219,8 +234,24 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
         if (node is null)
             return;
         var root = _root;
-        // 先让本机副本追平(通常只是空页), 再交给会话视图: 打开长会话的代价因此是一次而不是每次刷新。
-        var history = await _directory.RefreshAsync(node.Id, _lifetime.Token);
+        SubagentHistory history;
+        if (!IsCurrentMachineConnected())
+        {
+            if (_directory.TryGetCachedHistory(node.Id) is not { } cached)
+            {
+                Failed?.Invoke($"机器 {_chat.Machine} 当前离线，请连接恢复后重试打开子代理");
+                return;
+            }
+            history = cached;
+            Failed?.Invoke($"机器 {_chat.Machine} 当前离线，已显示缓存子代理历史");
+        }
+        else
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+            timeout.CancelAfter(_openRpcTimeout);
+            // 先让本机副本追平(通常只是空页), 再交给会话视图: 打开长会话的代价因此是一次而不是每次刷新。
+            history = await _directory.RefreshAsync(node.Id, timeout.Token).WaitAsync(timeout.Token);
+        }
         if (_disposed || root != _root)
             return;
         Viewing?.Dispose();
@@ -491,9 +522,12 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
 
     private async Task FollowAsync(long fromSeq)
     {
+        var machine = _chat.Fleet.Find(_chat.Machine);
+        if (machine is not { State: MachineConnectionState.Connected })
+            return;
         try
         {
-            await foreach (var item in _chat.Fleet.Find(_chat.Machine)!.SubscribeAsync(SessionId.Value, fromSeq, _lifetime.Token))
+            await foreach (var item in machine.SubscribeAsync(SessionId.Value, fromSeq, _lifetime.Token))
             {
                 if (item.Reset)
                 {

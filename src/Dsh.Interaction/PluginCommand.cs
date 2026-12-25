@@ -55,7 +55,7 @@ public static class PluginCommand
                 => new("remove", package, Force: tokens.Contains("--force", StringComparer.Ordinal)),
             "enable" or "disable" => new(tokens[0], tokens[1]),
             "reload" => new("reload", tokens[1], tokens.Length > 2 ? string.Join(' ', tokens.Skip(2)).Trim() : null),
-            BanRead or EnableRead or BanWrite or EnableWrite or BanNetwork or EnableNetwork => new(tokens[0], tokens[1]),
+            var op when PermissionBySubcommand.ContainsKey(op) => new(op, tokens[1]),
             _ => null,
         };
     }
@@ -111,29 +111,37 @@ public static class PluginCommand
     }
 
     private static Task<CommandResult> ExecuteMutationAsync(HarnessPluginManager manager, Mutation mutation)
-        => RunAsync(mutation.Subcommand switch
+    {
+        if (PermissionBySubcommand.TryGetValue(mutation.Subcommand, out var op))
+            return RunAsync(manager.SetPermissionAsync(mutation.Target, op.Permission, allowed: op.Allowed));
+        return RunAsync(mutation.Subcommand switch
         {
             "add" => manager.AddAsync(mutation.Target),
             "remove" => manager.RemoveAsync(mutation.Target, mutation.Force),
             "disable" => manager.DisableAsync(mutation.Target),
             "enable" => manager.EnableAsync(mutation.Target),
             "reload" => manager.ReloadAsync(mutation.Target, mutation.ArtifactPath),
-            BanRead => manager.SetPermissionAsync(mutation.Target, PluginPermission.Read, allowed: false),
-            EnableRead => manager.SetPermissionAsync(mutation.Target, PluginPermission.Read, allowed: true),
-            BanWrite => manager.SetPermissionAsync(mutation.Target, PluginPermission.Write, allowed: false),
-            EnableWrite => manager.SetPermissionAsync(mutation.Target, PluginPermission.Write, allowed: true),
-            BanNetwork => manager.SetPermissionAsync(mutation.Target, PluginPermission.Network, allowed: false),
-            EnableNetwork => manager.SetPermissionAsync(mutation.Target, PluginPermission.Network, allowed: true),
             _ => throw new ArgumentOutOfRangeException(nameof(mutation)),
         });
+    }
 
-    private const string BanRead = "ban_read";
-    private const string EnableRead = "enable_read";
-    private const string BanWrite = "ban_write";
-    private const string EnableWrite = "enable_write";
-    private const string BanNetwork = "ban_network";
-    private const string EnableNetwork = "enable_network";
-    private const string PackageOps = $"remove <pkg> [--force] | disable <pkg> | enable <pkg> | reload <pkg> [path] | {BanRead} <pkg> | {EnableRead} <pkg> | {BanWrite} <pkg> | {EnableWrite} <pkg> | {BanNetwork} <pkg> | {EnableNetwork} <pkg>";
+    private sealed record PermissionOp(string Name, PluginPermission Permission, bool Allowed, string MenuDescription);
+
+    private static readonly IReadOnlyList<PermissionOp> PermissionOps =
+    [
+        new("ban_read", PluginPermission.Read, false, "Deny reads through the sandbox broker"),
+        new("enable_read", PluginPermission.Read, true, "Allow reads through the sandbox broker"),
+        new("ban_write", PluginPermission.Write, false, "Deny writes through the sandbox broker"),
+        new("enable_write", PluginPermission.Write, true, "Allow writes through the sandbox broker"),
+        new("ban_network", PluginPermission.Network, false, "Deny network access through the sandbox broker"),
+        new("enable_network", PluginPermission.Network, true, "Allow network access through the sandbox broker"),
+    ];
+
+    private static readonly Dictionary<string, PermissionOp> PermissionBySubcommand =
+        PermissionOps.ToDictionary(op => op.Name, StringComparer.Ordinal);
+
+    private static string PackageOps =>
+        $"remove <pkg> [--force] | disable <pkg> | enable <pkg> | reload <pkg> [path] | {string.Join(" | ", PermissionOps.Select(op => $"{op.Name} <pkg>"))}";
 
     private static string Ops => RuntimeFeature.IsDynamicCodeSupported
         ? $"ops: list | doctor | add <pkg|path> | {PackageOps}"
@@ -156,12 +164,7 @@ public static class PluginCommand
                 new CommandDescriptor("enable", "Enable a plugin", ArgumentSchemas: [package]),
                 new CommandDescriptor("reload", "Reload a plugin in place or from a new library path",
                     ArgumentSchemas: [package, new CommandArgumentSchema("path", "text", "Optional updated plugin library path", Required: false)]),
-                new CommandDescriptor(BanRead, "Deny reads through the sandbox broker", ArgumentSchemas: [package]),
-                new CommandDescriptor(EnableRead, "Allow reads through the sandbox broker", ArgumentSchemas: [package]),
-                new CommandDescriptor(BanWrite, "Deny writes through the sandbox broker", ArgumentSchemas: [package]),
-                new CommandDescriptor(EnableWrite, "Allow writes through the sandbox broker", ArgumentSchemas: [package]),
-                new CommandDescriptor(BanNetwork, "Deny network access through the sandbox broker", ArgumentSchemas: [package]),
-                new CommandDescriptor(EnableNetwork, "Allow network access through the sandbox broker", ArgumentSchemas: [package]),
+                .. PermissionOps.Select(op => new CommandDescriptor(op.Name, op.MenuDescription, ArgumentSchemas: [package])),
             ];
         }
     }

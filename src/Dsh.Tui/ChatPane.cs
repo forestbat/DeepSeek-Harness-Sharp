@@ -2507,7 +2507,9 @@ public sealed class ChatPane : ITuiPane
                 "type" => Candidates([.. KnownProviderTypes()]),
                 "action" when string.Equals(descriptor.Name, "timestamp", StringComparison.OrdinalIgnoreCase) => Candidates("jump", "revert", "fork"),
                 "seq" when string.Equals(descriptor.Name, "timestamp", StringComparison.OrdinalIgnoreCase) => _window.TimestampCandidates(this),
-                PluginCommand.PackageArgument => Candidates([.. _window.Ctx.Get<HarnessPluginManager>("pluginManager", false)?.PackageNames ?? []]),
+                PluginCommand.PackageArgument => Candidates(_window.IsHostPluginBacked
+                    ? [.. _window.CurrentPlugins().Select(item => item.Package).Distinct(StringComparer.Ordinal).OrderBy(name => name, StringComparer.Ordinal)]
+                    : [.. _window.Ctx.Get<HarnessPluginManager>("pluginManager", false)?.PackageNames ?? []]),
                 _ => descriptor.Name switch
                 {
                     "model" => Candidates([.. settings.Providers
