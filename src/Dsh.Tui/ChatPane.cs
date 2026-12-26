@@ -1512,9 +1512,9 @@ public sealed class ChatPane : ITuiPane
             foreach (var sessionEvent in session.SnapshotEvents(tailFrom, _blockTo))
                 ProcessSessionEvent(sessionEvent, replay: true);
         }
-        // 还在 inbox 里排队、尚未被回合取用的消息不是事件, 回放不会画出来; 这里按当前排队状态补上,
-        // 否则切走会话再切回来, 用户会以为自己那条提示丢了。
-        if (Agent is AgentLoopAgent loop && loop.Inbox.HasPending)
+        // 队列以当前 Inbox 为准: 分叉前缀切在回合边界, 可能只复制到"入队"而没复制到随后的"取走";
+        // 另外还在 inbox 里排队的消息也要补画出来, 否则切走会话再切回来用户会以为提示丢了。
+        if (Agent is AgentLoopAgent loop)
         {
             _queuedNextTurn.Clear();
             _queuedNextTurn.AddRange(loop.Inbox.NextTurn);
@@ -1840,7 +1840,9 @@ public sealed class ChatPane : ITuiPane
             return;
         if (type == SessionEventTypes.AgentInboxSpliced && sessionEvent.Data is InboxSplicePayload splice)
         {
-            ApplyInboxSplice(splice, replay);
+            // 继承的 splice 属于父会话, 分叉点之后的取走不在种子里, 不能拿来决定当前队列。
+            if (sessionEvent.Seq >= Agent.Session.InheritedEventCount)
+                ApplyInboxSplice(splice, replay);
             return;
         }
         if (type == SessionEventTypes.TurnStart)

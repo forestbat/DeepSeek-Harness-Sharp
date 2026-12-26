@@ -69,6 +69,7 @@ public sealed class GuiResyncTests
             Assert.True(userAt >= 0 && assistantAt >= 0 && userAt < assistantAt,
                 $"the filled message must be inserted before the reply, got user@{userAt} assistant@{assistantAt}");
             // turn/end 落地 => 不再卡在"会话进行中"。
+            await GuiTestEnvironment.WaitForAsync(viewModel, () => !viewModel.IsBusy);
             Assert.False(viewModel.IsBusy, "the turn must end even when its first events were dropped");
             // 只补缺口, 不重取整段历史。
             Assert.InRange(probe.SnapshotRequests - snapshotsBefore, 0, 4);
