@@ -1,17 +1,11 @@
 name: 发布 NuGet 包
 
-# 由 release.yml 在 GitHub Release 成功后调用；也可手动触发补发。
+# tag 推送时等待对应提交的 CI 通过后再发布；也可手动触发补发。
 # 手动触发时按当前分支/提交打包，版本号由输入指定（例如 0.5.0）。
 on:
-  workflow_call:
-    inputs:
-      version:
-        required: true
-        type: string
-      dry_run:
-        required: false
-        type: boolean
-        default: false
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       version:
@@ -27,6 +21,8 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  id-token: write
 
 jobs:
   publish:
@@ -45,14 +41,38 @@ jobs:
         id: version
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          EVENT: ${{ github.event_name }}
+          IN_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            VERSION="$IN_VERSION"
+          else
+            VERSION="${REF_NAME#v}"
+          fi
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
             echo "::error::版本号无效: $VERSION"
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: 等待该提交的 CI 通过
+        if: ${{ github.event_name == 'push' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          RUN_ID=$(gh api "repos/$REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" \
+            --jq '[.workflow_runs[] | select(.name == "构建校验")][0].id // empty')
+          if [ -z "$RUN_ID" ]; then
+            echo "::error::找不到 $SHA 的 CI 运行"
+            exit 1
+          fi
+          timeout 100m gh run watch "$RUN_ID" --repo "$REPOSITORY" --interval 30 --exit-status
 
       - name: 打包 Dsh.* 包
         shell: bash
@@ -77,18 +97,19 @@ jobs:
           echo "共生成 $COUNT 个 Dsh.* NuGet 包"
           find "$OUT" -maxdepth 1 -name '*.nupkg' -printf '%f\n' | sort
 
+      - name: 获取 NuGet 临时 API key（Trusted Publishing）
+        if: ${{ !inputs.dry_run }}
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: forestbat
+
       - name: 推送到 NuGet.org
         if: ${{ !inputs.dry_run }}
         shell: bash
-        env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "${NUGET_API_KEY:-}" ]; then
-            echo "::error::缺少仓库 secret NUGET_API_KEY"
-            exit 1
-          fi
           dotnet nuget push artifacts/nuget/*.nupkg \
             --source https://api.nuget.org/v3/index.json \
-            --api-key "$NUGET_API_KEY" \
+            --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" \
             --skip-duplicate --no-symbols --timeout 600
