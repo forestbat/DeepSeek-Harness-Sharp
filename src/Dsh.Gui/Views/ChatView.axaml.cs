@@ -96,6 +96,11 @@ public sealed partial class ChatView : UserControl
             (_, _) => _draggingThumb = false,
             RoutingStrategies.Bubble,
             handledEventsToo: true);
+        SubagentMessageList.AddHandler(ScrollViewer.ScrollChangedEvent, OnSubagentScrollChanged);
+        SubagentMessageList.AddHandler(Button.ClickEvent, OnSubagentFoldClick, RoutingStrategies.Bubble, handledEventsToo: true);
+        SubagentMessageList.AddHandler(InputElement.PointerWheelChangedEvent, OnSubagentScrollInput, ScrollInputRoutes, handledEventsToo: true);
+        SubagentMessageList.AddHandler(InputElement.KeyDownEvent, OnSubagentScrollInput, ScrollInputRoutes, handledEventsToo: true);
+        SubagentMessageList.AddHandler(InputElement.PointerPressedEvent, OnSubagentScrollInput, ScrollInputRoutes, handledEventsToo: true);
         AddHandler(InputElement.PointerPressedEvent, OnSelectablePointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
         LayoutUpdated += OnLayoutUpdatedGuard;
         MessageList.AddHandler(DiffView.CardToggleRequestedEvent, OnCardToggleRequested, RoutingStrategies.Bubble);
@@ -107,6 +112,13 @@ public sealed partial class ChatView : UserControl
             if (change.Property != ListBox.ScrollProperty)
                 return;
             // 点击消息会让列表项获得焦点; 默认的"聚焦即滚到可见"会把比视口还高的整条消息顶到视口顶端。
+            if (change.NewValue is ScrollViewer current)
+                current.BringIntoViewOnFocusChange = false;
+        };
+        SubagentMessageList.PropertyChanged += (_, change) =>
+        {
+            if (change.Property != ListBox.ScrollProperty)
+                return;
             if (change.NewValue is ScrollViewer current)
                 current.BringIntoViewOnFocusChange = false;
         };
@@ -286,6 +298,7 @@ public sealed partial class ChatView : UserControl
         _viewModel.MessagesChanged += QueueScrollToEnd;
         _viewModel.TranscriptRestoreRequested += RestoreTranscriptPosition;
         _viewModel.TimelineEntries.CollectionChanged += OnTimelineEntriesChanged;
+        _viewModel.Subagents.PropertyChanged += OnSubagentsPropertyChanged;
         Rail.Timeline = _viewModel.TimelineEntries;
         Rail.TotalEvents = _viewModel.TimelineTotalEvents;
         _composer = _viewModel.Composer;
@@ -306,8 +319,15 @@ public sealed partial class ChatView : UserControl
         _viewModel.MessagesChanged -= QueueScrollToEnd;
         _viewModel.TranscriptRestoreRequested -= RestoreTranscriptPosition;
         _viewModel.TimelineEntries.CollectionChanged -= OnTimelineEntriesChanged;
+        _viewModel.Subagents.PropertyChanged -= OnSubagentsPropertyChanged;
         Rail.Timeline = null;
         _viewModel = null;
+    }
+
+    private void OnSubagentsPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(SubagentPanelViewModel.Viewing) or nameof(SubagentPanelViewModel.IsViewing))
+            ResetSubagentFoldState();
     }
 
     /** 宿主时间线是异步到的: 到了就把刻度重画一遍(含还没进转录的那些)。 */
@@ -412,20 +432,25 @@ public sealed partial class ChatView : UserControl
      * 触摸与笔没有滚轮, 它们的平移由指针事件驱动(Avalonia 的滚动手势识别器就吃这些事件), 所以按指针类型相认。
      */
     private bool IsUserScrollInput(RoutedEventArgs e)
+        => IsScrollGesture(e)
+            || e is PointerEventArgs pointer && IsScrollBarInput(pointer.Source as Visual, MessageList.Scroll as ScrollViewer);
+
+    private static bool IsScrollGesture(RoutedEventArgs e)
         => e is PointerWheelEventArgs
             || e is PointerEventArgs { Pointer.Type: PointerType.Touch or PointerType.Pen }
-            || e is KeyEventArgs { Key: Key.Up or Key.Down or Key.PageUp or Key.PageDown or Key.Home or Key.End }
-            || e is PointerEventArgs pointer && IsScrollBarInput(pointer.Source as Visual);
+            || e is KeyEventArgs { Key: Key.Up or Key.Down or Key.PageUp or Key.PageDown or Key.Home or Key.End };
 
-    private bool IsScrollBarInput(Visual? source)
+    private static bool IsScrollBarInput(Visual? source, ScrollViewer? target)
     {
+        if (target is null)
+            return false;
         var inScrollBar = false;
         for (var visual = source; visual is not null; visual = visual.GetVisualParent())
         {
             if (visual is ScrollBar)
                 inScrollBar = true;
             if (visual is ScrollViewer scroll)
-                return inScrollBar && ReferenceEquals(scroll, MessageList.Scroll);
+                return inScrollBar && ReferenceEquals(scroll, target);
         }
         return false;
     }
@@ -667,34 +692,7 @@ public sealed partial class ChatView : UserControl
         _restoringAnchor = true;
         try
         {
-            // 面板重估通常把锚点挤出了实体化范围: 先按实测行高把偏移量挪过去, 再请列表实体化它。
-            // ApproachIndex 一次只走半屏(它怕走过头), 而展开一条长消息能把锚点甩出几屏,
-            // 所以要反复"靠近 + ScrollIntoView"直到它真的被实体化 —— 只试一次的话,
-            // 被点那条会永久留在区间外(实测: 下标 218, 区间 [225..236]), 用户点开却看不见。
-            for (var attempt = 0; attempt < ApproachPasses && MessageList.ContainerFromIndex(index) is not { Bounds.Height: > 0 }; attempt++)
-            {
-                ApproachIndex(MessageList, scroll, index);
-                MessageList.ScrollIntoView(index);
-                MessageList.UpdateLayout();
-            }
-            for (var pass = 0; pass < AnchorSettlePasses; pass++)
-            {
-                if (MessageList.ContainerFromIndex(index) is not { Bounds.Height: > 0 } item
-                    || item.TranslatePoint(default, scroll) is not { } position)
-                    break;
-                var delta = position.Y - anchorTop;
-                if (Math.Abs(delta) <= AnchorTolerance)
-                    break;
-                var maximum = Math.Max(0, scroll.Extent.Height - scroll.Viewport.Height);
-                var target = scroll.Offset.Y + delta;
-                if (keepFoldAnchor && target > maximum + AnchorTolerance)
-                {
-                    ReserveFoldSlack(target - maximum);
-                    maximum = Math.Max(0, scroll.Extent.Height - scroll.Viewport.Height);
-                }
-                scroll.Offset = new Vector(scroll.Offset.X, Math.Clamp(target, 0, maximum));
-                MessageList.UpdateLayout();
-            }
+            _foldSlack = RestoreFoldAnchorItem(MessageList, scroll, index, anchorTop, keepFoldAnchor, _foldSlack);
             RememberAnchor(scroll);
         }
         finally
@@ -703,14 +701,55 @@ public sealed partial class ChatView : UserControl
         }
     }
 
+    /**
+     * 面板重估通常把锚点挤出了实体化范围: 先按实测行高把偏移量挪过去, 再请列表实体化它。
+     * ApproachIndex 一次只走半屏(它怕走过头), 而展开一条长消息能把锚点甩出几屏,
+     * 所以要反复"靠近 + ScrollIntoView"直到它真的被实体化 —— 只试一次的话,
+     * 被点那条会永久留在区间外(实测: 下标 218, 区间 [225..236]), 用户点开却看不见。
+     * 末尾没有行程时 keepFoldAnchor 通过底部留白让出行程, 返回更新后的留白量。
+     */
+    private static double RestoreFoldAnchorItem(
+        ListBox list, ScrollViewer scroll, int index, double anchorTop, bool keepFoldAnchor, double slack)
+    {
+        for (var attempt = 0; attempt < ApproachPasses && list.ContainerFromIndex(index) is not { Bounds.Height: > 0 }; attempt++)
+        {
+            ApproachIndex(list, scroll, index);
+            list.ScrollIntoView(index);
+            list.UpdateLayout();
+        }
+        for (var pass = 0; pass < AnchorSettlePasses; pass++)
+        {
+            if (list.ContainerFromIndex(index) is not { Bounds.Height: > 0 } item
+                || item.TranslatePoint(default, scroll) is not { } position)
+                break;
+            var delta = position.Y - anchorTop;
+            if (Math.Abs(delta) <= AnchorTolerance)
+                break;
+            var maximum = Math.Max(0, scroll.Extent.Height - scroll.Viewport.Height);
+            var target = scroll.Offset.Y + delta;
+            if (keepFoldAnchor && target > maximum + AnchorTolerance)
+            {
+                slack = ReserveFoldSlack(list, slack, target - maximum);
+                maximum = Math.Max(0, scroll.Extent.Height - scroll.Viewport.Height);
+            }
+            scroll.Offset = new Vector(scroll.Offset.X, Math.Clamp(target, 0, maximum));
+            list.UpdateLayout();
+        }
+        return slack;
+    }
+
     /** 末尾没有行程可滚时让出的一段底部留白: 列表矮一点, 可滚的行程度就多一点。 */
     private void ReserveFoldSlack(double shortfall)
+        => _foldSlack = ReserveFoldSlack(MessageList, _foldSlack, shortfall);
+
+    private static double ReserveFoldSlack(ListBox list, double slack, double shortfall)
     {
         if (shortfall <= AnchorTolerance)
-            return;
-        _foldSlack += shortfall;
-        MessageList.Margin = new Thickness(0, 0, 0, _foldSlack);
-        MessageList.UpdateLayout();
+            return slack;
+        slack += shortfall;
+        list.Margin = new Thickness(0, 0, 0, slack);
+        list.UpdateLayout();
+        return slack;
     }
 
     /**
@@ -718,23 +757,29 @@ public sealed partial class ChatView : UserControl
      * 还在末尾附近就留着, 否则视口被钳一段, 用户刚看见的内容会被往上推。
      */
     private void ReleaseFoldSlack(ScrollViewer scroll)
+        => _foldSlack = ReleaseFoldSlack(MessageList, scroll, _foldSlack, _foldAnchorPasses > 0 || _restoringAnchor);
+
+    private static double ReleaseFoldSlack(ListBox list, ScrollViewer scroll, double slack, bool busy)
     {
-        if (_foldSlack <= AnchorTolerance || _foldAnchorPasses > 0 || _restoringAnchor)
-            return;
-        var maximumWithoutSlack = Math.Max(0, scroll.Extent.Height - (scroll.Viewport.Height + _foldSlack));
+        if (slack <= AnchorTolerance || busy)
+            return slack;
+        var maximumWithoutSlack = Math.Max(0, scroll.Extent.Height - (scroll.Viewport.Height + slack));
         if (scroll.Offset.Y > maximumWithoutSlack - AnchorTolerance)
-            return;
-        DropFoldSlack();
+            return slack;
+        return DropFoldSlack(list, slack);
     }
 
     /** 无条件收回(回到底部/重新落点时用: 那时钳一段正是用户要的)。 */
     private void DropFoldSlack()
+        => _foldSlack = DropFoldSlack(MessageList, _foldSlack);
+
+    private static double DropFoldSlack(ListBox list, double slack)
     {
-        if (_foldSlack <= AnchorTolerance)
-            return;
-        _foldSlack = 0;
-        MessageList.Margin = default;
-        MessageList.UpdateLayout();
+        if (slack <= AnchorTolerance)
+            return slack;
+        list.Margin = default;
+        list.UpdateLayout();
+        return 0;
     }
 
     /**
@@ -874,6 +919,13 @@ public sealed partial class ChatView : UserControl
     private double _foldAnchorTop;
     private int _foldAnchorPasses;
 
+    /** 只读子代理视图自己的折叠锚点与底部留白: 与主消息区同一套还原规则, 但状态互不干扰。 */
+    private object? _subagentFoldAnchorData;
+    private double _subagentFoldAnchorTop;
+    private int _subagentFoldAnchorPasses;
+    private double _subagentFoldSlack;
+    private bool _subagentRestoringAnchor;
+
 
     /** 视口顶部那条消息(数据项 + 下标 + 当时的条目总数)和它在视口里的位置。 */
     private object? _anchorData;
@@ -965,20 +1017,12 @@ public sealed partial class ChatView : UserControl
         if (MessageList.Scroll is ScrollViewer current && current.Extent.Height > current.Viewport.Height + AnchorTolerance)
             _sticky = false;
         UpdateJumpToLatest();
-        if (MessageList.Scroll is not ScrollViewer scroll
-            || MessageContainerOf(source)?.DataContext is not { } data)
+        var (data, top, passes) = CaptureFoldAnchor(MessageList, source);
+        if (passes == 0)
             return;
-        for (var index = 0; index < MessageList.ItemCount; index++)
-        {
-            if (!ReferenceEquals(MessageList.Items[index], data)
-                || MessageList.ContainerFromIndex(index) is not { Bounds.Height: > 0 } item
-                || item.TranslatePoint(default, scroll) is not { } position)
-                continue;
-            _foldAnchorData = data;
-            _foldAnchorTop = position.Y;
-            _foldAnchorPasses = FoldAnchorPasses;
-            return;
-        }
+        _foldAnchorData = data;
+        _foldAnchorTop = top;
+        _foldAnchorPasses = passes;
     }
 
     /**
@@ -997,17 +1041,14 @@ public sealed partial class ChatView : UserControl
         {
             if (_sticky || _draggingThumb || _restoringAnchor || _foldAnchorData is not { } data)
                 return;
-            for (var index = 0; index < MessageList.ItemCount; index++)
-            {
-                if (!ReferenceEquals(MessageList.Items[index], data))
-                    continue;
-                // 位置已经对得上就不算一次配额消耗(这一趟只是面板在重估, 视口没被挪走)。
-                if (IsFoldAnchorInPlace(scroll, index))
-                    return;
-                _foldAnchorPasses--;
-                RestoreAnchor(scroll, index, _foldAnchorTop, keepFoldAnchor: true);
+            var index = FindItemIndex(MessageList, data);
+            if (index < 0)
                 return;
-            }
+            // 位置已经对得上就不算一次配额消耗(这一趟只是面板在重估, 视口没被挪走)。
+            if (IsFoldAnchorInPlace(MessageList, scroll, index, _foldAnchorTop))
+                return;
+            _foldAnchorPasses--;
+            RestoreAnchor(scroll, index, _foldAnchorTop, keepFoldAnchor: true);
         }, DispatcherPriority.Loaded);
     }
 
@@ -1018,19 +1059,126 @@ public sealed partial class ChatView : UserControl
      * 于是"位置对得上"会被误判 —— 实测展开一条 4163 字符的思维链, 容器被回收、
      * 该条根本不在视口里, 这里却报告"在位", 还原因此一次都不出手。
      */
-    private bool IsFoldAnchorInPlace(ScrollViewer scroll, int index)
-        => MessageList.ContainerFromIndex(index) is { Bounds.Height: > 0 } item
-            && ReferenceEquals(MessageList.ContainerFromIndex(index), CurrentContainerOf(index))
+    private static bool IsFoldAnchorInPlace(ListBox list, ScrollViewer scroll, int index, double anchorTop)
+        => list.ContainerFromIndex(index) is { Bounds.Height: > 0 } item
+            && ReferenceEquals(list.ContainerFromIndex(index), CurrentContainerOf(list, index))
             && item.TranslatePoint(default, scroll) is { } position
-            && Math.Abs(position.Y - _foldAnchorTop) <= AnchorTolerance;
+            && Math.Abs(position.Y - anchorTop) <= AnchorTolerance;
 
     /** 列表当前真挂着的那个容器(视觉树里找, 不信任 ContainerFromIndex 的缓存)。 */
-    private ListBoxItem? CurrentContainerOf(int index)
+    private static ListBoxItem? CurrentContainerOf(ListBox list, int index)
     {
-        foreach (var item in MessageList.GetVisualDescendants().OfType<ListBoxItem>())
-            if (MessageList.IndexFromContainer(item) == index)
+        foreach (var item in list.GetVisualDescendants().OfType<ListBoxItem>())
+            if (list.IndexFromContainer(item) == index)
                 return item;
         return null;
+    }
+
+    private static (object? Data, double Top, int Passes) CaptureFoldAnchor(ListBox list, object? source)
+    {
+        if (list.Scroll is not ScrollViewer scroll || MessageContainerOf(source)?.DataContext is not { } data)
+            return default;
+        for (var index = 0; index < list.ItemCount; index++)
+        {
+            if (!ReferenceEquals(list.Items[index], data)
+                || list.ContainerFromIndex(index) is not { Bounds.Height: > 0 } item
+                || item.TranslatePoint(default, scroll) is not { } position)
+                continue;
+            return (data, position.Y, FoldAnchorPasses);
+        }
+        return default;
+    }
+
+    private static int FindItemIndex(ListBox list, object data)
+    {
+        for (var index = 0; index < list.ItemCount; index++)
+            if (ReferenceEquals(list.Items[index], data))
+                return index;
+        return -1;
+    }
+
+    private void OnSubagentScrollInput(object? sender, RoutedEventArgs e)
+    {
+        if (IsScrollGesture(e) || e is PointerEventArgs pointer
+            && IsScrollBarInput(pointer.Source as Visual, SubagentMessageList.Scroll as ScrollViewer))
+            _subagentFoldAnchorPasses = 0;
+    }
+
+    private void OnSubagentFoldClick(object? sender, RoutedEventArgs e)
+    {
+        if (e.Source is not Visual source
+            || source.FindAncestorOfType<Button>(includeSelf: true) is not { } button
+            || button.DataContext is not MessageViewModel { IsFoldable: true })
+            return;
+        BeginSubagentFoldAnchor(button);
+    }
+
+    private void BeginSubagentFoldAnchor(object source)
+    {
+        _subagentFoldAnchorPasses = 0;
+        var (data, top, passes) = CaptureFoldAnchor(SubagentMessageList, source);
+        if (passes == 0)
+            return;
+        _subagentFoldAnchorData = data;
+        _subagentFoldAnchorTop = top;
+        _subagentFoldAnchorPasses = passes;
+    }
+
+    private void OnSubagentScrollChanged(object? sender, ScrollChangedEventArgs e)
+    {
+        if (e.Source is not ScrollViewer scroll || !ReferenceEquals(scroll, SubagentMessageList.Scroll))
+            return;
+        if (_subagentFoldAnchorPasses > 0 && !_draggingThumb && !_subagentRestoringAnchor)
+            QueueSubagentFoldRestore(scroll);
+        ReleaseSubagentFoldSlack(scroll);
+    }
+
+    private void QueueSubagentFoldRestore(ScrollViewer scroll)
+    {
+        if (_subagentFoldAnchorPasses <= 0)
+            return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_draggingThumb || _subagentRestoringAnchor || _subagentFoldAnchorData is not { } data)
+                return;
+            var index = FindItemIndex(SubagentMessageList, data);
+            if (index < 0)
+                return;
+            if (IsFoldAnchorInPlace(SubagentMessageList, scroll, index, _subagentFoldAnchorTop))
+                return;
+            _subagentFoldAnchorPasses--;
+            RestoreSubagentFoldAnchor(scroll, index, _subagentFoldAnchorTop);
+        }, DispatcherPriority.Loaded);
+    }
+
+    private void RestoreSubagentFoldAnchor(ScrollViewer scroll, int index, double anchorTop)
+    {
+        _subagentRestoringAnchor = true;
+        try
+        {
+            _subagentFoldSlack = RestoreFoldAnchorItem(
+                SubagentMessageList, scroll, index, anchorTop, keepFoldAnchor: true, _subagentFoldSlack);
+        }
+        finally
+        {
+            _subagentRestoringAnchor = false;
+        }
+    }
+
+    private void ReleaseSubagentFoldSlack(ScrollViewer scroll)
+        => _subagentFoldSlack = ReleaseFoldSlack(
+            SubagentMessageList, scroll, _subagentFoldSlack,
+            _subagentFoldAnchorPasses > 0 || _subagentRestoringAnchor);
+
+    private void DropSubagentFoldSlack()
+        => _subagentFoldSlack = DropFoldSlack(SubagentMessageList, _subagentFoldSlack);
+
+    private void ResetSubagentFoldState()
+    {
+        _subagentFoldAnchorData = null;
+        _subagentFoldAnchorPasses = 0;
+        _subagentRestoringAnchor = false;
+        DropSubagentFoldSlack();
     }
 
     /**
@@ -1064,7 +1212,7 @@ public sealed partial class ChatView : UserControl
         return item;
     }
 
-    private ListBoxItem? MessageContainerOf(object? source)
+    private static ListBoxItem? MessageContainerOf(object? source)
     {
         for (var visual = source as Visual; visual is not null; visual = visual.GetVisualParent())
         {

@@ -568,11 +568,13 @@
 
         <Border Grid.Row="0" Height="1" VerticalAlignment="Bottom" Background="{DynamicResource Brush.Border.Subtle}" />
 
-        <ListBox Grid.Row="1" Classes="MessageList" ItemsSource="{Binding Subagents.Viewing.Messages}"
+        <ListBox Grid.Row="1" Name="SubagentMessageList" Classes="MessageList"
+                 AutoScrollToSelectedItem="False"
+                 ItemsSource="{Binding Subagents.Viewing.Messages}"
                  ItemTemplate="{StaticResource Template.TranscriptMessage}">
           <ListBox.ItemsPanel>
             <ItemsPanelTemplate>
-              <VirtualizingStackPanel  />
+              <views:ChatTranscriptPanel CacheLength="2" />
             </ItemsPanelTemplate>
           </ListBox.ItemsPanel>
         </ListBox>

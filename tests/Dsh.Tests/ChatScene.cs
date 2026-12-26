@@ -26,11 +26,15 @@ internal sealed class ChatScene : IAsyncDisposable
 
     public MainViewModel ViewModel { get; }
 
+    public GuiTestEnvironment Environment => _environment;
+
     public Window Window { get; }
 
     public ChatView Chat { get; }
 
     public ListBox List => Chat.FindControl<ListBox>("MessageList")!;
+
+    public ListBox SubagentList => Chat.FindControl<ListBox>("SubagentMessageList")!;
 
     public ScrollViewer Scroll => Assert.IsType<ScrollViewer>(List.Scroll);
 
@@ -61,6 +65,25 @@ internal sealed class ChatScene : IAsyncDisposable
             Window.UpdateLayout();
             Dispatcher.UIThread.RunJobs();
         }
+    }
+
+    /** 连 Loaded/Input/Background 队列一起泵: 折叠锚点投递在 Loaded 优先级上。 */
+    public void PumpAll(int passes = 1)
+    {
+        for (var pass = 0; pass < passes; pass++)
+        {
+            RunAll();
+            Window.UpdateLayout();
+            RunAll();
+        }
+    }
+
+    private static void RunAll()
+    {
+        Dispatcher.UIThread.RunJobs(DispatcherPriority.Loaded);
+        Dispatcher.UIThread.RunJobs();
+        Dispatcher.UIThread.RunJobs(DispatcherPriority.Input);
+        Dispatcher.UIThread.RunJobs(DispatcherPriority.Background);
     }
 
     public void Render()
