@@ -229,6 +229,7 @@ public static class SessionEventTypes
     public const string WorkingDirectoryChange = "working-directory/change";
     /** 回退: 只追加的事件, 表面上把 TargetSeq 之后的内容收掉(见 SessionRevertPayload)。 */
     public const string SessionRevert = SessionRevertPayload.EventType;
+    public const string ImageOffload = "image/offload";
 
     /** 带可检索正文的事件(全文索引只收这三类): 其余事件(尤其流式 chunk)不必解进索引。 */
     public static bool IsSearchableText(string type)
@@ -238,6 +239,13 @@ public static class SessionEventTypes
     {
         UserMessage, DeveloperMessage, SystemMessage, AssistantMessage, ToolResult, SessionRevertPayload.EventType,
     };
+}
+
+public sealed record ImageOffloadTarget(long Seq, IReadOnlyList<int> ImageIndexes);
+
+public sealed record ImageOffloadPayload(IReadOnlyList<ImageOffloadTarget> Targets) : SessionEventPayload
+{
+    public override string Type => SessionEventTypes.ImageOffload;
 }
 
 /** Producer markers carried by system messages, available to every client renderer. */

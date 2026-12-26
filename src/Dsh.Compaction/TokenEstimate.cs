@@ -76,6 +76,9 @@ public static class TokenEstimate
                 case ToolCallBlock call:
                     tokens += CountText(call.Name) + CountText(call.Arguments) + BlockOverhead;
                     break;
+                case ImageBlock { Offloaded: true } image:
+                    tokens += CountText(OffloadedImages.OmittedText(image.Attachment)) + BlockOverhead;
+                    break;
                 case ToolResultBlock result:
                     tokens += EstimateContent(result.Content) + BlockOverhead;
                     break;
@@ -101,6 +104,7 @@ public static class TokenEstimate
                 ReasoningBlock reasoning => reasoning.Text.Length,
                 ToolCallBlock call => (long)call.Name.Length + call.Arguments.Length,
                 ToolResultBlock result => EstimateContentChars(result.Content),
+                ImageBlock { Offloaded: true } image => OffloadedImages.OmittedText(image.Attachment).Length,
                 ImageBlock image => image.Attachment.Bytes,
                 _ => 0,
             };

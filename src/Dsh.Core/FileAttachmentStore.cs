@@ -69,6 +69,14 @@ public sealed class FileAttachmentStore : Service, IAttachmentStore
         return true;
     }
 
+    public string? TryResolveReadPath(string attachmentId)
+    {
+        if (attachmentId.Length != 64 || !attachmentId.All(Uri.IsHexDigit))
+            return null;
+        var path = PathFor(attachmentId.ToLowerInvariant());
+        return File.Exists(path) ? path : null;
+    }
+
     private string PathFor(string id) => Path.Combine(_root, id[..2], id);
 
     private static string ResolveRoot(Context ctx)

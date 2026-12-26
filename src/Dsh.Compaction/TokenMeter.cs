@@ -208,7 +208,7 @@ public sealed class TokenMeter : Service, IDisposable
             var sessionEvent = session.EventAt(seq)
                 ?? throw new InvalidOperationException(
                     $"token meter: surface seq {seq} could not be read back from the session log");
-            var message = Surface.DeriveEventMessage(sessionEvent);
+            var message = session.DeriveEventMessage(sessionEvent);
             var tokens = message is null ? 0 : TokenEstimate.EstimateMessage(message);
             state.Surface.Add(new TokenSurfaceNode(seq, tokens, tokens));
         }
@@ -254,7 +254,8 @@ public sealed class TokenMeter : Service, IDisposable
     {
         for (var seq = anchorSeq + 1; seq < session.Seq; seq += 1)
         {
-            if (session.EventAt(seq)?.SurfaceOp is SurfaceOp.Replace)
+            if (session.EventAt(seq) is { } nextEvent
+                && (nextEvent.SurfaceOp is SurfaceOp.Replace || nextEvent.Type == SessionEventTypes.ImageOffload))
                 return true;
         }
         return false;
@@ -273,6 +274,21 @@ public sealed class TokenMeter : Service, IDisposable
         {
             case SessionEventTypes.RequestHeader:
                 nextHeader = RequestHeader.Canonicalize(((RequestHeaderPayload)sessionEvent.Data).Header);
+                break;
+            case SessionEventTypes.ImageOffload:
+                if (sessionEvent.Data is ImageOffloadPayload offload)
+                {
+                    foreach (var target in offload.Targets)
+                    {
+                        var idx = state.Surface.FindIndex(node => node.Seq == target.Seq);
+                        if (idx < 0 || session.EventAt(target.Seq) is not { } sourceEvent)
+                            continue;
+                        var derived = session.DeriveEventMessage(sourceEvent);
+                        var updatedTokens = derived is null ? 0 : TokenEstimate.EstimateMessage(derived);
+                        state.Surface[idx] = new TokenSurfaceNode(target.Seq, updatedTokens, updatedTokens);
+                    }
+                    nextAnchor = null;
+                }
                 break;
             case SessionEventTypes.StepStart:
                 if (state.StepStart is not null)
