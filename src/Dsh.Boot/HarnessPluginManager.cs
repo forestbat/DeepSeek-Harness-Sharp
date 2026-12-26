@@ -146,6 +146,48 @@ public sealed class HarnessPluginManager : IDisposable
     }
 
     public string Describe(string package)
+        => DescribeState(package, _settings.Plugins.GetValueOrDefault(package));
+
+    /** Returns safe metadata for installed and configured plugins without exposing plugin configuration parameters. */
+    public IReadOnlyList<InstalledPluginMetadata> GetInstalledPlugins(bool includePaths = true)
+    {
+        var packages = _host.Catalog.PackageNames
+            .Concat(_installedDirectories.Keys)
+            .Concat(_settings.Plugins.Keys)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(name => name, StringComparer.Ordinal);
+        return [.. packages.Select(package => BuildPluginMetadata(package, _settings.Plugins.GetValueOrDefault(package), includePaths))];
+    }
+
+    private InstalledPluginMetadata BuildPluginMetadata(string package, PluginSetting? setting, bool includePaths)
+    {
+        var descriptor = Descriptor(package);
+        var form = descriptor?.Form ?? _sandbox?.Form(package);
+        var artifactPath = _artifactPaths.GetValueOrDefault(package);
+        var installDirectory = _installedDirectories.GetValueOrDefault(package);
+        var installed = IsInstalledPackage(package, descriptor, artifactPath, installDirectory);
+        var status = installed ? DescribeState(package, setting, includeActivationError: false) : "not-installed";
+        return new InstalledPluginMetadata(
+            Package: package,
+            Name: null,
+            Installed: installed,
+            Enabled: installed && (setting?.Enabled ?? true),
+            Status: status,
+            Form: installed ? FormatPluginForm(form) : null,
+            Entry: installed ? descriptor?.Entry : null,
+            ArtifactPath: artifactPath,
+            InstallDirectory: installDirectory,
+            ManifestPath: installed && includePaths ? ResolveManifestPath(artifactPath, installDirectory) : null);
+    }
+
+    private bool IsInstalledPackage(string package, PluginDescriptor? descriptor, string? artifactPath, string? installDirectory)
+        => descriptor is not null
+            || artifactPath is not null
+            || installDirectory is not null
+            || _nativePlugins.ContainsKey(package)
+            || _sandbox?.Form(package) is not null;
+
+    private string DescribeState(string package, PluginSetting? setting, bool includeActivationError = true)
     {
         if (_sandbox?.IsFaulted(package) == true)
             return "faulted [sandbox] (domain stopped; enable explicitly to recover; failed calls are not replayed)";
@@ -157,15 +199,43 @@ public sealed class HarnessPluginManager : IDisposable
             ActivationState.Active => "active",
             ActivationState.Activating => "activating",
             ActivationState.Deactivating => "deactivating (unloading)",
-            ActivationState.Failed => $"failed: {activation.Error}",
+            ActivationState.Failed => includeActivationError ? $"failed: {activation.Error}" : "failed",
             ActivationState.Disposed => "removed",
             ActivationState.Pending => "pending (dependencies missing)",
-            null when _settings.Plugins.GetValueOrDefault(package) is { Enabled: false } => "disabled",
+            null when setting is { Enabled: false } => "disabled",
             _ => "available",
         };
         var descriptor = Descriptor(package);
         var line = descriptor is null ? state : $"{state} [{FormName(descriptor)}]";
         return HasLeakedPackage(package) ? $"{line}, leaked" : line;
+    }
+
+    private static string? FormatPluginForm(PluginForm? form) => form switch
+    {
+        PluginForm.CompiledIn => "compiled-in",
+        PluginForm.ManagedAssembly => "managed-assembly",
+        PluginForm.NativeLibrary => "native-library",
+        _ => null,
+    };
+
+    private static string? ResolveManifestPath(string? artifactPath, string? installDirectory)
+    {
+        if (artifactPath is not null)
+        {
+            var depsPath = Path.ChangeExtension(artifactPath, ".deps.json");
+            if (File.Exists(depsPath))
+                return depsPath;
+        }
+        if (installDirectory is null || !Directory.Exists(installDirectory))
+            return null;
+        string[] candidates = ["dsh.plugin.json", "plugin.json", "manifest.json"];
+        foreach (var file in candidates)
+        {
+            var candidate = Path.Combine(installDirectory, file);
+            if (File.Exists(candidate))
+                return candidate;
+        }
+        return null;
     }
 
     public async Task<string> AddAsync(string packageOrPath,
