@@ -17,13 +17,13 @@ public sealed class SessionCatalog(FleetWorkspace fleet)
     /** 空 cwd 会话的占位分组名。 */
     public const string UnspecifiedWorkspace = "未指定目录";
 
-    public IReadOnlyList<SessionNodeViewModel> Load(string machine = MachineSpec.LocalName)
+    public IReadOnlyList<SessionNodeViewModel> Load(string machine = MachineSpec.LocalName, Func<SessionId, bool>? isFocused = null)
         => [.. (fleet.Find(machine)?.Sessions ?? [])
             .Where(session => session.Kind == HostSessionKinds.Harness)
-            .Select(session => Create(session, machine == MachineSpec.LocalName))
+            .Select(session => Create(session, machine == MachineSpec.LocalName, isFocused?.Invoke(SessionId.Create(session.SessionId)) == true))
             .OrderByDescending(node => node.CreatedAt)];
 
-    private static SessionNodeViewModel Create(RemoteSessionSummary session, bool localMachine)
+    private static SessionNodeViewModel Create(RemoteSessionSummary session, bool localMachine, bool isFocused)
     {
         var path = WorkspacePath(session.ProjectPath, localMachine);
         return new SessionNodeViewModel
@@ -36,6 +36,9 @@ public sealed class SessionCatalog(FleetWorkspace fleet)
             Title = session.Title ?? session.SessionId,
             IsLive = session.Status != HostSessionStatuses.Exited,
             IsRunning = session.Status == HostSessionStatuses.Running,
+            HasUnreadCompletion = session.IsUnread(isFocused),
+            LastCompletionFailed = session.LastCompletionFailed,
+            IsManualUnread = session.ManualUnread,
             RelativeTime = RelativeTimeText.Format(DateTimeOffset.FromUnixTimeMilliseconds(session.LastActivityAt)),
         };
     }

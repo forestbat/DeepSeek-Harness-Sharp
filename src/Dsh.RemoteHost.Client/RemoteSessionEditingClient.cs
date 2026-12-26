@@ -32,4 +32,13 @@ public sealed class RemoteSessionEditingClient : IWorkspaceSessionEditing
 
     public Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(string query, int limit, CancellationToken cancellationToken = default)
         => _rpc.SearchSessionsAsync(new RemoteSessionSearchRequest(query, limit), cancellationToken);
+
+    public Task<RemoteInboxMutationResult> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken = default)
+        => _rpc.EditQueuedMessageAsync(new RemoteInboxEditRequest(sessionId, messageId, text), cancellationToken);
+
+    public Task<RemoteInboxMutationResult> CancelQueuedMessageAsync(string sessionId, string messageId, CancellationToken cancellationToken = default)
+        => _rpc.CancelQueuedMessageAsync(new RemoteInboxCancelRequest(sessionId, messageId), cancellationToken);
+
+    public Task<RemoteSessionSummary> SetSessionReadStateAsync(string sessionId, int? acknowledgeThroughTurn = null, bool? manualUnread = null, CancellationToken cancellationToken = default)
+        => _rpc.SetSessionReadStateAsync(new RemoteSessionReadStateRequest(sessionId, acknowledgeThroughTurn, manualUnread), cancellationToken);
 }

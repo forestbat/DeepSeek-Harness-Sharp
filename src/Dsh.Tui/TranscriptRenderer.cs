@@ -255,20 +255,6 @@ public sealed class TranscriptRenderer
     }
 
     /**
-     * 已排上队(在 inbox 里等着)的用户消息。
-     * 它还不是 user/message 事件, 所以既不能当历史画, 也不能不画 —— 不画的话切走会话再切回来就"消失"了。
-     */
-    public void AppendQueuedUserMessage(UserMessage message)
-    {
-        var text = UserFacingText.StripSystemReminders(string.Concat(message.Content.OfType<TextBlock>().Select(block => block.Text)));
-        if (text.Length == 0)
-            return;
-        var imageNames = message.Content.OfType<ImageBlock>().Select(block => ImageName(block.Attachment)).ToList();
-        var suffix = imageNames.Count == 0 ? "" : $" [图片: {string.Join(", ", imageNames)}]";
-        Append(CurrentLength > 0 ? $"\n⏸ 已排队: {text}{suffix}\n" : $"⏸ 已排队: {text}{suffix}\n");
-    }
-
-    /**
      * 用户消息在全文里的起始偏移, 供 `/timestamp jump` 按消息(而不是按文本内容)定位:
      * 按文本找首个命中会跳到更早引用过同一句话的地方, 首行被折行时也找不到。
      */

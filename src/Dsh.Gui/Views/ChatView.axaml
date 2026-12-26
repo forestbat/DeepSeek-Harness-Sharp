@@ -245,6 +245,26 @@
                 <SelectableTextBlock Text="{Binding Detail}" Classes="Body" IsVisible="{Binding ShowDetail}"
                                      FontFamily="{DynamicResource Font.Mono}" />
 
+                <StackPanel Spacing="6" IsVisible="{Binding IsEditingQueued}">
+                  <TextBox Text="{Binding QueuedEditDraft, Mode=TwoWay}" AcceptsReturn="True" TextWrapping="Wrap" MinWidth="220" />
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <Button Classes="Primary" Padding="10,3" Content="保存"
+                            Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).CommitQueuedEditCommand}"
+                            CommandParameter="{Binding}" />
+                    <Button Classes="Ghost" Padding="10,3" Content="取消"
+                            Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).CancelQueuedEditCommand}"
+                            CommandParameter="{Binding}" />
+                  </StackPanel>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Spacing="4" IsVisible="{Binding CanManageQueued}">
+                  <Button Classes="Chip" Padding="8,2" Content="编辑"
+                          Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).BeginQueuedEditCommand}"
+                          CommandParameter="{Binding}" />
+                  <Button Classes="Chip" Padding="8,2" Content="取消排队"
+                          Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).CancelQueuedMessageCommand}"
+                          CommandParameter="{Binding}" />
+                </StackPanel>
+
                 <StackPanel Orientation="Horizontal" Spacing="4" IsVisible="{Binding ShowActions}">
                   <Button Classes="Icon" Width="26" Height="26" ToolTip.Tip="复制"
                           Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).CopyMessageCommand}"

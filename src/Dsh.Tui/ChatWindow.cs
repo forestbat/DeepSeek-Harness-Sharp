@@ -7,6 +7,7 @@ using Dsh.Ide.History;
 using Dsh.GitInspect;
 using Dsh.Interaction;
 using Dsh.Llm;
+using Dsh.RemoteHost;
 using Dsh.Tui.Services;
 using Dsh.Checkpoints;
 using Dsh.Sdk;
@@ -37,7 +38,13 @@ public sealed partial class ChatWindow : IDisposable
     private readonly Dictionary<int, ITuiPane> _panes = [];
     private readonly List<OverviewItem> _overviewItems = [];
     private readonly List<SubagentNode> _agentItems = [];
+    private readonly Dictionary<string, int> _lastAutoAckedTurn = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _autoAckPending = new(StringComparer.Ordinal);
     private IReadOnlyList<MentionSessionInfo>? _sessionInfos;
+    private IReadOnlyList<RemoteSessionSummary> _sessionSummaries = [];
+    private Dictionary<string, RemoteSessionSummary> _summaryById = new(StringComparer.Ordinal);
+    private int _summaryRefreshing;
+    private int _summaryRefreshPending;
     private IReadOnlyList<MentionPluginInfo>? _pluginInfos;
     private IReadOnlyList<string> _skillCandidates = [];
     private readonly Dictionary<string, IdeHistoryMoment> _ideTimelineMoments = new(StringComparer.Ordinal);
@@ -206,12 +213,168 @@ public sealed partial class ChatWindow : IDisposable
         // 会话持有者(本地运行时或宿主)报"子代理树变了": 清目录缓存并重画列表,
         // 于是别人开的子代理、跑完收尾的子代理都不必等用户按一次键才看得到。
         _sessions.SubagentsChanged += OnSubagentsChanged;
+        _sessions.SummariesChanged += OnSummariesChanged;
+        _ = RefreshSessionSummariesAsync();
     }
 
     private void OnSubagentsChanged()
     {
         _subagents.Invalidate();
         QueueAction(RefreshAgentsIfActive);
+    }
+
+    private void OnSummariesChanged()
+    {
+        InvalidateSessionInfos();
+        _ = RefreshSessionSummariesAsync();
+    }
+
+    internal async Task RefreshSessionSummariesAsync()
+    {
+        if (Interlocked.CompareExchange(ref _summaryRefreshing, 1, 0) != 0)
+        {
+            Interlocked.Exchange(ref _summaryRefreshPending, 1);
+            return;
+        }
+        try
+        {
+            do
+            {
+                Interlocked.Exchange(ref _summaryRefreshPending, 0);
+                var summaries = await _sessions.ListSummariesAsync(_lifetime.Token).ConfigureAwait(false);
+                QueueAction(() => ApplySummariesSnapshot(summaries));
+            }
+            while (Interlocked.Exchange(ref _summaryRefreshPending, 0) != 0);
+        }
+        catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _summaryRefreshing, 0);
+        }
+    }
+
+    private void ApplySummariesSnapshot(IReadOnlyList<RemoteSessionSummary> summaries)
+    {
+        _sessionSummaries = summaries;
+        _summaryById = summaries.ToDictionary(item => item.SessionId, StringComparer.Ordinal);
+        AutoAcknowledgeFocusedIfNeeded();
+        if (_overviewActive)
+            RefreshOverviewItems();
+        Invalidate();
+    }
+
+    private void AutoAcknowledgeFocusedIfNeeded()
+    {
+        if (FocusedPane is not ChatPane focused)
+            return;
+        var sessionId = focused.Agent.Session.Id.Value;
+        var summary = SummaryFor(sessionId);
+        if (summary is null || summary.ManualUnread || summary.CompletedTurn <= summary.ReadTurn)
+            return;
+        if (_lastAutoAckedTurn.TryGetValue(sessionId, out var acked) && acked >= summary.CompletedTurn)
+            return;
+        if (!_autoAckPending.Add(sessionId))
+            return;
+        _ = AcknowledgeTurnAsync(sessionId, summary.CompletedTurn);
+    }
+
+    private async Task AcknowledgeTurnAsync(string sessionId, int completedTurn)
+    {
+        try
+        {
+            _ = await SetReadStateAsync(sessionId, acknowledgeThroughTurn: completedTurn, manualUnread: null).ConfigureAwait(false);
+        }
+        finally
+        {
+            _autoAckPending.Remove(sessionId);
+        }
+    }
+
+    internal void NotifyTurnCompleted(ChatPane pane, bool failed)
+    {
+        var sessionId = pane.Agent.Session.Id.Value;
+        _sessions.RecordLocalCompletion(sessionId, failed);
+        if (ReferenceEquals(pane, FocusedPane))
+        {
+            _ = SetReadStateAsync(sessionId, acknowledgeThroughTurn: int.MaxValue, manualUnread: null);
+            return;
+        }
+        _ = RefreshSessionSummariesAsync();
+    }
+
+    internal void NotifyPaneSessionChanged(ChatPane pane)
+    {
+        if (!ReferenceEquals(pane, FocusedPane))
+            return;
+        AcknowledgeFocusedSession(pane.Agent.Session.Id.Value);
+    }
+
+    internal void NotifyUserMessageSent(ChatPane pane)
+    {
+        var sessionId = pane.Agent.Session.Id.Value;
+        if (SummaryFor(sessionId)?.IsUnread(isFocusedSession: true) == true)
+            _ = SetReadStateAsync(sessionId, acknowledgeThroughTurn: int.MaxValue, manualUnread: false);
+    }
+
+    internal Task<RemoteInboxMutationResult?> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken)
+        => _sessions.EditQueuedMessageAsync(sessionId, messageId, text, cancellationToken);
+
+    internal Task<RemoteInboxMutationResult?> CancelQueuedMessageAsync(string sessionId, string messageId, CancellationToken cancellationToken)
+        => _sessions.CancelQueuedMessageAsync(sessionId, messageId, cancellationToken);
+
+    private void AcknowledgeFocusedSession(string sessionId)
+        => _ = SetReadStateAsync(sessionId, acknowledgeThroughTurn: int.MaxValue, manualUnread: false);
+
+    private async Task<RemoteSessionSummary?> SetReadStateAsync(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread)
+    {
+        try
+        {
+            var updated = await _sessions
+                .SetSessionReadStateAsync(sessionId, acknowledgeThroughTurn, manualUnread, _lifetime.Token)
+                .ConfigureAwait(false);
+            if (updated is not null)
+                QueueAction(() => ApplyUpdatedSummary(updated));
+            else
+                await RefreshSessionSummariesAsync().ConfigureAwait(false);
+            return updated;
+        }
+        catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException
+            or InvalidOperationException or Dsh.Transport.JsonRpcException or StreamJsonRpc.RemoteRpcException)
+        {
+            return null;
+        }
+    }
+
+    private void ApplyUpdatedSummary(RemoteSessionSummary updated)
+    {
+        List<RemoteSessionSummary> next = [.. _sessionSummaries.Where(item => !string.Equals(item.SessionId, updated.SessionId, StringComparison.Ordinal)), updated];
+        _sessionSummaries = next;
+        _summaryById = next.ToDictionary(item => item.SessionId, StringComparer.Ordinal);
+        if (updated.ReadTurn >= updated.CompletedTurn && !updated.ManualUnread)
+            _lastAutoAckedTurn[updated.SessionId] = updated.CompletedTurn;
+        if (_overviewActive)
+            RefreshOverviewItems();
+        Invalidate();
+    }
+
+    private RemoteSessionSummary? SummaryFor(string sessionId, IReadOnlyList<RemoteSessionSummary>? source = null)
+        => source is not null
+            ? source.FirstOrDefault(item => string.Equals(item.SessionId, sessionId, StringComparison.Ordinal))
+            : _summaryById.GetValueOrDefault(sessionId);
+
+    private bool IsSessionFocusedInWindow(string sessionId)
+        => FocusedPane is ChatPane focused && string.Equals(focused.Agent.Session.Id.Value, sessionId, StringComparison.Ordinal);
+
+    internal string UnreadMarker(string sessionId, IReadOnlyList<RemoteSessionSummary>? source = null)
+    {
+        if (SummaryFor(sessionId, source) is not { } summary)
+            return "";
+        var focused = IsSessionFocusedInWindow(sessionId);
+        if (!summary.IsUnread(focused))
+            return "";
+        return summary.IsUnreadFailure(focused) ? "[!] " : "[•] ";
     }
 
     public bool ExitRequested => _exitRequested;
@@ -1047,6 +1210,7 @@ public sealed partial class ChatWindow : IDisposable
         _subagentStartSubscription.Invoke();
         _subagentEndSubscription.Invoke();
         _sessions.SubagentsChanged -= OnSubagentsChanged;
+        _sessions.SummariesChanged -= OnSummariesChanged;
     }
 
     internal void QueueAction(Action action)
@@ -1477,7 +1641,8 @@ public sealed partial class ChatWindow : IDisposable
     [
         new("new", "开始新会话(可带目录)", NewSession),
         new("resume", "恢复历史会话", (pane, text) => ResumeSession(pane, text)),
-        new("session", "列出/恢复/删除会话", ListSessions),
+        new("session", "列出/恢复/标记已读未读/删除会话", ListSessions),
+        new("queue", "查看/编辑/取消排队中的消息", QueueCommand),
         new("detach", "脱离会话, 交给宿主继续跑", DetachSession),
         new("gpu", "选择 GPU / 渲染后端", (pane, text) => { SelectGpu(pane, text); return Task.CompletedTask; },
             [new CommandArgumentSchema("adapter", "select", "GPU 适配器(选择并回车即写入, 重启生效)")]),
@@ -1521,7 +1686,7 @@ public sealed partial class ChatWindow : IDisposable
     internal IReadOnlyList<CommandCandidate> SessionCandidates()
         => [.. CurrentSessions().Select(session => new CommandCandidate(
             session.Id,
-            string.IsNullOrWhiteSpace(session.Title) ? session.Id : session.Title,
+            $"{UnreadMarker(session.Id)}{(string.IsNullOrWhiteSpace(session.Title) ? session.Id : session.Title)}",
             SessionTimestamp(session.CreatedAt)))];
 
     /** 会话创建时间戳(本地时区 + 偏移, 如 `2026-10-13 15:54 +08:00`); 未知(旧日志没有该字段)时返回 null 不显示。 */
@@ -2025,21 +2190,44 @@ public sealed partial class ChatWindow : IDisposable
             await ExecuteSessionDelete(pane, raw);
             return;
         }
+        if (raw.Equals("read", StringComparison.OrdinalIgnoreCase)
+            || raw.StartsWith("read ", StringComparison.OrdinalIgnoreCase))
+        {
+            await ExecuteSessionReadCommand(pane, raw["read".Length..].Trim(), unread: false);
+            return;
+        }
+        if (raw.Equals("unread", StringComparison.OrdinalIgnoreCase)
+            || raw.StartsWith("unread ", StringComparison.OrdinalIgnoreCase))
+        {
+            await ExecuteSessionReadCommand(pane, raw["unread".Length..].Trim(), unread: true);
+            return;
+        }
 
         var sessions = CurrentSessions();
         if (raw.Length == 0)
         {
+            IReadOnlyList<RemoteSessionSummary>? latestSummaries = null;
+            try
+            {
+                latestSummaries = await _sessions.ListSummariesAsync(_lifetime.Token).ConfigureAwait(false);
+                QueueAction(() => ApplySummariesSnapshot(latestSummaries));
+            }
+            catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException)
+            {
+            }
             if (sessions.Count == 0)
             {
-                pane.AppendRaw("  no sessions\n");
+                QueueAction(() => pane.AppendRaw("  no sessions\n"));
                 return;
             }
 
-            pane.AppendRaw(string.Join('\n', sessions.Select(session =>
+            var output = string.Join('\n', sessions.Select(session =>
             {
+                var prefix = UnreadMarker(session.Id, latestSummaries);
                 var label = string.IsNullOrWhiteSpace(session.Title) ? session.Id : $"{session.Id}: {session.Title}";
-                return $"  {label}";
-            })) + "\n");
+                return $"  {prefix}{label}";
+            })) + "\n";
+            QueueAction(() => pane.AppendRaw(output));
             return;
         }
 
@@ -2053,6 +2241,68 @@ public sealed partial class ChatWindow : IDisposable
         }
 
         await ResumeSession(pane, $"/resume {match.Id}");
+    }
+
+    private async Task ExecuteSessionReadCommand(ChatPane pane, string targetId, bool unread)
+    {
+        var sessionId = targetId.Length > 0 ? targetId : pane.Agent.Session.Id.Value;
+        try
+        {
+            await SetReadStateAsync(
+                sessionId,
+                acknowledgeThroughTurn: unread ? null : int.MaxValue,
+                manualUnread: unread).ConfigureAwait(false);
+            var label = unread ? "unread" : "read";
+            QueueAction(() => pane.AppendRaw($"  marked {label}: {sessionId}\n"));
+        }
+        catch (Exception error)
+        {
+            var message = error.Message;
+            QueueAction(() => pane.AppendRaw($"  read state update failed: {message}\n"));
+        }
+    }
+
+    private async Task QueueCommand(ChatPane pane, string text)
+    {
+        var raw = text["/queue".Length..].Trim();
+        var parts = raw.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var subcommand = parts.Length > 0 ? parts[0] : "list";
+        var argument = parts.Length > 1 ? parts[1] : null;
+        if (string.Equals(subcommand, "list", StringComparison.OrdinalIgnoreCase))
+        {
+            ListQueuedMessages(pane);
+            return;
+        }
+        if (string.Equals(subcommand, "edit", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!pane.BeginEditQueuedMessage(argument))
+                pane.AppendRaw("  no matching queued message\n");
+            return;
+        }
+        if (string.Equals(subcommand, "cancel", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!await pane.CancelQueuedMessageAsync(argument, _lifetime.Token).ConfigureAwait(false))
+                QueueAction(() => pane.AppendRaw("  no matching queued message\n"));
+            return;
+        }
+        pane.AppendRaw("  usage: /queue [list | edit [<id>] | cancel [<id>]]\n");
+    }
+
+    private static void ListQueuedMessages(ChatPane pane)
+    {
+        var queued = pane.QueuedMessages;
+        if (queued.Count == 0)
+        {
+            pane.AppendRaw("  no queued messages\n");
+            return;
+        }
+        var lines = queued.Select(message =>
+        {
+            var messageText = string.Join(' ', message.Content.OfType<TextBlock>().Select(block => block.Text)).Trim();
+            var preview = messageText.Length > 0 ? Preview(messageText) : $"[{message.Content.Count} block(s)]";
+            return $"  {message.Id.Value}: {preview}";
+        });
+        pane.AppendRaw(string.Join('\n', lines) + "\n");
     }
 
     private async Task ExecuteSessionDelete(ChatPane pane, string raw)
@@ -2440,8 +2690,11 @@ public sealed partial class ChatWindow : IDisposable
         if (paneId == _focusedPaneId || !_panes.ContainsKey(paneId))
             return;
         _focusedPaneId = paneId;
-        if (_panes[paneId] is ChatPane)
+        if (_panes[paneId] is ChatPane chat)
+        {
             _inputPaneId = paneId;
+            AcknowledgeFocusedSession(chat.Agent.Session.Id.Value);
+        }
         if (_panes[paneId] is ShellPane shell)
         {
             if (shell.LayerPtyId is { Length: > 0 } layer)
@@ -2659,6 +2912,7 @@ public sealed partial class ChatWindow : IDisposable
         _overviewIndex = focusedIndex >= 0 ? focusedIndex : FirstSelectableIndex();
         _overviewActive = true;
         _ = RefreshRemoteTerminalsAsync();
+        _ = RefreshSessionSummariesAsync();
     }
 
     private int FirstSelectableIndex()
@@ -2680,7 +2934,39 @@ public sealed partial class ChatWindow : IDisposable
             case ConsoleKey.Enter:
                 ActivateOverview();
                 return;
+            case ConsoleKey.R:
+                MarkSelectedOverviewReadState(unread: false);
+                return;
+            case ConsoleKey.U:
+                MarkSelectedOverviewReadState(unread: true);
+                return;
         }
+    }
+
+    private void MarkSelectedOverviewReadState(bool unread)
+    {
+        if (ResolveOverviewSessionId(_overviewItems.ElementAtOrDefault(_overviewIndex)) is not { } sessionId)
+            return;
+        _ = SetReadStateAsync(
+            sessionId,
+            acknowledgeThroughTurn: unread ? null : int.MaxValue,
+            manualUnread: unread);
+    }
+
+    private string? ResolveOverviewSessionId(OverviewItem? item)
+    {
+        if (item is null)
+            return null;
+        if (item.Kind == OverviewTargetKind.Session)
+            return item.SessionId;
+        if (item.Kind == OverviewTargetKind.Pane
+            && item.PaneId is { } paneId
+            && _panes.TryGetValue(paneId, out var pane)
+            && pane is ChatPane chat)
+        {
+            return chat.Agent.Session.Id.Value;
+        }
+        return null;
     }
 
     /** 方向键只在可选行(Pty/Pane/Session/RemotePane)之间移动; 纯标题行(None)跳过。 */
@@ -2772,7 +3058,7 @@ public sealed partial class ChatWindow : IDisposable
                 return;
             var agent = agents.FirstOrDefault(candidate => string.Equals(candidate.Id.Value, sessionId, StringComparison.Ordinal));
             var (provider, model) = agent is null ? (string.Empty, string.Empty) : CurrentModel(agent);
-            _overviewItems.Add(new OverviewItem($"  {sessionId} - {provider}/{model}", OverviewTargetKind.Session, null, sessionId));
+            _overviewItems.Add(new OverviewItem($"  {UnreadMarker(sessionId)}{sessionId} - {provider}/{model}", OverviewTargetKind.Session, null, sessionId));
             AddPaneRows(catalog, placedPanes, 4, entry => string.Equals(entry.SessionId, sessionId, StringComparison.Ordinal));
         }
 
@@ -2804,7 +3090,7 @@ public sealed partial class ChatWindow : IDisposable
             // 每个窗格带 SessionId, 加上它上报的输入会话; 属于本进程的会话在下面按本地会话行列出, 不在这里重复。
             foreach (var session in RemoteSessionsOf(pty).Where(session => !agents.Any(agent => string.Equals(agent.Id.Value, session, StringComparison.Ordinal))))
             {
-                _overviewItems.Add(new OverviewItem($"  {session}", OverviewTargetKind.None, null, null, pty.Id));
+                _overviewItems.Add(new OverviewItem($"  {UnreadMarker(session)}{session}", OverviewTargetKind.None, null, null, pty.Id));
                 foreach (var pane in (pty.Panes ?? []).Where(pane => string.Equals(pane.SessionId, session, StringComparison.Ordinal)))
                     AddRemotePaneRow(pane, pty.Id);
             }
@@ -3034,9 +3320,12 @@ public sealed partial class ChatWindow : IDisposable
     private void AddPaneRow(HashSet<int> placed, PaneCatalogEntry entry, int indent)
     {
         var marker = entry.Focused ? "* " : "  ";
+        var unread = _panes.TryGetValue(entry.Id, out var pane) && pane is ChatPane chat
+            ? UnreadMarker(chat.Agent.Session.Id.Value)
+            : "";
         var target = entry.SessionId ?? entry.Title;
         _overviewItems.Add(new OverviewItem(
-            $"{new string(' ', indent)}{marker}pane {entry.Id} - {target}",
+            $"{new string(' ', indent)}{marker}{unread}pane {entry.Id} - {target}",
             OverviewTargetKind.Pane,
             entry.Id,
             null));
@@ -3067,7 +3356,7 @@ public sealed partial class ChatWindow : IDisposable
     {
         var area = OverlayArea(grid);
         var lines = _overviewItems.Select(item => item.Line).ToList();
-        PopupList.Draw(grid, area, "总览 Pty > 会话 > 窗格", lines, _overviewIndex);
+        PopupList.Draw(grid, area, "总览 Pty > 会话 > 窗格 (R 已读 / U 未读)", lines, _overviewIndex);
     }
 
     private void DrawAgentList(CellGrid grid)
