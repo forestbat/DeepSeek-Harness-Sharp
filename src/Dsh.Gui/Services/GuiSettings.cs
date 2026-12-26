@@ -77,6 +77,8 @@ public sealed record GuiSettingsSnapshot
 
     public bool SidebarVisible { get; init; } = true;
 
+    public bool SidebarNavigationCollapsed { get; init; }
+
     public double SidebarWidth { get; init; } = 300;
 
     public bool GpuEnabled { get; init; } = true;
@@ -115,6 +117,7 @@ public sealed record GuiSettingsSnapshot
             TraceFilter = Text(parameters, "traceFilter") ?? GuiSettings.TraceAll,
             CloseAction = Text(parameters, "closeAction") ?? GuiSettings.CloseTray,
             SidebarVisible = Flag(parameters, "sidebarVisible") ?? true,
+            SidebarNavigationCollapsed = Flag(parameters, "sidebarNavigationCollapsed") ?? false,
             SidebarWidth = Clamp(Number(parameters, "sidebarWidth") ?? 300, 200, 480),
             GpuEnabled = Flag(gpu, "enabled") ?? true,
             GpuBackend = Text(gpu, "backend") ?? "auto",
@@ -142,6 +145,7 @@ public sealed record GuiSettingsSnapshot
         ["traceFilter"] = TraceFilter,
         ["closeAction"] = CloseAction,
         ["sidebarVisible"] = SidebarVisible,
+        ["sidebarNavigationCollapsed"] = SidebarNavigationCollapsed,
         ["sidebarWidth"] = SidebarWidth,
         ["gpu"] = new Dictionary<string, object?>(StringComparer.Ordinal)
         {

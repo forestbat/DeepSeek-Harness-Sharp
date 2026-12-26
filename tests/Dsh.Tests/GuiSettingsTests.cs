@@ -53,6 +53,7 @@ public sealed class GuiSettingsTests : IDisposable
             WindowX = -12,
             WindowMaximized = true,
             SidebarVisible = false,
+            SidebarNavigationCollapsed = true,
             DashboardLayout = GuiSettings.LayoutDetails,
             RecentSessionCount = 7,
         });
@@ -72,6 +73,7 @@ public sealed class GuiSettingsTests : IDisposable
         Assert.Equal(-12, reloaded.WindowX);
         Assert.True(reloaded.WindowMaximized);
         Assert.False(reloaded.SidebarVisible);
+        Assert.True(reloaded.SidebarNavigationCollapsed);
     }
 
     [Fact]

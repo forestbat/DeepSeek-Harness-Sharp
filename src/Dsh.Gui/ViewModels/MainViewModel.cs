@@ -172,6 +172,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _sortMode = snapshot.SortSessions;
         _onlyWithSessions = snapshot.ShowOnlyWithSessions;
         _isSidebarVisible = snapshot.SidebarVisible;
+        _isSidebarNavigationCollapsed = snapshot.SidebarNavigationCollapsed;
         Preferences = new SettingsViewModel(
             _ctx, app.Home, _pluginCoordinator.RunAsync, Gui, _settings,
             async () => (await chat.ClientAsync()).Plugins);
@@ -340,6 +341,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     [ObservableProperty]
     private bool _isSidebarVisible;
+
+    [ObservableProperty]
+    private bool _isSidebarNavigationCollapsed;
 
     [ObservableProperty]
     private string _workspaceView;
@@ -1017,6 +1021,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         IsSidebarVisible = !IsSidebarVisible;
         Gui.Save(Gui.Load() with { SidebarVisible = IsSidebarVisible });
+    }
+
+    [RelayCommand]
+    private void ToggleSidebarNavigation()
+    {
+        IsSidebarNavigationCollapsed = !IsSidebarNavigationCollapsed;
+        Gui.Save(Gui.Load() with { SidebarNavigationCollapsed = IsSidebarNavigationCollapsed });
     }
 
     [RelayCommand]

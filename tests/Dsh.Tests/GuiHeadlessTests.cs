@@ -105,6 +105,40 @@ public sealed class GuiHeadlessTests(ITestOutputHelper output)
             Dispatcher.UIThread.RunJobs();
         });
 
+    /** 折叠设置上方菜单后, 设置入口仍可见, 中间会话区域获得更多高度。 */
+    [Fact]
+    public async Task SidebarNavigationToggle_CollapsesMenuAboveSettings_AndExpandsContentArea() => await HeadlessGui.RunAsync(async () =>
+    {
+        var environment = await GuiTestEnvironment.CreateAsync();
+        await using var environmentScope = environment;
+        var window = new MainWindow(environment.App, await environment.OpenChatAsync());
+        var viewModel = window.ViewModel!;
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        var sidebar = window.GetVisualDescendants().OfType<SidebarView>().Single();
+        var navigation = sidebar.FindControl<StackPanel>("SidebarNavigation")!;
+        var toggle = sidebar.FindControl<Button>("SidebarNavigationToggle")!;
+        var settingsButton = sidebar.FindControl<Button>("SettingsButton")!;
+        var content = sidebar.FindControl<ScrollViewer>("SessionListScroll")!;
+
+        Assert.True(navigation.IsVisible);
+        Assert.True(settingsButton.IsVisible);
+        var expandedContentHeight = content.Bounds.Height;
+
+        toggle.Command!.Execute(null);
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.True(viewModel.IsSidebarNavigationCollapsed);
+        Assert.False(navigation.IsVisible);
+        Assert.True(settingsButton.IsVisible);
+        Assert.True(content.Bounds.Height > expandedContentHeight,
+            $"content area should grow after collapsing navigation: before={expandedContentHeight}, after={content.Bounds.Height}");
+
+        window.Close();
+        Dispatcher.UIThread.RunJobs();
+    });
+
     [Fact]
     public async Task DecisionDialog_RendersAndResolvesApproval() => await HeadlessGui.RunAsync(async () =>
         {

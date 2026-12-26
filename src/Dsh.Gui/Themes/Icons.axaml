@@ -30,6 +30,8 @@
   <StreamGeometry x:Key="Icon.Rename">M4,17 L4,20 L7,20 L19,8 L16,5 Z M14,7 L16,5</StreamGeometry>
   <StreamGeometry x:Key="Icon.Expand">M8,10 L12,14 L16,10</StreamGeometry>
   <StreamGeometry x:Key="Icon.Collapse">M8,13 L12,9 L16,13</StreamGeometry>
+  <StreamGeometry x:Key="Icon.TriangleUp">M6,15 L12,8 L18,15 Z</StreamGeometry>
+  <StreamGeometry x:Key="Icon.TriangleDown">M6,9 L18,9 L12,16 Z</StreamGeometry>
   <StreamGeometry x:Key="Icon.Menu">M4,7 L20,7 M4,12 L20,12 M4,17 L20,17</StreamGeometry>
   <StreamGeometry x:Key="Icon.Dashboard">M4,4 L10.5,4 L10.5,11 L4,11 Z M13.5,4 L20,4 L20,8 L13.5,8 Z M13.5,11 L20,11 L20,20 L13.5,20 Z M4,14 L10.5,14 L10.5,20 L4,20 Z</StreamGeometry>
   <StreamGeometry x:Key="Icon.Bell">M6,16.5 L6,11 A6,6 0 0 1 18,11 L18,16.5 L19.5,18 L4.5,18 Z M10,20.5 L14,20.5</StreamGeometry>
