@@ -1,0 +1,94 @@
+name: 发布 NuGet 包
+
+# 由 release.yml 在 GitHub Release 成功后调用；也可手动触发补发。
+# 手动触发时按当前分支/提交打包，版本号由输入指定（例如 0.5.0）。
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      dry_run:
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '要发布的包版本（例如 0.5.0）'
+        required: true
+        default: '0.5.0'
+        type: string
+      dry_run:
+        description: '只打包校验，不推送到 NuGet.org'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: 打包并推送 NuGet 包
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+
+      - name: 校验版本号
+        id: version
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+            echo "::error::版本号无效: $VERSION"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: 打包 Dsh.* 包
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/artifacts/nuget"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          dotnet pack DeepSeek-Harness-Sharp.slnx -c Release \
+            -p:Version="$VERSION" -p:PackageOutputPath="$OUT" --nologo -v minimal
+          if find "$OUT" -maxdepth 1 -name 'Dsh.Tests.*.nupkg' -print -quit | grep -q .; then
+            echo "::error::测试工程 Dsh.Tests 不应进入 NuGet 包"
+            exit 1
+          fi
+          COUNT="$(find "$OUT" -maxdepth 1 -name 'Dsh.*.nupkg' -printf '%f\n' | wc -l)"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::没有打出任何 Dsh.* 包"
+            exit 1
+          fi
+          echo "共生成 $COUNT 个 Dsh.* NuGet 包"
+          find "$OUT" -maxdepth 1 -name '*.nupkg' -printf '%f\n' | sort
+
+      - name: 推送到 NuGet.org
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NUGET_API_KEY:-}" ]; then
+            echo "::error::缺少仓库 secret NUGET_API_KEY"
+            exit 1
+          fi
+          dotnet nuget push artifacts/nuget/*.nupkg \
+            --source https://api.nuget.org/v3/index.json \
+            --api-key "$NUGET_API_KEY" \
+            --skip-duplicate --no-symbols --timeout 600

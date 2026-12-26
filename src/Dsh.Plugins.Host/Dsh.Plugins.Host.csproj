@@ -8,6 +8,13 @@
     <ProjectReference Include="..\Dsh.Runtime\Dsh.Runtime.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="buildTransitive\Dsh.Plugins.Host.props" Pack="true" PackagePath="buildTransitive/Dsh.Plugins.Host.props" Visible="false" />
+    <None Include="..\..\native\plugin_guard\PluginGuard.props" Pack="true" PackagePath="buildTransitive/guard/" Visible="false" />
+    <None Include="..\..\native\plugin_guard\guard.c" Pack="true" PackagePath="buildTransitive/guard/" Visible="false" />
+    <None Include="..\..\native\plugin_guard\guard.h" Pack="true" PackagePath="buildTransitive/guard/" Visible="false" />
+  </ItemGroup>
+
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>

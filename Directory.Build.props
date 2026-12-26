@@ -8,8 +8,19 @@
       程序集版本(AssemblyVersion)被钉在 ABI 基线 1.0.0.0 不动: 已编译插件是按程序集版本引用 Dsh.Plugins.Abstractions 等契约程序集的,
       让 AssemblyVersion 跟着发布号走, 旧插件解析引用时会直接 FileNotFoundException。
     -->
-    <Version>0.4.1</Version>
+    <Version>0.5.0</Version>
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <Authors>forestbat</Authors>
+    <Company>forestbat</Company>
+    <Product>DeepSeek Harness Sharp</Product>
+    <Description>DeepSeek Harness Sharp $(MSBuildProjectName) module.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/forestbat/DeepSeek-Harness-Sharp</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/forestbat/DeepSeek-Harness-Sharp</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>deepseek;harness;agent;llm;dsh</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <Copyright>Copyright (c) 2026 forestbat</Copyright>
     <!--
       语言版本统一到 C# 15, 目标框架统一 net11.0。
       runtime-async 打开后 async 方法由运行时直接调度, 不再编译成状态机。
@@ -17,4 +28,7 @@
     <LangVersion>15</LangVersion>
     <Features>runtime-async=on</Features>
   </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
 </Project>

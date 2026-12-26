@@ -574,3 +574,12 @@ jobs:
           fi
           gh release view "$TAG" --json tagName,isPrerelease,assets \
             --jq '{tag: .tagName, prerelease: .isPrerelease, assets: [.assets[] | "\(.name) \(.size)"]}'
+
+  nuget:
+    name: 发布 NuGet 包
+    needs: [prepare, gate, release]
+    if: ${{ needs.release.result == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    uses: ./.github/workflows/nuget.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+    secrets: inherit

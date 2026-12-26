@@ -35,7 +35,7 @@
       引擎随插件一起打包: 原生库(turso_sdk_kit)从 NuGet 取, 头文件(turso.h)随本模块提交。
       用户装这个插件包就自带引擎, 不必自己下 turso。
     -->
-    <PackageReference Include="Turso.Data.Native" Version="0.8.3" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
+    <PackageReference Include="Turso.Data.Native" Version="0.8.3" GeneratePathProperty="true" ExcludeAssets="compile;runtime;contentFiles;build;buildTransitive;analyzers" />
     <None Include="$(PkgTurso_Data_Native)/runtimes/$(DshTursoRid)/native/*"
           Link="%(Filename)%(Extension)"
           Visible="false"
