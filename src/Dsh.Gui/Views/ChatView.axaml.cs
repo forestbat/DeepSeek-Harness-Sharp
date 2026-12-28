@@ -466,7 +466,8 @@ public sealed partial class ChatView : UserControl
      */
     private void OnScrollChanged(object? sender, ScrollChangedEventArgs e)
     {
-        if (e.Source is not ScrollViewer scroll || !ReferenceEquals(scroll, MessageList.Scroll))
+        if (e.Source is not ScrollViewer scroll || !ReferenceEquals(scroll, MessageList.Scroll)
+            || ReferenceEquals(_foldSlackOwner, MessageList))
             return;
         // 这一次位移来自用户自己(而不是布局/追加/钳位)且手势真的挪动了视口时, 才允许按落点改判意图。
         var layoutChanged = e.ExtentDelta != default || e.ViewportDelta != default;
@@ -676,6 +677,12 @@ public sealed partial class ChatView : UserControl
     private double _foldSlack;
 
     /**
+     * 正在改折叠留白并强制排版的列表。改 Margin 会让 ScrollViewer 在随之而来的 LayoutUpdated 里同步抛 ScrollChanged,
+     * 而它的旧快照要等处理函数返回后才更新; 所以这次同步重入是自己制造的, OnScrollChanged 直接忽略。
+     */
+    private ListBox? _foldSlackOwner;
+
+    /**
      * 按"某条消息 + 它当时的屏幕位置"还原视口。
      * 折叠用被点那条做锚点: 面板重估会把它甩出几百像素, 按"视口顶部那条"还原对它无效。
      * 位移多大都照样拉回: 面板重估一次能甩出一屏以上(实测追加内容后锚点位移 561px),
@@ -708,7 +715,7 @@ public sealed partial class ChatView : UserControl
      * 被点那条会永久留在区间外(实测: 下标 218, 区间 [225..236]), 用户点开却看不见。
      * 末尾没有行程时 keepFoldAnchor 通过底部留白让出行程, 返回更新后的留白量。
      */
-    private static double RestoreFoldAnchorItem(
+    private double RestoreFoldAnchorItem(
         ListBox list, ScrollViewer scroll, int index, double anchorTop, bool keepFoldAnchor, double slack)
     {
         for (var attempt = 0; attempt < ApproachPasses && list.ContainerFromIndex(index) is not { Bounds.Height: > 0 }; attempt++)
@@ -739,16 +746,12 @@ public sealed partial class ChatView : UserControl
     }
 
     /** 末尾没有行程可滚时让出的一段底部留白: 列表矮一点, 可滚的行程度就多一点。 */
-    private void ReserveFoldSlack(double shortfall)
-        => _foldSlack = ReserveFoldSlack(MessageList, _foldSlack, shortfall);
-
-    private static double ReserveFoldSlack(ListBox list, double slack, double shortfall)
+    private double ReserveFoldSlack(ListBox list, double slack, double shortfall)
     {
         if (shortfall <= AnchorTolerance)
             return slack;
         slack += shortfall;
-        list.Margin = new Thickness(0, 0, 0, slack);
-        list.UpdateLayout();
+        SetFoldSlack(list, new Thickness(0, 0, 0, slack));
         return slack;
     }
 
@@ -757,29 +760,43 @@ public sealed partial class ChatView : UserControl
      * 还在末尾附近就留着, 否则视口被钳一段, 用户刚看见的内容会被往上推。
      */
     private void ReleaseFoldSlack(ScrollViewer scroll)
-        => _foldSlack = ReleaseFoldSlack(MessageList, scroll, _foldSlack, _foldAnchorPasses > 0 || _restoringAnchor);
-
-    private static double ReleaseFoldSlack(ListBox list, ScrollViewer scroll, double slack, bool busy)
     {
-        if (slack <= AnchorTolerance || busy)
-            return slack;
-        var maximumWithoutSlack = Math.Max(0, scroll.Extent.Height - (scroll.Viewport.Height + slack));
-        if (scroll.Offset.Y > maximumWithoutSlack - AnchorTolerance)
-            return slack;
-        return DropFoldSlack(list, slack);
+        if (_foldAnchorPasses > 0 || _restoringAnchor || !IsAwayFromTailWithoutSlack(scroll, _foldSlack))
+            return;
+        DropFoldSlack();
     }
+
+    /** 去掉留白后视口还停在原位(没被钳到新的最大值)吗。 */
+    private static bool IsAwayFromTailWithoutSlack(ScrollViewer scroll, double slack)
+        => slack > AnchorTolerance
+            && scroll.Offset.Y <= Math.Max(0, scroll.Extent.Height - (scroll.Viewport.Height + slack)) - AnchorTolerance;
 
     /** 无条件收回(回到底部/重新落点时用: 那时钳一段正是用户要的)。 */
     private void DropFoldSlack()
-        => _foldSlack = DropFoldSlack(MessageList, _foldSlack);
-
-    private static double DropFoldSlack(ListBox list, double slack)
     {
-        if (slack <= AnchorTolerance)
-            return slack;
-        list.Margin = default;
-        list.UpdateLayout();
-        return 0;
+        if (_foldSlack <= AnchorTolerance)
+            return;
+        _foldSlack = 0;
+        SetFoldSlack(MessageList, default);
+    }
+
+    /**
+     * 改列表的底部留白并立刻排版。留白量必须在改布局之前清零: 排版结束时的 LayoutUpdated 让 ScrollViewer 同步
+     * 再抛一次 ScrollChanged, 那次重入按旧留白判断会再次收回留白, 于是无限递归直到栈溢出。
+     */
+    private void SetFoldSlack(ListBox list, Thickness margin)
+    {
+        var previousOwner = _foldSlackOwner;
+        _foldSlackOwner = list;
+        try
+        {
+            list.Margin = margin;
+            list.UpdateLayout();
+        }
+        finally
+        {
+            _foldSlackOwner = previousOwner;
+        }
     }
 
     /**
@@ -1126,7 +1143,8 @@ public sealed partial class ChatView : UserControl
 
     private void OnSubagentScrollChanged(object? sender, ScrollChangedEventArgs e)
     {
-        if (e.Source is not ScrollViewer scroll || !ReferenceEquals(scroll, SubagentMessageList.Scroll))
+        if (e.Source is not ScrollViewer scroll || !ReferenceEquals(scroll, SubagentMessageList.Scroll)
+            || ReferenceEquals(_foldSlackOwner, SubagentMessageList))
             return;
         if (_subagentFoldAnchorPasses > 0 && !_draggingThumb && !_subagentRestoringAnchor)
             QueueSubagentFoldRestore(scroll);
@@ -1166,12 +1184,20 @@ public sealed partial class ChatView : UserControl
     }
 
     private void ReleaseSubagentFoldSlack(ScrollViewer scroll)
-        => _subagentFoldSlack = ReleaseFoldSlack(
-            SubagentMessageList, scroll, _subagentFoldSlack,
-            _subagentFoldAnchorPasses > 0 || _subagentRestoringAnchor);
+    {
+        if (_subagentFoldAnchorPasses > 0 || _subagentRestoringAnchor
+            || !IsAwayFromTailWithoutSlack(scroll, _subagentFoldSlack))
+            return;
+        DropSubagentFoldSlack();
+    }
 
     private void DropSubagentFoldSlack()
-        => _subagentFoldSlack = DropFoldSlack(SubagentMessageList, _subagentFoldSlack);
+    {
+        if (_subagentFoldSlack <= AnchorTolerance)
+            return;
+        _subagentFoldSlack = 0;
+        SetFoldSlack(SubagentMessageList, default);
+    }
 
     private void ResetSubagentFoldState()
     {
