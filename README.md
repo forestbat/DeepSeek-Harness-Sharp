@@ -127,7 +127,7 @@ plugins:
 从其它进程直接修改插件后，重开 GUI 即可载入磁盘上的版本。
 开启插件沙箱时，原地更新请传入与已安装制品同名的新 DLL 路径。
 
-### 编辑器与 IDE支持
+### 编辑器与 IDE 支持
 
 `@deepseek-ai/dsh-ide` 提供外部编辑器启动、文件/行列定位、diff、历史记录和客户端桥接等功能。
 
@@ -221,10 +221,10 @@ network:
 目前采取 Agent（主会话）-SubAgent 模式进行多 Agent 协作，支持多个 Agent 构成的森林；SubAgent 之间通过共享看板协调，也可接入 A2A 与外部 Agent。
 
 - SubAgent 支持 `spawn` 独立上下文/`fork` 继承当前上下文两种派生方法，支持后台运行、模型选择、工具过滤与委派深度等功能或配置。
-- 工具：`subagent`、`list_subagent_models`、`send_message`（向直系子代或直系父会话发送消息）、`interrupt_agent`、`list_agents`。
-- 持久 Agent 协作：提供 `agent_targets`、`agent_spawn`、`agent_wake`、`agent_suspend`、`agent_message`、`agent_subscribe`，用于本机跨会话、定时唤醒与重启恢复的持久 `AgentId`；配置与离线邮箱存储在 `$DSH_HOME/agents/`（默认 `~/.dsh/agents/`）。
+- 提供工具：`subagent`、`list_subagent_models`、`send_message`（向直系子代或直系父会话发送消息）、`interrupt_agent`、`list_agents`。
+- 持久 Agent 协作：提供 `agent_targets`、`agent_spawn`、`agent_wake`、`agent_suspend`、`agent_message`、`agent_subscribe`。
 - `agent_*` 仅负责本机持久 Agent，跨机执行走 `machine_*`，当前会话一次性子代理走 `subagent`。
-- 多方协作房间（`@deepseek-ai/dsh-collab`）：默认关闭。该插件提供多 Agent 与宿主协作所需的房间持久化存储、角色权限矩阵与 `HostShare` Space 授权基础能力，并在 `collab` 工具组提供 `room_create`、`room_list`、`room_add_agent`、`room_member_set`、`room_post`、`room_read` 与本地 `/room` 命令族及 `@agent` 定向唤醒与回写；人类交互界面与远端用户实时接入依赖跨机 Mesh RPC 通道，单独启用本插件暂不提供跨端实时交互入口。
+- 多方协作房间（`@deepseek-ai/dsh-collab`）：默认关闭，可在 `settings.yaml` 中启用。该插件提供多 Agent 与宿主协作所需的房间持久化存储、角色权限矩阵与 `HostShare` Space 授权基础能力，并在 `collab` 工具组提供 `room_create`、`room_list`、`room_add_agent`、`room_member_set`、`room_post`、`room_read` 与本地 `/room` 命令族及 `@agent` 定向唤醒与回写；人类交互界面与远端用户实时接入依赖跨机 Mesh RPC 通道，单独启用本插件暂不提供跨端实时交互入口。
 - 共享看板：`board_post`、`board_read`、`board_claim`、`board_release`。
 - 看板软行锁：按路径和行区间声明编辑意图，以防其他 SubAgent 乱改，`ttl` 到期自动失效。
 - 大规模编排：使用 `workflow`(Dsh.Workflow) 管理持久工作流，或用 `run_code`(Dsh.Ptc) 通过 C# 批量启动子 Agent；代码调用与原生工具可以在同一会话中组合，无需切换模式。`workflow` 中的 `agent()` 同样支持通过 `target`/`backend` 将子任务分派到 Fleet、A2A 或 ACP 目标。
@@ -350,6 +350,64 @@ scripts:
 支持搜索会话内容。
 
 ## 各版本新增功能
+
+<details>
+<summary><b>0.5.0</b> — 对话中工具变更、图片附件与会话状态</summary>
+
+- 对话中途工具集增删时，以 developer 消息向模型做增量通告，历史工具声明按路由能力保留或裁剪；`settings.yaml` 可按模型覆盖 `tool_update`（`addition-only` / `in-history`）。
+- 图片附件上限提升到 32MiB；DeepSeek 图片上传后按文件复用，历史图片超出内联预算时最早的图片会被移出请求，以占位文本说明。
+- 会话保留各自的草稿与附件，排队消息可在原处编辑或取消，GUI/TUI 显示未读/已读状态（已读标记由宿主持久化）。
+- 输入中可用 `@` 提及已安装插件，GUI/TUI 候选一致并插入规范标记；发送时只回填插件元数据（不含密钥），超出上限截断。
+- 供应商配置支持 `requestBody` 覆盖推理请求顶层字段（附 OpenRouter 示例），`models_only: true` 可把该供应商的可选模型限制为显式声明的列表。
+- GUI 侧栏导航可在设置行折叠/展开，状态写入 GUI 设置。
+- 修复 OpenRouter 输出默认 token 上限、OpenRouter 明文推理回放、子代理消息重复投递、子代理记录折叠跳动、分叉 TUI 会话排队重放、`settings_set` 动态 schema 键、工具参数重复 JSON 键以及 LSP Python 解释器选择等问题。
+
+</details>
+
+<details>
+<summary><b>0.4.4</b> — 智能体网络、软件管理与统一执行路由</summary>
+
+- 智能体网络工作台：GUI 新增「智能体网络」页，分 Agents / Rooms / Channels & Triggers 三个标签页，可创建、唤醒、休眠持久化智能体并互发消息，管理协作房间与策略开关、成员角色和房间消息；远端宿主提供跨机 Mesh RPC。
+- 远端宿主在完成 `host.hello` 握手前拒绝所有 RPC 且不推送；启用 HostShare 时 `--listen` 强制要求令牌，受限连接无法新建、启动、恢复、重命名或删除会话，非法或超长路径按无权限拒绝。
+- 统一智能体执行路由：`subagent` 与 `workflow` 的 `agent()` 可按 `target` / `backend` 分派到 Fleet / A2A / ACP 等后端，支持转向（steer）、取消与等待；A2A 远端支持显式 `rpc_url`。
+- 用户态软件管理：内置 AI Agent、开发工具链、终端、编辑器、容器等目录与推荐合集，按平台调用已有包管理器或从官方发布下载安装（校验 SHA-256），提供 `software_*` 工具（状态、规划、诊断、安装、更新、重试，执行走审批）与 GUI「软件」管理页；新建会话时可一键补齐缺失 Agent，工具/MCP 缺依赖时给出安装提示。
+- 新增结构化多文件 `apply_patch` 工具，支持 Add / Update / Move / Delete File，写入前按写入根校验权限，部分失败逐文件报告。
+- `glob` / `grep` 因权限或黑名单跳过路径时给出「不完整结果」提示，不再静默漏项。
+- 每轮默认注入最新时间与客户端上下文提醒，可在 `settings.yaml` 的 `latest_reminder.enabled` 关闭。
+- 沙箱与写入根保护 linked worktree 的 git 目录：非 Windows 只读沙箱可读共享 git 目录，可写沙箱只能改动本 worktree 的元数据路径。
+- 修复 dsh-gui 启动崩溃、工作区亲和、跨块选区漏选、宿主断开后忙碌位不复位，以及 Windows 上 LSP 可执行文件按 PATHEXT 解析等问题。
+
+</details>
+
+<details>
+<summary><b>0.4.3</b> — 持久 Agent、外部渠道与协作房间</summary>
+
+- 持久 Agent：`AgentId` 与单次会话解耦，跨会话和重启保持身份；支持挂起/唤醒、离线收件箱（有配额与过期清理）、定时与事件唤醒；`agent_*` 工具归入按需披露分组 `agent_coordination`，外部来源的消息在审批边界上受限，配置与离线邮箱位于 `$DSH_HOME/agents/`。
+- DeepSeek 适配改用 Anthropic Messages 协议：支持思考强度、安全拒绝（保留用量，撤回被拒或失败步骤的草稿气泡）与异常工具参数自动重试，请求附带客户端平台/版本与插件包清单等标识。
+- 外部渠道与自动化触发插件 `@deepseek-ai/dsh-channels`：支持 GitHub、Slack、Discord、飞书/Lark、钉钉与企业微信，webhook 签名/加解密校验与监听准入，`channel_*`、`trigger_*` 工具及 `/channel` 命令，触发器可按通配规则响应外部和运行时事件。
+- 多 Agent 协作房间插件 `@deepseek-ai/dsh-collab`（默认关闭）：房间持久化存储、Owner / Approver / Collaborator / Observer 角色矩阵与 HostShare Space 判权，`room_*` 工具与本地 `/room` 命令、`@agent` 定向唤醒与回写。
+- LSP 工具：常驻语言服务器副本数由 `max_live_workspaces` / `max_live_sessions` 限额淘汰，支持 serverStatus 就绪信号，诊断可批量查询多文件或目录并分页；工具坐标统一为 1-based，引用查询把「零引用」与「坐标没落在符号上」分开报错；修复多语言族在真实仓库上的深递归与加载期空结果。
+- 会话搜索支持索引增量刷新与冷会话检索，命中上限可在 `@deepseek-ai/dsh-session-query` 配置；数据库后端在启动时自动把 jsonl 会话同步进库，切到 database 后端不再缺旧会话。
+- GUI 将 MCP 服务器与插件配置面板迁入插件市场，移除独立的插件与 MCP 设置页；远端会话的 `@` 补全改用所在机器的文件与会话；上下文注入行默认折叠。
+- 多机连接支持 Windows 远端，超时统一由 `fleet.timeout_seconds` 控制；机器花名册只保留稳定名称。
+- 修复会话级 provider 未按 `sessionId` 解析、远程工具缺账号令牌、会话切换落点错位、不可滚动会话回不到最新等问题。
+
+</details>
+
+<details>
+<summary><b>0.4.2</b> — 宿主共享、多看板与纯客户端 TUI</summary>
+
+- TUI 改为纯客户端：会话与终端由宿主持有，TUI 只负责界面与输入，不再单独启动守护进程，`dsharp tui list` / `attach` 由宿主解析。
+- TUI 与 GUI 的会话记录按屏翻页，滚到两端时按需补齐一屏；远端会话历史分块取回，长会话打开与翻页更快。
+- 宿主共享（HostShare）：默认关闭，`dsharp host share` 提供 status / enable / disable / space-create / spaces / invite / join / peers / revoke / revoke-all，机器页可凭邀请令牌加入空间；受限连接不能执行仅宿主可做的操作。
+- Fleet 的 `machine_*` 工具可读取、驱动和进入远端会话：新增 `machine_session_read`、`machine_pending`、`machine_respond`、`machine_interrupt`、`machine_cli`，`machine_send_message` 支持等待秒数，`local` / `self` 指向本会话。
+- 看板支持显式 `board_id` 团队共享：多个独立根会话可加入同一团队看板，带参与者名册与权限隔离，并发发帖与读取不丢通知；`board_post` / `board_read` / `board_claim` / `board_release` 均支持 `board_id`。
+- LSP 工具改由独立 MCP 端点提供（默认 `http://127.0.0.1:7801/mcp`，在 `settings.yaml` 的 `mcp` 段登记），默认返回紧凑大纲、`verbose` 才给完整节点树，并预热语言服务器；Windows 上创建 SSH 机器支持从 WSL 发行版下拉选择。
+- MA2A 只保留本地运行时控制面（`ma2a_describe`、`ma2a_command`），远端文件、终端与执行统一由 Fleet + RemoteHost 提供。
+- 新增可选的后量子混合加密与双签名包 `Dsh.Transport.Pqc`，按需引用，默认传输不依赖它。
+- 修复排队消息丢失、子代理结果重复投递、宿主重启后子代理树消失（现恢复子树与推送，子代理视图可折叠）、插件热重载替换依赖 DLL 仍加载旧版本、Windows 上会话目录删除与插件卸载的瞬时失败等问题。
+
+</details>
 
 <details>
 <summary><b>0.4.1</b> — 多语言 LSP 工具族与持久化后端</summary>
