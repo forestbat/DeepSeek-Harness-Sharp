@@ -89,10 +89,12 @@ public sealed class ChatPane : ITuiPane
     /**
      * 折行行与视觉行里的源偏移都相对它: 前面多了一页(或裁掉一页)只改基址,
      * 已折好的行一条都不必改 —— 逐行加 delta 就是把"每补一页"变成"每次都要遍历全部已折行"。
+     * 用 long 而不是 int: 有界窗口一路裁前缀会让基址变成很大的负数, 用 int 记相对偏移会在
+     * 合成行(排队消息, 起点是 int.MaxValue)上溢出, 视觉行不再按源偏移有序, 二分定位随之错位。
      */
-    private int _sourceBase;
+    private long _sourceBase;
     /** 视觉行记的折行下标(FlatStart)相对它: 折行行插入/裁掉时只改基址, 下标不必逐条重算。 */
-    private int _flatBase;
+    private long _flatBase;
     private readonly List<(int Start, int End, bool Collapsed, int Scroll)> _foldSnapshot = [];
     /** 已被回退事件收掉的日志区间(闭区间): 这些事件还在日志里, 但不再属于会话。 */
     private readonly List<(long From, long To)> _reverted = [];
@@ -360,7 +362,7 @@ public sealed class ChatPane : ITuiPane
                 high = middle;
         }
         StickToBottom = false;
-        ScrollOffset = low == 0 ? 0 : FlatIndex(rows[low - 1]);
+        ScrollOffset = low == 0 ? 0 : FlatIndexToRow(FlatIndex(rows[low - 1]));
         return true;
     }
 
@@ -1257,22 +1259,24 @@ public sealed class ChatPane : ITuiPane
     }
 
     /**
-     * 视口没被窗口覆盖时补那一端的一页; 补不动了返回 null。
+     * 视口没被窗口覆盖时补那一端的一页; 返回是否真的补了一页(补不动了为 false)。
      *
-     * 返回非 null 表示"折行表变了, 调用方要重折再画"。先补末尾: 用户往下看时缺的是下面;
-     * 后面没有历史了再往前补, 这样"窗口只有一帧"与"刚跳到某条消息"都不会在屏幕上留白。
-     * 补的是**一屏左右的事件**而不是"一条用户消息的整段": 一段可能是巨型回合, 按段补会把一次绘制变成几十秒。
+     * 先补末尾: 用户往下看时缺的是下面; 后面没有历史了再往前补, 这样"窗口只有一帧"与"刚跳到某条消息"
+     * 都不会在屏幕上留白。补的是**一屏左右的事件**而不是"一条用户消息的整段": 一段可能是巨型回合,
+     * 按段补会把一次绘制变成几十秒。
+     *
+     * 返回"补过了"而不是折行表本身: 补页过程中重放事件可能让折行缓存失效(例如队列消息变化),
+     * 调用方不能拿一份已经过期的行表继续画。
      */
-    private List<WrapRow>? FillViewportOnce(ConsoleRect rect)
+    private bool FillViewportOnce(ConsoleRect rect)
     {
         if (_wrapRows is not { } rows || rect.Height <= 0)
-            return null;
+            return false;
         var top = Math.Clamp(ScrollOffset, 0, Math.Max(0, rows.Count - 1));
         if (top + rect.Height <= rows.Count)
-            return null;
-        // 缺的是**下面**还是**上面**, 必须按视口的位置分开判: 往前补的行落在视口上方, 一点也补不到
-        // 视口下面的空白里。两者混着来就会原地打转 —— 尾部窗口只有一行时, 每轮都往前补, 判据始终成立,
-        // 于是一次按键把整份日志从尾读到 #0。
+            return false;
+        // 缺的是下面还是上面, 按视口位置分开判: 往前补的行落在视口上方, 补不到下面的空白里;
+        // 两者混着来就会原地打转(尾部只有一行时每轮都往前补, 一路补到 #0)。
         // 补页会把跟随关掉(用户主动往上翻就是这个意思), 但这里是**绘制期**在补: 视口本来就贴在末尾,
         // 补进来的旧内容在它上面, 末尾还是末尾 —— 跟随必须留着, 否则补两轮之后就开始把视口往上锚,
         // 判据永远不成立, 一路补到 #0(一次 Home/End 读完整份日志)。
@@ -1280,18 +1284,18 @@ public sealed class ChatPane : ITuiPane
         if (HasNewerHistory && LoadNewerPage())
         {
             StickToBottom |= following;
-            return _wrapRows;
+            return true;
         }
         // 视口不在窗口顶部就说明缺的只是下面; 后面已经没有历史时, 到此为止。
         if (top > 0)
-            return null;
+            return false;
         // 视口贴在窗口顶部、整屏还没被填满: 往前补, 直到这一屏有内容。
         if (HasOlderHistory && LoadOlderPage())
         {
             StickToBottom |= following;
-            return _wrapRows;
+            return true;
         }
-        return null;
+        return false;
     }
 
     /**
@@ -1310,23 +1314,21 @@ public sealed class ChatPane : ITuiPane
         var top = Math.Clamp(ScrollOffset, 0, rows.Count - 1);
         var bottom = Math.Clamp(top + _viewportRows, 0, rows.Count - 1);
         // 视口上方/下方各留一屏: 往回翻一屏、以及"往下翻正是往下看"都不必再读。
-        TrimPrefixUpTo(top - _viewportRows);
-        TrimSuffixAfter(bottom + _viewportRows);
+        // 裁切绝不许动视口里的行: 上边只裁到视口顶行之前, 下边只从视口底行之后开始裁。
+        TrimPrefixUpTo(top - _viewportRows, top);
+        TrimSuffixAfter(bottom + _viewportRows, Math.Min(rows.Count, top + _viewportRows));
         _maxScrollOffset = Math.Max(0, _wrapRows.Count - _viewportRows);
         _wrapCacheVersion = Renderer.Version;
     }
 
-    /** 裁掉 `keepRow` 之前的正文; 刚补进来的那一页(用户还没翻到)不裁。 */
-    private void TrimPrefixUpTo(int keepRow)
+    /** 裁掉 `keepRow` 之前的正文; `maxDroppedRows` 是视口顶行之前的视觉行数上限(视口里的行一行都不能裁)。 */
+    private void TrimPrefixUpTo(int keepRow, int maxDroppedRows)
     {
-        if (keepRow <= 0 || SourceOffsetAt(keepRow) is not { } offset)
+        if (keepRow <= 0 || maxDroppedRows <= 0 || SourceOffsetAt(keepRow) is not { } offset)
             return;
-        if (RowStartBoundary(offset, forward: true) is not { } boundary)
+        if (ChoosePrefixCut(offset, maxDroppedRows) is not { } cut)
             return;
-        var visualIndex = VisualIndexOf(boundary);
-        var droppedRows = visualIndex is { } index ? FlatIndex(_visualRows[index]) : 0;
-        if (droppedRows <= 0)
-            return;
+        var (boundary, visualIndex, droppedRows) = cut;
         // 折行进度记的是**逻辑行**: 裁掉的视觉行数不等于裁掉的逻辑行数(一行可能折成好几行),
         // 拿视觉行去减会把它算成一个越界的行号, 下一次增量折行就从那里取行并直接抛异常。
         var linesBefore = Renderer.LineCount;
@@ -1335,7 +1337,7 @@ public sealed class ChatPane : ITuiPane
         _sourceBase -= boundary;
         _flatBase -= droppedRows;
         _wrapRows!.RemoveRange(0, droppedRows);
-        _visualRows.RemoveRange(0, visualIndex!.Value);
+        _visualRows.RemoveRange(0, visualIndex);
         SnapshotFolds(Renderer.Folds);
         if (Renderer.LineCount > 0)
             _replayFrom = Renderer.SeqAt(0);
@@ -1356,21 +1358,16 @@ public sealed class ChatPane : ITuiPane
         }
     }
 
-    /** 裁掉 `keepRow` 之后的正文。 */
-    private void TrimSuffixAfter(int keepRow)
+    /** 裁掉 `keepRow` 之后的正文; 只从 `minFlatIndex`(视口底行之后的第一个视觉行)及其后才能开始裁。 */
+    private void TrimSuffixAfter(int keepRow, int minFlatIndex)
     {
         if (_wrapRows is not { } rows || keepRow <= 0 || keepRow >= rows.Count)
             return;
         if (SourceOffsetAt(keepRow) is not { } offset)
             return;
-        // 往后裁: 边界挪到卡片之前, 卡片要么整张留下、要么整张裁掉。
-        if (RowStartBoundary(offset, forward: false) is not { } boundary)
+        if (ChooseSuffixCut(offset, minFlatIndex) is not { } cut)
             return;
-        if (VisualIndexOf(boundary) is not { } visualIndex || visualIndex <= 0)
-            return;
-        var flatIndex = FlatIndex(_visualRows[visualIndex]);
-        if (flatIndex <= 0 || flatIndex >= rows.Count)
-            return;
+        var (boundary, visualIndex, flatIndex) = cut;
         var droppedSeq = Renderer.SeqAt(boundary);
         var droppedRows = rows.Count - flatIndex;
         var linesBefore = Renderer.LineCount;
@@ -1386,28 +1383,75 @@ public sealed class ChatPane : ITuiPane
     }
 
     /**
-     * 裁切边界: 行首, 且不落在任何折叠卡片内部 —— 卡片要么整张留着, 要么整张裁掉。
+     * 前缀裁切候选: 边界必须落在行首, 且不切进折叠卡片(卡片要么整张留着, 要么整张裁掉)。
      *
-     * 只按行切会把一张工具卡片/代码折叠切成两半(屏幕上一头有折叠头没内容, 另一头有内容没头)。
-     * forward=false 表示"裁掉这一行之前的"(向前挪是安全的); forward=true 表示"裁掉这一行之后的"
-     * (只能往后挪, 否则会把屏幕上还看得到的卡片裁掉)。
+     * 只能裁掉 `maxDroppedRows` 行以内 —— 视口里还看得见的行一行都不能少, 否则视口会突然跳到别处。
+     * 卡片跨过上限时先试"整张丢"(边界在卡片之后), 越界就改"整张留"(边界在卡片之前); 都越界就不裁。
      */
-    private int? RowStartBoundary(int offset, bool forward)
+    private (int Boundary, int VisualIndex, int DroppedRows)? ChoosePrefixCut(int offset, int maxDroppedRows)
     {
         var index = LineIndexOf(offset);
         if (index <= 0)
-            return index == 0 ? 0 : null;
-        var line = Renderer.LineCount > index - 1 ? Renderer.LineAt(index - 1) : default;
+            return null;
+        if (Renderer.LineCount <= index - 1)
+            return null;
+        var line = Renderer.LineAt(index - 1);
         if (line.Start <= 0)
             return null;
+        var fold = FoldCovering(line.Start);
+        if (fold is null)
+            return AcceptPrefixCut(line.Start, maxDroppedRows);
+        return AcceptPrefixCut(fold.End, maxDroppedRows) ?? AcceptPrefixCut(fold.Start, maxDroppedRows);
+    }
+
+    private (int Boundary, int VisualIndex, int DroppedRows)? AcceptPrefixCut(int boundary, int maxDroppedRows)
+    {
+        if (boundary <= 0 || VisualIndexOf(boundary) is not { } visualIndex || visualIndex <= 0)
+            return null;
+        var droppedRows = FlatIndex(_visualRows[visualIndex]);
+        return droppedRows > 0 && droppedRows <= maxDroppedRows ? (boundary, visualIndex, FlatIndexToRow(droppedRows)) : null;
+    }
+
+    /**
+     * 后缀裁切候选: 边界必须落在行首, 且不切进折叠卡片; 视口底行之后的第一个视觉行是下限,
+     * 低于它的边界会把屏幕上看得到的行一并裁掉 —— 那就宁可这一侧不裁。
+     * 卡片跨过下限时优先"整张丢"(裁到卡片头), 不行再"整张留"(裁到卡片尾之后)。
+     */
+    private (int Boundary, int VisualIndex, int FlatIndex)? ChooseSuffixCut(int offset, int minFlatIndex)
+    {
+        var index = LineIndexOf(offset);
+        if (index <= 0)
+            return null;
+        if (Renderer.LineCount <= index - 1)
+            return null;
+        var line = Renderer.LineAt(index - 1);
+        if (line.Start <= 0)
+            return null;
+        var fold = FoldCovering(line.Start);
+        if (fold is null)
+            return AcceptSuffixCut(line.Start, minFlatIndex);
+        return AcceptSuffixCut(fold.Start, minFlatIndex) ?? AcceptSuffixCut(fold.End, minFlatIndex);
+    }
+
+    private (int Boundary, int VisualIndex, int FlatIndex)? AcceptSuffixCut(int boundary, int minFlatIndex)
+    {
+        if (boundary <= 0 || VisualIndexOf(boundary) is not { } visualIndex || visualIndex <= 0)
+            return null;
+        var flatIndex = FlatIndex(_visualRows[visualIndex]);
+        if (flatIndex < minFlatIndex || flatIndex >= _wrapRows!.Count)
+            return null;
+        return (boundary, visualIndex, FlatIndexToRow(flatIndex));
+    }
+
+    /** 覆盖这段正文(行首)的折叠卡片: 裁切边界在卡片内部时只能按卡片两头取。 */
+    private TranscriptFold? FoldCovering(int textPosition)
+    {
         foreach (var fold in Renderer.Folds)
         {
-            if (fold.Start >= line.Start || fold.End <= line.Start)
-                continue;
-            var boundary = forward ? fold.End : fold.Start;
-            return boundary > 0 ? boundary : null;
+            if (fold.Start < textPosition && textPosition < fold.End)
+                return fold;
         }
-        return line.Start;
+        return null;
     }
     /** 起点不早于 offset 的第一条视觉行; 没有就返回 null(说明 offset 已在末尾之后)。 */
     private int? VisualIndexOf(int offset)
@@ -1552,8 +1596,10 @@ public sealed class ChatPane : ITuiPane
         foreach (var row in _visualRows)
         {
             var offset = VisualStart(row);
-            if (Renderer.SeqAt(offset) >= seq)
-                return offset;
+            if (offset is < 0 or > int.MaxValue)
+                continue;
+            if (Renderer.SeqAt((int)offset) >= seq)
+                return (int)offset;
         }
         return null;
     }
@@ -2040,13 +2086,15 @@ public sealed class ChatPane : ITuiPane
         var wrapped = _wrapRows!;
         // 视口里露出来的每一行都必须真的渲染过: 窗口只有一帧(重切过的日志尾巴)、刚跳进历史、
         // 或者某一段完全不产字时, 屏幕上都会缺一块。缺哪边就补哪边, 补到"视口被覆盖"或"那一端没有历史"为止。
-        while (FillViewportOnce(rect) is { } refreshed)
+        while (FillViewportOnce(rect))
         {
             transcriptVersion = Renderer.Version;
-            RebuildWrapCache(rect.Width);
+            // 补页重放的事件可能改了队列消息(合成行), 折行缓存会被作废: 不能直接复用失效前的行表。
+            if (_wrapRows is null || _wrapCacheWidth != rect.Width || _wrapCacheVersion != transcriptVersion)
+                RebuildWrapCache(rect.Width);
             _wrapCacheVersion = transcriptVersion;
             _wrapCacheWidth = rect.Width;
-            wrapped = refreshed;
+            wrapped = _wrapRows!;
         }
         if (wrapped.Count == 0)
             wrapped.Add(new WrapRow(0, 0, ""));
@@ -3754,7 +3802,7 @@ public sealed class ChatPane : ITuiPane
                 high = middle - 1;
             }
         }
-        return found < 0 ? null : VisualStart(rows[found]);
+        return found < 0 ? null : VisualStart(rows[found]) is var start and >= 0 and <= int.MaxValue ? (int)start : null;
     }
 
     private TranscriptFold? FindSelectedFold()
@@ -3786,27 +3834,40 @@ public sealed class ChatPane : ITuiPane
     private static string FoldKey(TranscriptFold fold)
         => $"{fold.Start}:{fold.Label}";
 
-    /** 视觉行(值类型): 源偏移 + 它在折行列表里的下标。 */
-    private readonly record struct VisualRow(int SourceStart, int FlatStart);
+    /** 视觉行(值类型): 源偏移 + 它在折行列表里的下标; 用 long 记相对偏移, 基址一路变大也不会溢出。 */
+    private readonly record struct VisualRow(long SourceStart, long FlatStart);
+
+    /** 合成行(排队消息)没有对应的源正文: 排在所有正文行之后, 不参与正文定位与裁剪。 */
+    private const long SyntheticSourceStart = long.MaxValue;
 
     /**
      * 折行行: 文本按 [Start + `_sourceBase`, Start + Length + `_sourceBase`) 从转录正文取一份切片,
      * 只有折叠头/页码这类合成内容才自带字符串。
      * 逐行存 string 会把同一段文字再抄一份 —— 用户往上滚过的页越多, 这份重复越大。
      */
-    private readonly record struct WrapRow(int Start, int Length, string? Literal);
+    private readonly record struct WrapRow(long Start, int Length, string? Literal);
 
     /** 折行行在转录正文里的绝对起点。 */
-    private int RowStart(WrapRow row) => row.Start + _sourceBase;
+    private long RowStart(WrapRow row) => row.Start + _sourceBase;
 
     /** 视觉行的绝对源偏移。 */
-    private int VisualStart(VisualRow row) => row.SourceStart + _sourceBase;
+    private long VisualStart(VisualRow row) => row.SourceStart + _sourceBase;
 
     /** 视觉行指向的折行在 `_wrapRows` 里的下标。 */
-    private int FlatIndex(VisualRow row) => row.FlatStart + _flatBase;
+    private long FlatIndex(VisualRow row) => row.FlatStart + _flatBase;
+
+    /** 折行下标夹回 int 范围: 下标要当下标用, 越界只可能来自损坏的记账, 夹取后仍落在表内。 */
+    private int FlatIndexToRow(long flatIndex) => (int)Math.Clamp(flatIndex, 0, int.MaxValue);
 
     private ReadOnlySpan<char> RowSpan(WrapRow row)
-        => row.Literal is { } literal ? literal.AsSpan() : Renderer.TextSpan(RowStart(row), row.Length);
+    {
+        if (row.Literal is { } literal)
+            return literal.AsSpan();
+        var start = RowStart(row);
+        return start is < 0 or > int.MaxValue
+            ? ReadOnlySpan<char>.Empty
+            : Renderer.TextSpan((int)start, row.Length);
+    }
 
     private void RebuildWrapCache(int width)
     {
@@ -3842,7 +3903,8 @@ public sealed class ChatPane : ITuiPane
         var flatIndex = rowIndex < rows.Count ? FlatIndex(rows[rowIndex]) : wrapped.Count;
         if (rowIndex < rows.Count)
             rows.RemoveRange(rowIndex, rows.Count - rowIndex);
-        wrapped.RemoveRange(flatIndex, wrapped.Count - flatIndex);
+        var cut = (int)Math.Clamp(flatIndex, 0, wrapped.Count);
+        wrapped.RemoveRange(cut, wrapped.Count - cut);
         WrapInto(Renderer, folds, width, fromLine, lineCount + 1);
         AppendQueuedWrapRows(width);
         _wrapProcessedLine = lineCount;
@@ -3851,29 +3913,38 @@ public sealed class ChatPane : ITuiPane
     /**
      * 排队消息作为尾部合成行画在转录末尾: 不写进 Renderer 正文, 因此流式事件追加内容时
      * 无需清空再重建整段排队文本, 画面也不会在 chunk 之间闪动/丢失。
+     *
+     * 只有窗口停在会话末尾时才画: 翻到历史里时窗口末尾不是"现在", 那里重放出来的 splice 是当年的队列,
+     * 画在转录末尾会顶住视口, 新补进来的正文全落在它上面, 屏幕看着就是卡住不动。
      */
     private void AppendQueuedWrapRows(int width)
     {
+        if (_blockTo < Session.Seq)
+            return;
         foreach (var message in _queuedNextTurn.Concat(_queuedNextStep))
         {
             var line = QueuedLineOf(message);
             if (line.Length > 0)
-                // 合成行不对应正文偏移: 用最大偏移标记, 正文增量重排时它总被当成"从末尾起需要重建"的部分。
-                AddLiteralRow(int.MaxValue, line, width);
+                // 合成行不对应正文偏移: 用哨兵偏移标记, 正文增量重排时它总被当成"从末尾起需要重建"的部分。
+                AddLiteralRow(SyntheticSourceStart, line, width);
         }
     }
 
+    /**
+     * 队列里一条消息的一行提示: 压成单行并截到预览长度。
+     * 排队提示只说明"这条在排队", 正文会在被取走后的 user/message 里完整出现; 原文是多行报告时逐行铺开会把转录末尾撑成几百行。
+     */
     private static string QueuedLineOf(UserMessage message)
     {
-        var text = UserFacingText.StripSystemReminders(string.Concat(message.Content.OfType<TextBlock>().Select(block => block.Text)));
+        var text = QueuedTextOf(message);
         var images = message.Content.OfType<ImageBlock>()
             .Select(block => string.IsNullOrWhiteSpace(block.Attachment.Name) ? "image" : block.Attachment.Name)
             .ToList();
         if (text.Length == 0 && images.Count == 0)
             return "";
         var suffix = images.Count == 0 ? "" : $" [图片: {string.Join(", ", images)}]";
-        var body = text.Length == 0 ? suffix.TrimStart() : $"{text}{suffix}";
-        return $"⏸ 已排队: {body}";
+        var body = text.Length == 0 ? suffix.TrimStart() : suffix.Length == 0 ? text : $"{text}{suffix}";
+        return $"⏸ 已排队: {TranscriptRenderer.Preview(body, TranscriptRenderer.SystemMessageFoldChars)}";
     }
 
     /**
@@ -4059,7 +4130,7 @@ public sealed class ChatPane : ITuiPane
         return map;
     }
 
-    private int LowerBoundRow(List<VisualRow> rows, int sourceStart)
+    private int LowerBoundRow(List<VisualRow> rows, long sourceStart)
     {
         var low = 0;
         var high = rows.Count;
@@ -4105,8 +4176,8 @@ public sealed class ChatPane : ITuiPane
             _wrapRows.Add(new WrapRow(sourceStart - _sourceBase, 0, null));
     }
 
-    /** 合成内容的视觉行(折叠头/页码): 它不来自转录正文, 只能自己带字符串。 */
-    private void AddLiteralRow(int sourceStart, string content, int width)
+    /** 合成内容的视觉行(折叠头/页码/排队消息): 它不来自转录正文, 只能自己带字符串。 */
+    private void AddLiteralRow(long sourceStart, string content, int width)
     {
         _visualRows.Add(new VisualRow(sourceStart - _sourceBase, _wrapRows!.Count - _flatBase));
         var pieces = new List<string>();
