@@ -522,6 +522,7 @@ function createSettingsService(): any {
 function createSessionFacade(id: string): any {
   const session: any = emptyObject();
   session.id = id;
+  let cachedSurface: any = undefined;
   session.eventAt = (seq: any): any => {
     const result = hostCommand("sessions.eventAt", { id: id, seq: seq });
     return result.event === null ? undefined : result.event;
@@ -562,6 +563,25 @@ function createSessionFacade(id: string): any {
   Object.defineProperty(session, "cwd", {
     get: () => session.header ? session.header.cwd : session.workingDirectory,
     enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(session, "surface", {
+    get: () => {
+      if (cachedSurface === undefined) {
+        try {
+          const result = hostCommand("sessions.get", { id: id });
+          if (result.session) {
+            cachedSurface = result.session.surface;
+          }
+        } catch (_) {
+        }
+      }
+      return cachedSurface;
+    },
+    set: (value: any) => {
+      cachedSurface = value;
+    },
+    enumerable: true,
     configurable: true,
   });
   return session;
