@@ -33,7 +33,20 @@ namespace Dsh.Safety;
                     throw new RuntimeException("PLUGIN_REGISTRATION_LIMIT", "The plugin exceeded the tool count limit.");
                 var tools = pluginContext.Get<ToolRuntime>(ToolRuntime.ServiceName)
                     ?? throw new InvalidOperationException("The tools service is required to register plugin tools.");
-                var registration = tools.RegisterForPlugin(package, CreateDefinition(definition, schema, execute));
+                IDisposable registration;
+                if (string.IsNullOrWhiteSpace(definition.AgentId))
+                {
+                    registration = tools.RegisterForPlugin(package, CreateDefinition(definition, schema, execute));
+                }
+                else
+                {
+                    var agents = pluginContext.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
+                        ?? throw new InvalidOperationException("The agents service is required to register a scoped plugin tool.");
+                    var agent = agents.Get(SessionId.Create(definition.AgentId))
+                        ?? agents.GetByAgent(AgentId.Create(definition.AgentId))
+                        ?? throw new InvalidOperationException($"agent \"{definition.AgentId}\" was not found");
+                    registration = tools.Register(CreateDefinition(definition, schema, execute), agent.ScopeKey);
+                }
                 var handle = checked(++_nextHandle);
                 var lease = new ToolLease(this, handle, registration);
                 _registrations.Add(handle, lease);

@@ -194,6 +194,7 @@ internal sealed class PluginSandboxConnection : IAsyncDisposable
             {
                 OutputSchema = request.OutputSchema,
                 TimeoutMs = request.TimeoutMs,
+                AgentId = request.AgentId,
             };
             var lease = binding.Host.RegisterTool(definition,
                 (arguments, execution, signal) => InvokeAsync(binding, request.ToolId, arguments, execution, signal));

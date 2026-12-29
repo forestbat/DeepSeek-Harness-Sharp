@@ -371,6 +371,10 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             timeoutMs = milliseconds;
         var hasRender = root.TryGetProperty("hasRender", out var renderProperty)
             && renderProperty.ValueKind == JsonValueKind.True;
+        var agentId = root.TryGetProperty("agentId", out var agentProperty)
+            && agentProperty.ValueKind == JsonValueKind.String
+                ? agentProperty.GetString()
+                : null;
         var handle = Interlocked.Increment(ref _nextTool);
         var lease = _host.RegisterTool(new PluginToolDefinition(
             name,
@@ -380,6 +384,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         {
             OutputSchema = outputSchema,
             TimeoutMs = timeoutMs,
+            AgentId = agentId,
             Render = hasRender ? (arguments, value) => RenderTool(name, arguments, value) : null,
         });
         lock (_sync)

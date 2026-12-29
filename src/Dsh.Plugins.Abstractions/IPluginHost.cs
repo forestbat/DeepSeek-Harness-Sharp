@@ -26,6 +26,7 @@ public sealed record PluginToolDefinition(
 {
     public JsonElement? OutputSchema { get; init; }
     public long? TimeoutMs { get; init; }
+    public string? AgentId { get; init; }
 
     /** Returns a JSON array of content blocks for published tool output, or null to use the default text render. */
     public Func<JsonElement, JsonElement, string?>? Render { get; init; }

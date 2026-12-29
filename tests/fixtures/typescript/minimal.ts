@@ -15,6 +15,7 @@ export default definePlugin({
   let lastAgentCreated = "none";
   let scopedRestriction: any = null;
   let scopedGuard: any = null;
+  let scopedTool: any = null;
   ctx.on("tools/change", () => {
     eventCount++;
   });
@@ -232,6 +233,44 @@ export default definePlugin({
         text: String(inbox.nextTurn.length) + "|" + String(inbox.nextStep.length)
           + "|" + String(inbox.hasPending) + "|" + String(agent.session.id),
       };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-scope-tool",
+    description: "Register a tool through an agent-scoped context",
+    input: { hint: "<agent-id>" },
+    handler: (invocation: any) => {
+      const id = String(invocation && invocation.rawInput ? invocation.rawInput : "").trim();
+      const agent = ctx.agents.get(id);
+      if (!agent) {
+        return { kind: "error", text: "agent missing" };
+      }
+      scopedTool = agent.ctx.tools.register(defineTool({
+        name: "ts_scoped",
+        description: "Agent-scoped TypeScript tool",
+        parameters: { text: { type: "string", required: true } },
+        output: {
+          schema: {
+            type: "object",
+            additionalProperties: false,
+            properties: { text: { type: "string" } },
+          },
+          render: (_args: any, value: any) => [{ type: "text", text: value.text }],
+        },
+        execute: (args: any) => ({ text: "scoped:" + args.text }),
+      }));
+      return { kind: "success", text: "registered" };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-scope-tool-clear",
+    description: "Remove the agent-scoped tool",
+    handler: () => {
+      if (scopedTool) {
+        scopedTool();
+        scopedTool = null;
+      }
+      return { kind: "success", text: "cleared" };
     },
   });
   ctx.commands.register({

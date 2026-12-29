@@ -893,14 +893,17 @@ function createContext(scopeAgentId?: string | null): PluginContext {
   const context: any = {
     tools: {
       register(definition: ToolDefinition): () => void {
-        const registered = HostBridge.registerTool(JSON.stringify({
-          name: definition.name,
-          description: definition.description,
-          parameters: definition.parameters,
-          outputSchema: definition.outputSchema,
-          timeoutMs: definition.timeoutMs,
-          hasRender: typeof definition.render === "function",
-        }));
+        const payload: any = emptyObject();
+        payload.name = definition.name;
+        payload.description = definition.description;
+        payload.parameters = definition.parameters;
+        payload.outputSchema = definition.outputSchema;
+        payload.timeoutMs = definition.timeoutMs;
+        payload.hasRender = typeof definition.render === "function";
+        if (scopeId !== null) {
+          payload.agentId = scopeId;
+        }
+        const registered = HostBridge.registerTool(JSON.stringify(payload));
         const parsed = JSON.parse(registered);
         if (!parsed.ok) {
           throw new Error(parsed.error || "tool registration failed");

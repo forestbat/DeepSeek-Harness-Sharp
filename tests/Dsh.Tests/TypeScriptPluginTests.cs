@@ -196,6 +196,29 @@ public sealed class TypeScriptPluginTests
             Assert.Contains("blocked by scoped guard",
                 string.Concat(guardedByScope.Content.OfType<TextBlock>().Select(block => block.Text)));
             Assert.Equal("cleared", await RunCommand("/ts-scope-guard-clear"));
+            Assert.Equal("registered", await RunCommand($"/ts-scope-tool {id.Value}"));
+            Assert.Null(tools.Get("ts_scoped"));
+            var scopedToolResult = await tools.Execute(new ToolExecutionInput
+            {
+                Name = "ts_scoped",
+                Arguments = JsonSerializer.SerializeToElement(new { text = "hi" }),
+                Agent = agent,
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = TestContext.Current.CancellationToken,
+            });
+            Assert.False(scopedToolResult.IsError,
+                string.Concat(scopedToolResult.Content.OfType<TextBlock>().Select(block => block.Text)));
+            Assert.Equal("scoped:hi",
+                string.Concat(scopedToolResult.Content.OfType<TextBlock>().Select(block => block.Text)));
+            var unscopedToolResult = await tools.Execute(new ToolExecutionInput
+            {
+                Name = "ts_scoped",
+                Arguments = JsonSerializer.SerializeToElement(new { text = "hi" }),
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = TestContext.Current.CancellationToken,
+            });
+            Assert.True(unscopedToolResult.IsError);
+            Assert.Equal("cleared", await RunCommand("/ts-scope-tool-clear"));
             Assert.Equal($"0|1|true|{id.Value}", await RunCommand($"/ts-agent-inject {id.Value}"));
             Assert.Contains(agent.Inbox.NextStep,
                 message => MessageText.Flatten(message.Content).Contains("from-ts", StringComparison.Ordinal));

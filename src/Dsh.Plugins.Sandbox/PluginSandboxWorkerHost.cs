@@ -37,7 +37,7 @@ internal sealed class PluginSandboxWorkerHost(PluginSandboxWorker.Session sessio
         if (id <= 0)
             throw new InvalidOperationException("Worker tool identifiers exhausted.");
         Add(id, definition.Name, definition.Description, definition.Parameters, definition.Execute,
-            definition.OutputSchema, definition.TimeoutMs);
+            definition.OutputSchema, definition.TimeoutMs, definition.AgentId);
         return new Registration(this, id);
     }
 
@@ -56,13 +56,13 @@ internal sealed class PluginSandboxWorkerHost(PluginSandboxWorker.Session sessio
 
     private void Add(int id, string name, string description, JsonElement parameters,
         Func<JsonElement, CancellationToken, ValueTask<JsonElement>> execute,
-        JsonElement? outputSchema = null, long? timeoutMs = null)
+        JsonElement? outputSchema = null, long? timeoutMs = null, string? agentId = null)
     {
         ArgumentNullException.ThrowIfNull(execute);
         if (parameters.ValueKind != JsonValueKind.Object)
             throw new InvalidOperationException("Plugin tool parameters must be a JSON object.");
         var schema = parameters.Clone();
-        var request = new PluginSandboxToolRequest(package, id, name, description, schema, outputSchema, timeoutMs);
+        var request = new PluginSandboxToolRequest(package, id, name, description, schema, outputSchema, timeoutMs, agentId);
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_stopped, this);
