@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Dsh.Plugins.Abstractions\Dsh.Plugins.Abstractions.csproj" />
+    <ProjectReference Include="..\Dsh.Plugins.Host\Dsh.Plugins.Host.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\sdk\typescript\dsh-plugin.ts" LogicalName="Dsh.TsSdk.dsh-plugin.ts" />
+    <EmbeddedResource Include="..\..\sdk\typescript\compat\*.ts" LogicalName="Dsh.TsSdk.compat.%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>
