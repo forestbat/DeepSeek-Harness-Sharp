@@ -161,6 +161,16 @@ public sealed class LlmRuntime : Service
         return WithSessionModelInfo(info, provider, model, sessionId);
     }
 
+    /** 该 provider 的连接信息: 先认会话级绑定; 没有登记适配器或适配器不提供连接时返回 null。 */
+    public LlmProviderConnection? ConnectionOf(string provider, string? sessionId = null)
+    {
+        if (string.IsNullOrWhiteSpace(provider))
+            return null;
+        if (sessionId is not null && TrySessionAdapter(sessionId, provider, out var scoped))
+            return scoped.Adapter.Connection;
+        return _adapters.TryGetValue(provider, out var registration) ? registration.Adapter.Connection : null;
+    }
+
     /**
      * 上下文窗口: 先取目录(models.dev 快照/adapter 声明), 目录没有这个模型时问端点自己。
      * 自动压缩用它算触发阈值; 都拿不到才返回 null, 由调用方决定怎么降级。

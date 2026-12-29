@@ -85,6 +85,11 @@ public sealed class DeepSeekAdapter : LlmAdapter
 
     public override ResolvedRetryPolicy ProviderRetryPolicy => _config.Options().RetryPolicy;
 
+    public override LlmProviderConnection? Connection => new(
+        ProviderTypes.DeepSeek,
+        _config.Options().BaseUrl,
+        cancellationToken => _config.ResolveCredential(_config.Options(), cancellationToken));
+
     public override IReadOnlyList<LlmModelInfo> ListModels()
     {
         var connection = _config.Options();

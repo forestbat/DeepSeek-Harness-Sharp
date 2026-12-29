@@ -30,6 +30,8 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
 
     private readonly string _providerId;
     private readonly string _baseUrl;
+    private readonly string _apiKey;
+    private readonly System.Text.Json.Nodes.JsonObject? _requestBody;
     private readonly IReadOnlyList<ProviderModelSpec> _models;
     private readonly ModelsDevReasoningSource _modelsDev;
     private readonly IModelReasoningSource _metadata;
@@ -60,6 +62,8 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
 
         _providerId = providerId;
         _baseUrl = baseUrl.TrimEnd('/');
+        _apiKey = apiKey;
+        _requestBody = requestBody;
         _effortsCache = reasoningEfforts ?? new ReasoningEffortsCache(null);
         ProviderInfo = new LlmProviderInfo(providerId, "OpenAI-Compatible");
         _models = models ?? [];
@@ -71,7 +75,7 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
         {
             Endpoint = new Uri(baseUrl),
         };
-        var openRouter = IsOpenRouterEndpoint(baseUrl);
+        var openRouter = Endpoint.IsOpenRouter(baseUrl);
         var routing = openRouter ? OpenRouterProviderRouting.FromRequestBody(requestBody) : null;
         var transportClient = httpClient ?? CreateClient(httpMessageHandler, requestBody, useResponses, openRouter);
         options.Transport = new HttpClientPipelineTransport(transportClient);
@@ -91,11 +95,6 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
         }
     }
 
-    private static bool IsOpenRouterEndpoint(string baseUrl)
-        => Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
-            && (uri.Host.Equals("openrouter.ai", StringComparison.OrdinalIgnoreCase)
-                || uri.Host.EndsWith(".openrouter.ai", StringComparison.OrdinalIgnoreCase));
-
     private static HttpClient CreateClient(
         HttpMessageHandler? handler,
         System.Text.Json.Nodes.JsonObject? requestBody,
@@ -113,6 +112,13 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
     public override LlmProviderInfo ProviderInfo { get; }
 
     public override ResolvedRetryPolicy ProviderRetryPolicy { get; } = ResolvedRetryPolicy.Resolve(null, "openai-compatible");
+
+    public override LlmProviderConnection? Connection => new(
+        ProviderTypes.OpenAiCompatible,
+        _baseUrl,
+        _ => Task.FromResult(new LlmCredential(_apiKey, LlmCredentialScheme.Bearer)),
+        _useResponses ? ProviderApiStyles.Responses : ProviderApiStyles.ChatCompletions,
+        _requestBody);
 
     /**
      * 可列出的模型 = settings 声明/models.dev 目录(带显示名与模态) ∪ 端点 /models 自报的(只有 id)。
