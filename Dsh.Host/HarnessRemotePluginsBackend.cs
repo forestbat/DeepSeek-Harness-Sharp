@@ -20,7 +20,7 @@ internal sealed class HarnessRemotePluginsBackend(HarnessApp app, HarnessPluginM
                 installed && (setting?.Enabled ?? true),
                 permissions.Read, permissions.Write, permissions.Network,
                 setting?.Execution switch { PluginExecution.Host => "host", PluginExecution.Sandbox => "sandbox", _ => null },
-                installed);
+                installed, item?.Form);
         })]);
     }
 

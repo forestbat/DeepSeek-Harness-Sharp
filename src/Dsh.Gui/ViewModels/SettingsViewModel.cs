@@ -1207,10 +1207,11 @@ public sealed partial class SettingsViewModel : ObservableObject
                     index++;
                 var row = index < Plugins.Count && Plugins[index].Package == plugin.Package ? Plugins[index] : null;
                 if (row is null || row.Description != plugin.Description || row.Enabled != plugin.Enabled
-                    || row.CanRead != plugin.ReadAllowed || row.CanWrite != plugin.WriteAllowed || row.CanNetwork != plugin.NetworkAllowed)
+                    || row.CanRead != plugin.ReadAllowed || row.CanWrite != plugin.WriteAllowed
+                    || row.CanNetwork != plugin.NetworkAllowed || row.Form != plugin.Form)
                     row = new PluginRowViewModel(plugin.Package, plugin.Description, plugin.Enabled,
                         new PluginPermissions { Read = plugin.ReadAllowed, Write = plugin.WriteAllowed, Network = plugin.NetworkAllowed },
-                        SetPluginPermission);
+                        SetPluginPermission, plugin.Form);
                 rows.Add(row);
             }
             CollectionSync.Sync(Plugins, rows);
@@ -1289,11 +1290,16 @@ public sealed partial class PluginRowViewModel(
     string description,
     bool enabled,
     PluginPermissions permissions,
-    Action<string, PluginPermission, bool> setPermission) : ObservableObject
+    Action<string, PluginPermission, bool> setPermission,
+    string? form = null) : ObservableObject
 {
     public string Package { get; } = package;
 
     public string Description { get; } = description;
+
+    public string? Form { get; } = form;
+
+    public bool HasForm => !string.IsNullOrWhiteSpace(Form);
 
     public bool Enabled { get; } = enabled;
 

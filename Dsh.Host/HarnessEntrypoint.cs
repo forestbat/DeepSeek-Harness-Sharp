@@ -97,7 +97,8 @@ public static class HarnessEntrypoint
                     gpuCard = args[++index];
                     break;
                 // 子命令自己的选项(config schema / storage 等): 原样透传给子命令解析, 不当未知选项报错。
-                case "--write-template" or "--verify" or "--json" or "--markdown" or "--md":
+                case "--write-template" or "--verify" or "--json" or "--markdown" or "--md"
+                    or "--allow-unverified-compiler":
                     positional.Add(args[index]);
                     break;
                 case "--path" when index + 1 < args.Length:
@@ -225,9 +226,15 @@ public static class HarnessEntrypoint
         string? esbuild = null;
         string? contract = null;
         string? plugins = null;
+        var allowUnverifiedCompiler = false;
         for (var index = 1; index < arguments.Count; index++)
         {
             var argument = arguments[index];
+            if (argument == "--allow-unverified-compiler")
+            {
+                allowUnverifiedCompiler = true;
+                continue;
+            }
             if (argument.StartsWith("--", StringComparison.Ordinal))
             {
                 if (index + 1 >= arguments.Count)
@@ -261,7 +268,7 @@ public static class HarnessEntrypoint
         }
         if (source is null)
         {
-            await Console.Error.WriteLineAsync("usage: dsharp plugin build <package-dir|npm-spec|github:owner/repo> --sharpts <SharpTS.dll> [--out <dir>] [--plugins <dir>] [--entry <file>] [--esbuild <command>] [--contract <dll>]");
+            await Console.Error.WriteLineAsync("usage: dsharp plugin build <package-dir|npm-spec|github:owner/repo> --sharpts <SharpTS.dll> [--out <dir>] [--plugins <dir>] [--entry <file>] [--esbuild <command>] [--contract <dll>] [--allow-unverified-compiler]");
             return 2;
         }
         if (sharpts is null)
@@ -285,7 +292,8 @@ public static class HarnessEntrypoint
                 Path.GetFullPath(sharpts),
                 contract ?? Path.Combine(AppContext.BaseDirectory, "Dsh.Plugins.TypeScript.Contracts.dll"),
                 entry,
-                esbuild ?? "npx --yes esbuild");
+                esbuild ?? "npx --yes esbuild",
+                VerifyToolchain: !allowUnverifiedCompiler);
             var result = await TypeScriptPluginBuilder.BuildAsync(options);
             await Console.Out.WriteLineAsync($"built {result.Package}: {result.OutputDirectory}");
             if (plugins is not null)

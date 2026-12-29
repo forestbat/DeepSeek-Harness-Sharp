@@ -3,5 +3,5 @@
   "package": "test/typescript-minimal",
   "version": "0.0.1",
   "artifact": "Plugin.dll",
-  "inject": []
+  "inject": ["commands", "webServer"]
 }

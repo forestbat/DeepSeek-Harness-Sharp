@@ -13,7 +13,8 @@ public sealed record TypeScriptPluginBuildOptions(
     string SharpTSCompiler,
     string ContractAssembly,
     string? Entry = null,
-    string EsbuildCommand = "npx --yes esbuild");
+    string EsbuildCommand = "npx --yes esbuild",
+    bool VerifyToolchain = false);
 
 public sealed record TypeScriptPluginBuildResult(
     string Package,
@@ -65,6 +66,9 @@ public static class TypeScriptPluginBuilder
             throw new InvalidOperationException($"SharpTS compiler not found: {options.SharpTSCompiler}");
         if (!File.Exists(options.ContractAssembly))
             throw new InvalidOperationException($"TypeScript contract assembly not found: {options.ContractAssembly}");
+        var toolchain = SharpTsToolchainCheck.Inspect(options.SharpTSCompiler);
+        if (options.VerifyToolchain)
+            SharpTsToolchain.RequireVerified(toolchain);
         var output = Path.GetFullPath(options.OutputDirectory);
         var package = ReadPackage(packageJson, source, options.Entry);
         var stage = Path.Combine(output, $".build-{Guid.NewGuid():N}");
@@ -84,7 +88,7 @@ public static class TypeScriptPluginBuilder
             Directory.CreateDirectory(output);
             foreach (var file in Directory.EnumerateFiles(compiled))
                 File.Copy(file, Path.Combine(output, Path.GetFileName(file)), overwrite: true);
-            var manifest = WriteManifest(output, package);
+            var manifest = WriteManifest(output, package, toolchain);
             var artifact = Path.Combine(output, "Plugin.dll");
             return new TypeScriptPluginBuildResult(package.Package, output, manifest, artifact, package.EntryPath);
         }
@@ -367,7 +371,8 @@ public static class TypeScriptPluginBuilder
     }
 
     private static string WriteManifest(string output,
-        (string Package, string EntryPath, string? ClientEntry, IReadOnlyList<string> Inject) package)
+        (string Package, string EntryPath, string? ClientEntry, IReadOnlyList<string> Inject) package,
+        SharpTsToolchainCheck toolchain)
     {
         var manifest = new JsonObject
         {
@@ -375,6 +380,15 @@ public static class TypeScriptPluginBuilder
             ["package"] = package.Package,
             ["artifact"] = "Plugin.dll",
             ["inject"] = new JsonArray([.. package.Inject.Select(value => JsonValue.Create(value))]),
+            ["toolchain"] = new JsonObject
+            {
+                ["compiler"] = toolchain.CompilerSlug,
+                ["compilerSha256"] = toolchain.CompilerSha256,
+                ["hostingAbstractionsSha256"] = toolchain.HostingAbstractionsSha256,
+                ["pinnedCommit"] = SharpTsToolchain.PinnedCommit,
+                ["sdk"] = SharpTsToolchain.PinnedSdk,
+                ["verified"] = toolchain.Verified,
+            },
         };
         if (package.ClientEntry is not null)
             manifest["clientEntry"] = Path.GetFileName(package.ClientEntry);

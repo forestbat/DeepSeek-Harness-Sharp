@@ -3,5 +3,5 @@
   "version": "1.2.3",
   "type": "module",
   "exports": { ".": "./index.mjs", "./client": "./client.js" },
-  "dsh": { "inject": [] }
+  "dsh": { "inject": ["commands", "webServer"] }
 }
