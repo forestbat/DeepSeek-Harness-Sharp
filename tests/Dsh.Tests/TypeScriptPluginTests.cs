@@ -80,6 +80,43 @@ public sealed class TypeScriptPluginTests
             Assert.NotNull(eventExecution);
             Assert.Equal($"{id.Value}|turn/start|{sessionEvent.Seq}|1",
                 Assert.IsType<CommandResult.Success>(eventExecution.Result).Text);
+            var blocked = await tools.Execute(new ToolExecutionInput
+            {
+                Name = "ts_echo",
+                Arguments = JsonSerializer.SerializeToElement(new { text = "blocked" }),
+                Agent = agent,
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = TestContext.Current.CancellationToken,
+            });
+            Assert.True(blocked.IsError);
+            Assert.Contains("blocked by ts",
+                string.Concat(blocked.Content.OfType<TextBlock>().Select(block => block.Text)));
+            var post = await tools.Execute(new ToolExecutionInput
+            {
+                Name = "ts_echo",
+                Arguments = JsonSerializer.SerializeToElement(new { text = "post" }),
+                Agent = agent,
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = TestContext.Current.CancellationToken,
+            });
+            Assert.False(post.IsError);
+            Assert.Equal("post:custom:post",
+                string.Concat(post.Content.OfType<TextBlock>().Select(block => block.Text)));
+            var context = Assert.Single(post.AdditionalContexts!);
+            Assert.Equal("context-note",
+                string.Concat(context.Content.OfType<TextBlock>().Select(block => block.Text)));
+            var preStepMessage = MessageFactory.CreateUserText("hello");
+            var preStepPayload = new PreStepPayload(agent, new List<UserMessage> { preStepMessage },
+                1, 1, TestContext.Current.CancellationToken);
+            var decision = await app.Ctx.Waterfall(new AgentPreStepNotification(preStepPayload),
+                () => ValueTask.FromResult<object?>(
+                    new PreStepDecision.Enter(new List<UserMessage> { preStepMessage })));
+            var enter = Assert.IsType<PreStepDecision.Enter>(decision);
+            Assert.NotEmpty(enter.Messages);
+            var preStepExecution = await commands.Execute(agent, "/ts-prestep",
+                TestContext.Current.CancellationToken);
+            Assert.Equal("1:enter",
+                Assert.IsType<CommandResult.Success>(preStepExecution!.Result).Text);
 
             await activation.DeactivateAsync();
             Assert.Null(tools.Get("ts_echo"));

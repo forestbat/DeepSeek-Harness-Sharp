@@ -478,6 +478,50 @@ function stopPlugin(id: string): void {
   sendResponse(id, true, {});
 }
 
+function dispatchWaterfall(id: string, payload: any): void {
+  const listeners = eventListeners[payload.event] || [];
+  if (listeners.length === 0) {
+    sendResponse(id, true, null);
+    return;
+  }
+  const args = payload.args || [];
+  let index = 0;
+  let hostNextCalled = false;
+  let hostNextValue: any = undefined;
+  function next(): any {
+    if (index >= listeners.length) {
+      if (!hostNextCalled) {
+        const response = HostBridge.call("events.next", JSON.stringify({ id: id }));
+        const parsed = JSON.parse(response);
+        if (!parsed.ok) {
+          throw new Error(parsed.error || "event next failed");
+        }
+        hostNextValue = parsed.value;
+        hostNextCalled = true;
+      }
+      return hostNextValue;
+    }
+    const listener = listeners[index++];
+    const callArgs: any[] = [];
+    for (let argIndex = 0; argIndex < args.length; argIndex++) {
+      callArgs.push(args[argIndex]);
+    }
+    callArgs.push(next);
+    return listener.apply(null, callArgs);
+  }
+  try {
+    const result = next();
+    if (result && typeof result.then === "function") {
+      result.then((value: any) => sendResponse(id, true, value),
+        (error: any) => sendResponse(id, false, undefined, errorMessage(error)));
+    } else {
+      sendResponse(id, true, result);
+    }
+  } catch (error) {
+    sendResponse(id, false, undefined, errorMessage(error));
+  }
+}
+
 function dispatch(requestJson: string): string {
   const request = JSON.parse(requestJson);
   const id: string = request.id;
@@ -556,6 +600,10 @@ function dispatch(requestJson: string): string {
         HostBridge.log(3, "TypeScript event handler failed: " + errorMessage(error));
       }
     }
+    return "";
+  }
+  if (request.op === "event.waterfall") {
+    dispatchWaterfall(id, payload);
     return "";
   }
   if (request.op === "tool.render") {
