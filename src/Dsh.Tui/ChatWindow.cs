@@ -485,6 +485,8 @@ public sealed partial class ChatWindow : IDisposable
         new("总览", TuiAction.Overview),
         new("开 shell", TuiAction.OpenShell),
         new("分屏", TuiAction.SplitPane),
+        new("上下分屏", TuiAction.SplitPaneHorizontal),
+        new("左右分屏", TuiAction.SplitPaneVertical),
         new("关窗格", TuiAction.ClosePane),
         new("切窗格", FocusActions),
         new("切会话", TuiAction.PrevSession, TuiAction.NextSession),
@@ -501,6 +503,8 @@ public sealed partial class ChatWindow : IDisposable
         new("总览", TuiAction.Overview),
         new("开 shell", TuiAction.OpenShell),
         new("分屏", TuiAction.SplitPane),
+        new("上下分屏", TuiAction.SplitPaneHorizontal),
+        new("左右分屏", TuiAction.SplitPaneVertical),
         new("关窗格", TuiAction.ClosePane),
         new("切会话", TuiAction.PrevSession, TuiAction.NextSession),
         new("退出", TuiAction.Quit),
@@ -630,7 +634,7 @@ public sealed partial class ChatWindow : IDisposable
                 FocusPane(input.Id);
                 return;
             case TuiAction.Detach:
-                RequestDetach(input);
+                RequestDetach();
                 return;
             case TuiAction.DeleteSessionMenu:
                 PrefillCommand(input, "/session delete ");
@@ -648,7 +652,13 @@ public sealed partial class ChatWindow : IDisposable
                 RequestExit();
                 return;
             case TuiAction.SplitPane:
-                SplitFocusedPane();
+                SplitFocusedPane(null);
+                return;
+            case TuiAction.SplitPaneHorizontal:
+                SplitFocusedPane(SplitOrientation.Horizontal);
+                return;
+            case TuiAction.SplitPaneVertical:
+                SplitFocusedPane(SplitOrientation.Vertical);
                 return;
             case TuiAction.ClosePane:
                 CloseFocusedPane();
@@ -2488,24 +2498,11 @@ public sealed partial class ChatWindow : IDisposable
             pane.AppendRaw($"  {windowsNote}\n");
     }
 
-    /** Ctrl+X D: 会话在宿主里继续跑, 本进程退出即可 —— 再 `dsharp tui --session <id>` 就是接回来。 */
-    private void RequestDetach(ChatPane pane)
+    /** Ctrl+X D / `/detach`: 会话在宿主里继续跑, 本进程退出即可 —— 再 `dsharp tui --session <id>` 就是接回来。 */
+    private void RequestDetach()
     {
-        DetachRequested = true;
+        RequestExit();
         _ctx.LoggerFor("tui").Info("detached: 会话在宿主里继续运行(`dsharp tui --session <id>` 可接回)");
-    }
-
-    internal bool DetachRequested { get; private set; }
-
-    internal void ClearDetachRequest() => DetachRequested = false;
-
-    /** 交接草稿: detach 走的是新起的 TUI 进程, 未发送的输入只存在旧进程内存里, 由环境变量带过来恢复。 */
-    internal void SeedDraft(string text)
-    {
-        var input = InputPane;
-        input.Input = text;
-        input.Cursor = text.Length;
-        input.RefreshMenus();
     }
 
     private async Task DetachSession(ChatPane pane, string text)
@@ -2514,7 +2511,7 @@ public sealed partial class ChatWindow : IDisposable
         // 不带参数: 会话在宿主里继续跑, 本进程退出即可(等价 tmux 的 detach; `dsharp tui --session <id>` 接回来)。
         if (commandLine.Length == 0)
         {
-            RequestDetach(pane);
+            RequestDetach();
             return;
         }
 
@@ -2522,7 +2519,8 @@ public sealed partial class ChatWindow : IDisposable
         var (fileName, arguments) = DetachTarget(commandLine);
         try
         {
-            await _ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(pane.Agent.Session);
+            if (_ctx.Get<SessionStore>(SessionStore.ServiceName, false) is { } store)
+                await store.Flush(pane.Agent.Session);
             var backing = await _terminals.StartAsync(new PtyStartInfo
             {
                 FileName = fileName,
@@ -2833,23 +2831,17 @@ public sealed partial class ChatWindow : IDisposable
         return true;
     }
 
-    private async void SplitFocusedPane()
+    private async void SplitFocusedPane(SplitOrientation? orientation)
     {
         var input = InputPane;
-        var agents = _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName);
-        if (agents is null)
-            return;
         try
         {
             var options = input.Agent.Options;
             var cwd = input.CurrentCwd();
-            var handle = await agents.Create(new CreateAgentOptions(
-                SessionId.Create($"session-{Guid.NewGuid()}"),
-                cwd,
-                new AgentOptions(options.Provider, options.Model, options.ReasoningEffort, options.MaxTokens)));
-            var newAgent = (AgentLoopAgent)handle.Agent;
+            var newAgent = await _agents.CreateAsync(cwd,
+                new AgentOptions(options.Provider, options.Model, options.ReasoningEffort, options.MaxTokens), CancellationToken.None);
             await newAgent.WhenIdle();
-            QueueAction(() => AddPane(newAgent, null));
+            QueueAction(() => AddPane(newAgent, orientation));
         }
         catch (Exception error)
         {

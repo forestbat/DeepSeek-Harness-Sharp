@@ -2350,6 +2350,7 @@ public sealed class ChatPane : ITuiPane
             keys.Line(new("新会话", TuiAction.NewSession), new("会话", TuiAction.SessionMenu)),
             keys.Line(new("detach", TuiAction.Detach), new("删会话", TuiAction.DeleteSessionMenu)),
             keys.Line(new("总览", TuiAction.Overview), new("分屏", TuiAction.SplitPane), new("关闭", TuiAction.ClosePane)),
+            keys.Line(new("左右分屏", TuiAction.SplitPaneVertical), new("上下分屏", TuiAction.SplitPaneHorizontal)),
             keys.Line(new KeyHint("切窗格", ChatWindow.FocusActions)),
         ]);
         return lines;
@@ -3695,8 +3696,8 @@ public sealed class ChatPane : ITuiPane
     }
 
     /**
-     * 折叠头行点击 = 切换折叠(展开↔收起), 展开的分页折叠正文行点击 = 翻下一页。
-     * 分开的理由: 头行点击若也参与翻页, 用户必须翻完所有页才能收起(很折磨人)。
+     * 折叠头行点击 = 切换折叠(展开↔收起)。展开的折叠正文不拦截点击:
+     * 正文要能拖动选择复制, 分页交给滚轮与键盘(Tab 选中折叠后 Enter 翻页)。
      */
     public bool TryToggleFoldAt(int cellY, ConsoleRect rect)
     {
@@ -3710,12 +3711,7 @@ public sealed class ChatPane : ITuiPane
             SetFoldCollapsed(header, !header.Collapsed);
             return true;
         }
-        var body = Renderer.Folds.FirstOrDefault(candidate =>
-            !candidate.Collapsed && candidate.Paged && candidate.Start < offset.Value && offset.Value < candidate.End);
-        if (body is null)
-            return false;
-        PageFold(body);
-        return true;
+        return false;
     }
 
     /** 只改折叠态(不动滚动位置): 展开从头开始看, 收起清掉页码。 */
@@ -3727,16 +3723,7 @@ public sealed class ChatPane : ITuiPane
         Renderer.BumpVersion();
     }
 
-    /** 翻到下一页; 已在最后一页时回到第一页(循环, 不会卡在末页)。 */
-    private void PageFold(TranscriptFold fold)
-    {
-        var step = DiffCardDisplay.PageLines;
-        var next = fold.Scroll + step;
-        fold.Scroll = next + step > fold.Lines ? 0 : next;
-        Renderer.BumpVersion();
-    }
-
-    /** 键盘(Enter)与鼠标点击共用同一切换入口: 展开 → 逐页翻 → 收起。 */
+    /** 键盘(Tab 选中折叠后 Enter)切换: 展开 → 逐页翻 → 收起。 */
     public void ToggleFold(TranscriptFold fold)
     {
         if (fold.Collapsed)
@@ -3991,7 +3978,7 @@ public sealed class ChatPane : ITuiPane
                 {
                     var last = Math.Min(foldLines, expanded.Scroll + DiffCardDisplay.PageLines);
                     AddLiteralRow(expanded.Start,
-                        $"{FoldHeader(expanded)} [第 {expanded.Scroll + 1}-{last} 行 / 共 {foldLines} 行]  (滚轮滚动, 点正文翻页)",
+                        $"{FoldHeader(expanded)} [第 {expanded.Scroll + 1}-{last} 行 / 共 {foldLines} 行]  (滚轮滚动, Tab 选中后 Enter 翻页)",
                         width);
                 }
                 var bodyStart = expanded.Paged ? lineIndex + expanded.Scroll : lineIndex;
