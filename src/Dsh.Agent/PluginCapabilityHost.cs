@@ -47,10 +47,29 @@ namespace Dsh.Safety;
             Name = definition.Name,
             Description = definition.Description,
             Parameters = JsonNode.Parse(schema)?.AsObject() ?? throw new ArgumentException("Plugin parameters must be an object schema."),
-            Output = new ToolOutputDefinition([], (_, value) => [new TextBlock(value.ValueKind == JsonValueKind.String
-                ? value.GetString() ?? "" : value.GetRawText())]),
+            Output = CreateOutput(definition),
+            TimeoutMs = definition.TimeoutMs,
             Execute = async (arguments, execution) => await execute(arguments, execution, execution.Signal).ConfigureAwait(false),
         };
+
+        private static ToolOutputDefinition CreateOutput(PluginToolDefinition definition)
+        {
+            var schema = definition.OutputSchema is { ValueKind: JsonValueKind.Object } output
+                ? JsonNode.Parse(output.GetRawText())?.AsObject()
+                    ?? throw new ArgumentException("Plugin output schema must be an object.")
+                : [];
+            return new ToolOutputDefinition(schema, (arguments, value) =>
+            {
+                if (definition.Render is { } render && render(arguments, value) is { Length: > 0 } json)
+                {
+                    var blocks = DshJson.Deserialize<IReadOnlyList<ContentBlock>>(json);
+                    if (blocks is not null)
+                        return blocks;
+                }
+                return [new TextBlock(value.ValueKind == JsonValueKind.String
+                    ? value.GetString() ?? "" : value.GetRawText())];
+            });
+        }
 
         private async ValueTask<JsonElement> InvokeDefinitionAsync(PluginToolDefinition definition, JsonElement arguments,
             ToolRunContext run, CancellationToken signal)

@@ -22,7 +22,14 @@ public sealed record PluginToolDefinition(
     string Name,
     string Description,
     JsonElement Parameters,
-    Func<JsonElement, CancellationToken, ValueTask<JsonElement>> Execute);
+    Func<JsonElement, CancellationToken, ValueTask<JsonElement>> Execute)
+{
+    public JsonElement? OutputSchema { get; init; }
+    public long? TimeoutMs { get; init; }
+
+    /** Returns a JSON array of content blocks for published tool output, or null to use the default text render. */
+    public Func<JsonElement, JsonElement, string?>? Render { get; init; }
+}
 
 public static class PluginHostOperations
 {

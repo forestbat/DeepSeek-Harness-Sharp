@@ -1,0 +1,307 @@
+using System.Text.Json;
+using System.Runtime.CompilerServices;
+using Dsh.Agent;
+using Dsh.Boot;
+using Dsh.Core;
+using Dsh.Llm;
+using Dsh.Plugins;
+using Dsh.Plugins.TypeScript.Build;
+using Dsh.Runtime;
+
+namespace Dsh.Tests;
+
+public sealed class TypeScriptPluginTests
+{
+    private const string Package = "test/typescript-minimal";
+
+    [Fact(Timeout = 60000)]
+    public async Task CompiledTypeScriptPlugin_LoadsRegistersToolAndReceivesConfig()
+    {
+        var root = TempTree.CreateDirectory("ts-plugin");
+        try
+        {
+            var plugins = Path.Combine(root, "plugins");
+            CopyDirectory(Path.Combine(AppContext.BaseDirectory, "typescript-fixture"), Path.Combine(plugins, "typescript-minimal"));
+            var home = new HarnessHome(Path.Combine(root, "home"));
+            Directory.CreateDirectory(home.Root);
+            await File.WriteAllTextAsync(home.SettingsFile, """
+                safety:
+                  autoApprove: true
+                plugins:
+                  "test/typescript-minimal":
+                    prefix: custom
+                """, TestContext.Current.CancellationToken);
+            using var app = await ConfigBoot.Compose(
+                new HarnessOptions(home, Cwd: root, PluginsDirectory: plugins),
+                global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+
+            var activation = app.Composition!.Find(Package);
+            Assert.NotNull(activation);
+            Assert.Equal(ActivationState.Active, activation.State);
+            var prompt = await app.Ctx.Get<SystemPrompt>(SystemPrompt.ServiceName)!
+                .Assemble(new AssembleContext());
+            Assert.Contains(prompt.Sections, section => section.Name == "test:typescript-minimal"
+                && section.Text == "TypeScript plugin prompt: custom");
+            var tools = app.Ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)!;
+            Assert.NotNull(tools.Get("ts_echo"));
+
+            var id = SessionId.Create(Guid.NewGuid().ToString("N"));
+            var session = Session.Create(id, null, new SessionHeader
+            {
+                Version = SessionHeader.SessionFormatVersion, Id = id, Cwd = root, CreatedAt = 0, IsSeeded = false,
+            });
+            using var agent = new AgentLoopAgent(app.Ctx, id, new AgentOptions(), session, _ => 0);
+            session.Append(new TurnStartPayload(1));
+            var result = await tools.Execute(new ToolExecutionInput
+            {
+                Name = "ts_echo",
+                Arguments = JsonSerializer.SerializeToElement(new { text = "hi" }),
+                Agent = agent,
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = TestContext.Current.CancellationToken,
+            });
+
+            Assert.False(result.IsError, string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text)));
+            var text = string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text));
+            Assert.Equal("custom:hi", text);
+            var success = Assert.IsType<ToolExecutionResult.Success>(result);
+            Assert.Equal(2, success.Value.GetProperty("count").GetInt32());
+            Assert.True(success.Value.GetProperty("events").GetInt32() >= 1);
+
+            await activation.DeactivateAsync();
+            Assert.Null(tools.Get("ts_echo"));
+
+            var manager = app.Ctx.Get<HarnessPluginManager>("pluginManager")!;
+            var enabled = await manager.EnableAsync(Package);
+            Assert.True(enabled.Contains("activated", StringComparison.Ordinal), enabled);
+            var reactivated = app.Composition.Find(Package);
+            Assert.NotNull(reactivated);
+            Assert.Equal(ActivationState.Active, reactivated.State);
+            Assert.NotNull(tools.Get("ts_echo"));
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task CompiledTypeScriptPlugin_AddsReloadsRemovesAndDiscoversFromDisk()
+    {
+        var root = TempTree.CreateDirectory("ts-plugin-lifecycle");
+        try
+        {
+            var plugins = Path.Combine(root, "plugins");
+            var home = new HarnessHome(Path.Combine(root, "home"));
+            Directory.CreateDirectory(home.Root);
+            await File.WriteAllTextAsync(home.SettingsFile, """
+                safety:
+                  autoApprove: true
+                """, TestContext.Current.CancellationToken);
+            using var app = await ConfigBoot.Compose(
+                new HarnessOptions(home, Cwd: root, PluginsDirectory: plugins),
+                global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            var manager = app.Ctx.Get<HarnessPluginManager>("pluginManager")!;
+            var tools = app.Ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)!;
+            var minimalSource = Path.Combine(root, "source-minimal");
+            var alternateSource = Path.Combine(root, "source-alternate");
+            CopyDirectory(Path.Combine(AppContext.BaseDirectory, "typescript-fixture"), minimalSource);
+            CopyDirectory(Path.Combine(AppContext.BaseDirectory, "typescript-alternate"), alternateSource);
+
+            var added = await manager.AddAsync(minimalSource, cancellationToken: TestContext.Current.CancellationToken);
+            Assert.Contains("activated", added);
+            Assert.NotNull(tools.Get("ts_echo"));
+            Assert.Null(tools.Get("ts_alt"));
+            Assert.True(Directory.Exists(Path.Combine(plugins, "source-minimal")));
+
+            var reloaded = await manager.ReloadAsync(Package, alternateSource,
+                cancellationToken: TestContext.Current.CancellationToken);
+            Assert.Contains("reloaded", reloaded);
+            Assert.Null(tools.Get("ts_echo"));
+            Assert.NotNull(tools.Get("ts_alt"));
+            Assert.Equal(ActivationState.Active, app.Composition!.Find(Package)?.State);
+
+            await manager.RemoveAsync(Package);
+            Assert.Null(tools.Get("ts_alt"));
+            Assert.False(Directory.Exists(Path.Combine(plugins, "source-minimal")));
+            Assert.Null(app.Composition!.Find(Package));
+
+            var installed = Path.Combine(plugins, "manual-typescript");
+            CopyDirectory(Path.Combine(AppContext.BaseDirectory, "typescript-fixture"), installed);
+            HarnessSettings.UpdatePlugin(home, Package, _ => new Dsh.Plugins.PluginSetting { Enabled = true });
+            await manager.SynchronizeWithDiskAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(ActivationState.Active, app.Composition!.Find(Package)?.State);
+            Assert.NotNull(tools.Get("ts_echo"));
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    private static void CopyDirectory(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var file in Directory.EnumerateFiles(source))
+            File.Copy(file, Path.Combine(destination, Path.GetFileName(file)));
+    }
+
+    [Fact]
+    public void Scan_RegistersTypeScriptPackageDescriptor()
+    {
+        var root = TempTree.CreateDirectory("ts-plugin-scan");
+        try
+        {
+            var package = Path.Combine(root, "typescript-minimal");
+            CopyDirectory(Path.Combine(AppContext.BaseDirectory, "typescript-fixture"), package);
+            var host = new PluginHost();
+            var result = host.Scan(root, nativeBridge: null);
+
+            Assert.Empty(result.Skipped);
+            var managed = Assert.Single(result.Managed);
+            Assert.Equal(Package, managed.Package);
+            Assert.True(host.Catalog.TryDescribe(Package, out var descriptor));
+            Assert.Equal(PluginForm.CompiledTypeScript, descriptor!.Form);
+            Assert.True(descriptor.Capabilities.HasFlag(PluginCapabilities.Unload));
+            Assert.Equal(PluginForm.CompiledTypeScript, PluginHost.InspectForm(managed.ArtifactPath!));
+            managed.Context.Unload();
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    [Fact]
+    public void Scan_RejectsEscapingTypeScriptArtifact()
+    {
+        var root = TempTree.CreateDirectory("ts-plugin-invalid");
+        try
+        {
+            var package = Path.Combine(root, "bad-typescript");
+            Directory.CreateDirectory(package);
+            File.WriteAllText(Path.Combine(package, TypeScriptPluginManifest.FileName), """
+                {"schemaVersion":1,"package":"test/bad","artifact":"../Plugin.dll"}
+                """);
+            var host = new PluginHost();
+            var result = host.Scan(root, nativeBridge: null);
+
+            Assert.Empty(result.Managed);
+            var skip = Assert.Single(result.Skipped);
+            Assert.Contains("artifact", skip.Reason);
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    [Fact]
+    public void Scan_UnloadsTypeScriptPackageContext()
+    {
+        var root = TempTree.CreateDirectory("ts-plugin-unload");
+        try
+        {
+            var package = Path.Combine(root, "typescript-minimal");
+            CopyDirectory(Path.Combine(AppContext.BaseDirectory, "typescript-fixture"), package);
+            var weak = UnloadPackage(root);
+            Assert.True(PluginUnloader.WaitForCollection(weak, out var report), report);
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference UnloadPackage(string root)
+    {
+        var host = new PluginHost();
+        var result = host.Scan(root, nativeBridge: null);
+        var managed = Assert.Single(result.Managed);
+        host.Catalog.Remove(managed.Package);
+        return PluginUnloader.Unload(managed.Context);
+    }
+
+    [Fact(Timeout = 120000)]
+    public async Task TypeScriptBuilder_BuildsPackageAndLoadsInHost()
+    {
+        var compilerFile = Path.Combine(AppContext.BaseDirectory, "sharpts-compiler.txt");
+        if (!File.Exists(compilerFile))
+            Assert.Skip("SharpTS compiler path was not generated.");
+        var compiler = (await File.ReadAllTextAsync(compilerFile, TestContext.Current.CancellationToken)).Trim();
+        if (!File.Exists(compiler))
+            Assert.Skip("SharpTS compiler binary is unavailable.");
+        if (!CommandExists("npx"))
+            Assert.Skip("npx is not installed.");
+        var root = TempTree.CreateDirectory("ts-builder");
+        try
+        {
+            var source = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "fixtures", "typescript", "package-build");
+            var output = Path.Combine(root, "build");
+            var result = await TypeScriptPluginBuilder.BuildAsync(new TypeScriptPluginBuildOptions(
+                source, output, compiler, Path.Combine(AppContext.BaseDirectory, "Dsh.Plugins.TypeScript.Contracts.dll")));
+            Assert.Equal("test/built-ts-plugin", result.Package);
+            Assert.True(File.Exists(result.ManifestPath));
+            Assert.True(File.Exists(result.ArtifactPath));
+
+            var plugins = Path.Combine(root, "plugins");
+            CopyDirectory(output, Path.Combine(plugins, "built-ts-plugin"));
+            var home = new HarnessHome(Path.Combine(root, "home"));
+            Directory.CreateDirectory(home.Root);
+            await File.WriteAllTextAsync(home.SettingsFile, """
+                safety:
+                  autoApprove: true
+                """, TestContext.Current.CancellationToken);
+            using var app = await ConfigBoot.Compose(
+                new HarnessOptions(home, Cwd: root, PluginsDirectory: plugins),
+                global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            var activation = app.Composition!.Find("test/built-ts-plugin");
+            Assert.NotNull(activation);
+            Assert.Equal(ActivationState.Active, activation.State);
+            var tools = app.Ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)!;
+            Assert.NotNull(tools.Get("built_echo"));
+            var prompt = await app.Ctx.Get<SystemPrompt>(SystemPrompt.ServiceName)!
+                .Assemble(new AssembleContext());
+            Assert.Contains(prompt.Sections, section => section.Name == "test:built-ts-plugin"
+                && section.Text == "Built TS prompt: schema");
+            var id = SessionId.Create(Guid.NewGuid().ToString("N"));
+            var session = Session.Create(id, null, new SessionHeader
+            {
+                Version = SessionHeader.SessionFormatVersion, Id = id, Cwd = root, CreatedAt = 0, IsSeeded = false,
+            });
+            using var agent = new AgentLoopAgent(app.Ctx, id, new AgentOptions(), session, _ => 0);
+            session.Append(new TurnStartPayload(1));
+            var toolResult = await tools.Execute(new ToolExecutionInput
+            {
+                Name = "built_echo",
+                Arguments = JsonSerializer.SerializeToElement(new { text = "ok" }),
+                Agent = agent,
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = TestContext.Current.CancellationToken,
+            });
+            Assert.False(toolResult.IsError, string.Concat(toolResult.Content.OfType<TextBlock>().Select(block => block.Text)));
+            Assert.Contains("schema:ok", string.Concat(toolResult.Content.OfType<TextBlock>().Select(block => block.Text)));
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    private static bool CommandExists(string command)
+    {
+        try
+        {
+            var start = OperatingSystem.IsWindows()
+                ? new System.Diagnostics.ProcessStartInfo("cmd.exe") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true }
+                : new System.Diagnostics.ProcessStartInfo("/bin/sh") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+            if (OperatingSystem.IsWindows())
+            {
+                start.ArgumentList.Add("/d");
+                start.ArgumentList.Add("/s");
+                start.ArgumentList.Add("/c");
+                start.ArgumentList.Add($"where {command}");
+            }
+            else
+            {
+                start.ArgumentList.Add("-c");
+                start.ArgumentList.Add($"command -v {command}");
+            }
+            using var process = System.Diagnostics.Process.Start(start);
+            if (process is null)
+                return false;
+            process.StandardOutput.ReadToEnd();
+            process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            return process.ExitCode == 0;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+}

@@ -29,6 +29,7 @@
     </PackageReference>
     <PackageReference Include="xunit.v3" Version="4.0.3" />
     <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.4.0" />
+    <PackageReference Include="SharpTS" Version="1.0.12" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
   </ItemGroup>
 
   <ItemGroup>
@@ -181,6 +182,26 @@
   <!-- A standalone startup hook must not load the test assembly's plugin-registration module initializers into dsharp. -->
   <Target Name="BuildNetworkGuiObserver" AfterTargets="Build" Inputs="$(MSBuildProjectDirectory)/NetworkProxySmokeTests.cs;@(ReferencePath)" Outputs="$(TargetDir)network-gui-observer.dll">
     <Csc Sources="$(MSBuildProjectDirectory)/NetworkProxySmokeTests.cs" References="@(ReferencePath)" OutputAssembly="$(TargetDir)network-gui-observer.dll" TargetType="Library" DefineConstants="NETWORK_GUI_OBSERVER" Nullable="enable" LangVersion="$(LangVersion)" NoStandardLib="true" NoConfig="true" Deterministic="true" UseSharedCompilation="false" EmitDebugInformation="false" />
+  </Target>
+
+  <Target Name="BuildTypeScriptFixture" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_TypeScriptFixtureSource>$(MSBuildProjectDirectory)\..\fixtures\typescript</_TypeScriptFixtureSource>
+      <_TypeScriptFixtureOutput>$(TargetDir)typescript-fixture</_TypeScriptFixtureOutput>
+      <_TypeScriptContract>$(MSBuildProjectDirectory)\..\..\src\Dsh.Plugins.TypeScript.Contracts\bin\$(Configuration)\netstandard2.0\Dsh.Plugins.TypeScript.Contracts.dll</_TypeScriptContract>
+      <_SharpTSCompiler Condition="'$(SharpTSCompilerDll)' != ''">$(SharpTSCompilerDll)</_SharpTSCompiler>
+      <_SharpTSCompiler Condition="'$(SharpTSCompilerDll)' == ''">$(PkgSharpTS)\tools\net10.0\any\SharpTS.dll</_SharpTSCompiler>
+    </PropertyGroup>
+    <MakeDir Directories="$(_TypeScriptFixtureOutput)" />
+    <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(_SharpTSCompiler)&quot; --compile &quot;$(_TypeScriptFixtureSource)\minimal.ts&quot; -t dll --hosted --ref-asm --verify -r &quot;$(_TypeScriptContract)&quot; -o &quot;$(_TypeScriptFixtureOutput)\Plugin.dll&quot;" />
+    <Copy SourceFiles="$(_TypeScriptFixtureSource)\dsh-plugin.json" DestinationFiles="$(_TypeScriptFixtureOutput)\dsh-plugin.json" SkipUnchangedFiles="true" />
+    <PropertyGroup>
+      <_TypeScriptAlternateOutput>$(TargetDir)typescript-alternate</_TypeScriptAlternateOutput>
+    </PropertyGroup>
+    <MakeDir Directories="$(_TypeScriptAlternateOutput)" />
+    <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(_SharpTSCompiler)&quot; --compile &quot;$(_TypeScriptFixtureSource)\alternate.ts&quot; -t dll --hosted --ref-asm --verify -r &quot;$(_TypeScriptContract)&quot; -o &quot;$(_TypeScriptAlternateOutput)\Plugin.dll&quot;" />
+    <Copy SourceFiles="$(_TypeScriptFixtureSource)\dsh-plugin.json" DestinationFiles="$(_TypeScriptAlternateOutput)\dsh-plugin.json" SkipUnchangedFiles="true" />
+    <WriteLinesToFile File="$(TargetDir)sharpts-compiler.txt" Lines="$(PkgSharpTS)\tools\net10.0\any\SharpTS.dll" Overwrite="true" />
   </Target>
 
 </Project>

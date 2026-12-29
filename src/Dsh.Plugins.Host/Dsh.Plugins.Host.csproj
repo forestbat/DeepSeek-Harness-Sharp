@@ -5,7 +5,13 @@
   <ItemGroup>
     <ProjectReference Include="..\Dsh.Plugins.Abstractions\Dsh.Plugins.Abstractions.csproj" />
     <ProjectReference Include="..\Dsh.Plugins.Native\Dsh.Plugins.Native.csproj" />
+    <ProjectReference Include="..\Dsh.Plugins.TypeScript.Contracts\Dsh.Plugins.TypeScript.Contracts.csproj" />
     <ProjectReference Include="..\Dsh.Runtime\Dsh.Runtime.csproj" />
+    <PackageReference Include="SharpTS" Version="1.0.12" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
+    <Reference Include="SharpTS.Hosting.Abstractions">
+      <HintPath>$(PkgSharpTS)\tools\net10.0\any\SharpTS.Hosting.Abstractions.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
   </ItemGroup>
 
   <ItemGroup>
