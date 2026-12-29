@@ -204,6 +204,10 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     {
         foreach (var type in assembly.GetTypes())
         {
+            var entryPointDisplayClass = type.GetField("$entryPointDC",
+                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            if (entryPointDisplayClass is { FieldType.IsValueType: false })
+                entryPointDisplayClass.SetValue(null, null);
             if (!type.Name.StartsWith("$Module_", StringComparison.Ordinal))
                 continue;
             var field = type.GetField("_initialized",
@@ -318,13 +322,31 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
                 LlmModelsOperation => ListLlmModels(payloadJson),
                 LlmResolveOperation => ResolveLlmModel(payloadJson),
                 ServicesReleaseOperation => ReleaseService(payloadJson),
+                _ when IsHostServiceOperation(operation) => ForwardHostCall(operation, payloadJson),
                 _ => ErrorJson($"unsupported bridge operation: {operation}"),
             };
         }
         catch (Exception error)
         {
-            return ErrorJson(error.Message);
+            return ErrorJson(error.Message, (error as RuntimeException)?.Code);
         }
+    }
+
+    private static bool IsHostServiceOperation(string operation)
+        => operation.StartsWith("settings.", StringComparison.Ordinal)
+            || operation.StartsWith("agents.", StringComparison.Ordinal)
+            || operation.StartsWith("sessions.", StringComparison.Ordinal)
+            || operation is "host.release" or "host.releasePackage" or "runtime.capabilities"
+                or "host.systemPrompt.section"
+                or PluginHostOperations.ReadFile or PluginHostOperations.WriteFile or PluginHostOperations.SendHttp;
+
+    private string ForwardHostCall(string operation, string payloadJson)
+    {
+        using var document = JsonDocument.Parse(payloadJson);
+        var arguments = document.RootElement.Clone();
+        var result = _host.CallAsync(operation, arguments, CancellationToken.None)
+            .AsTask().GetAwaiter().GetResult();
+        return result.GetRawText();
     }
 
     public void Log(int level, string message) => _host.Log(level, message);
@@ -386,8 +408,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         if (string.IsNullOrWhiteSpace(name))
             return ErrorJson("tools.get requires a tool name");
         var service = _context.Get("tools", strict: false)
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
-                $"TypeScript plugin {_package} requires the tools service.");
+            ?? throw MissingService("tools");
         var get = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .SingleOrDefault(method => method.Name == "Get"
                 && method.GetParameters().Length == 2
@@ -401,8 +422,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private string ListTools()
     {
         var service = _context.Get("tools", strict: false)
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
-                $"TypeScript plugin {_package} requires the tools service.");
+            ?? throw MissingService("tools");
         var all = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .SingleOrDefault(method => method.Name == "All"
                 && method.GetParameters().Length == 1);
@@ -441,8 +461,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private string ListLlmProviders()
     {
         var service = _context.Get("llm", strict: false)
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
-                $"TypeScript plugin {_package} requires the llm service.");
+            ?? throw MissingService("llm");
         var method = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .SingleOrDefault(candidate => candidate.Name == "ListProviders"
                 && candidate.GetParameters().Length == 0)
@@ -468,8 +487,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             ? sessionProperty.GetString()
             : null;
         var service = _context.Get("llm", strict: false)
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
-                $"TypeScript plugin {_package} requires the llm service.");
+            ?? throw MissingService("llm");
         var method = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .SingleOrDefault(candidate => candidate.Name == "ListModels"
                 && candidate.GetParameters().Length == 2
@@ -499,8 +517,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             ? sessionProperty.GetString()
             : null;
         var service = _context.Get("llm", strict: false)
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
-                $"TypeScript plugin {_package} requires the llm service.");
+            ?? throw MissingService("llm");
         var method = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .SingleOrDefault(candidate => candidate.Name == "ResolveModelInfo"
                 && candidate.GetParameters().Length == 3
@@ -529,8 +546,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         if (string.IsNullOrWhiteSpace(description))
             return ErrorJson("commands.register requires a description");
         var service = _context.Get("commands", strict: false)
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
-                $"TypeScript plugin {_package} requires the commands service.");
+            ?? throw MissingService("commands");
         var assembly = service.GetType().Assembly;
         var definitionType = assembly.GetType("Dsh.Interaction.CommandDefinition")
             ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandDefinition type was not found.");
@@ -622,8 +638,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private object BuildCommandResult(JsonElement result)
     {
         var commandsService = _context.Get("commands", strict: false)
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
-                $"TypeScript plugin {_package} requires the commands service.");
+            ?? throw MissingService("commands");
         var resultType = commandsService.GetType().Assembly.GetType("Dsh.Interaction.CommandResult")
             ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandResult type was not found.");
         string? kind = null;
@@ -694,8 +709,9 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         var after = ReadStringList(root, "after");
         var before = ReadStringList(root, "before");
         var service = _context.Get("systemPrompt", strict: false)
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
-                $"TypeScript plugin {_package} requires the systemPrompt service.");
+            ?? ForwardSystemPromptSection(payloadJson);
+        if (service is string forwarded)
+            return forwarded;
         var serviceType = service.GetType();
         var sectionType = serviceType.Assembly.GetType("Dsh.Agent.PromptSection")
             ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "PromptSection type was not found.");
@@ -712,6 +728,23 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         var handle = Interlocked.Increment(ref _nextService);
         lock (_sync)
             _services[handle] = lease;
+        return new JsonObject { ["ok"] = true, ["handle"] = handle }.ToJsonString();
+    }
+
+    private string ForwardSystemPromptSection(string payloadJson)
+    {
+        var response = ForwardHostCall("host.systemPrompt.section", payloadJson);
+        using var document = JsonDocument.Parse(response);
+        var root = document.RootElement;
+        if (!root.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+            return ErrorJson(root.TryGetProperty("error", out var error) ? error.GetString() ?? "systemPrompt.section failed" : "systemPrompt.section failed");
+        var remoteHandle = root.GetProperty("handle").GetInt32();
+        var handle = Interlocked.Increment(ref _nextService);
+        lock (_sync)
+        {
+            _services[handle] = new DelegateDisposable(() =>
+                ForwardHostCall("host.release", new JsonObject { ["handle"] = remoteHandle }.ToJsonString()));
+        }
         return new JsonObject { ["ok"] = true, ["handle"] = handle }.ToJsonString();
     }
 
@@ -746,6 +779,8 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             : null;
         if (string.IsNullOrWhiteSpace(eventName))
             return ErrorJson("events.on requires an event name");
+        if (_context.GetProp("harnessOptions") is null && _context.GetProp("dshHomePath") is null)
+            return ErrorJson($"event subscriptions ({eventName}) are not available in the sandbox worker; use execution: host or remove the event listener");
         var notificationType = EventTypes.GetOrAdd(eventName, ResolveEventType);
         if (notificationType is null)
             return ErrorJson($"event type is not available in this host: {eventName}");
@@ -788,7 +823,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         _pending[id] = pending;
         try
         {
-            var args = EventArguments(notification.GetType(), notification);
+            var args = EventArguments(eventName, notification.GetType(), notification);
             var payload = new JsonObject
             {
                 ["event"] = eventName,
@@ -1153,7 +1188,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     {
         try
         {
-            var args = EventArguments(notificationType, notification);
+            var args = EventArguments(eventName, notificationType, notification);
             var payload = new JsonObject
             {
                 ["event"] = eventName,
@@ -1180,7 +1215,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         }
     }
 
-    private static JsonArray EventArguments(Type notificationType, object notification)
+    private static JsonArray EventArguments(string eventName, Type notificationType, object notification)
     {
         var args = new JsonArray();
         var constructor = notificationType.GetConstructors()
@@ -1189,6 +1224,22 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         if (constructor is null)
             return args;
         var properties = notificationType.GetProperties(BindingFlags.Public | BindingFlags.Instance);
+        if (eventName.StartsWith("agent/", StringComparison.Ordinal)
+            && eventName is not ("agent/pre-step" or "agent/request" or "agent/request-error" or "agent/turn-stopping"))
+        {
+            var payload = new JsonObject();
+            foreach (var parameter in constructor.GetParameters())
+            {
+                var property = properties.FirstOrDefault(candidate =>
+                    string.Equals(candidate.Name, parameter.Name, StringComparison.OrdinalIgnoreCase));
+                object? value = null;
+                try { value = property?.GetValue(notification); }
+                catch (Exception) { }
+                payload[ToCamelCase(parameter.Name ?? "")] = EventValue(value, [], 0);
+            }
+            args.Add(payload);
+            return args;
+        }
         foreach (var parameter in constructor.GetParameters())
         {
             var property = properties.FirstOrDefault(candidate =>
@@ -1465,8 +1516,22 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private string NextId(string prefix)
         => $"{prefix}:{Interlocked.Increment(ref _nextCall)}";
 
-    private static string ErrorJson(string message)
-        => new JsonObject { ["ok"] = false, ["error"] = message }.ToJsonString();
+    private static string ErrorJson(string message, string? code = null)
+    {
+        var error = new JsonObject { ["ok"] = false, ["error"] = message };
+        if (!string.IsNullOrEmpty(code))
+            error["code"] = code;
+        return error.ToJsonString();
+    }
+
+    private RuntimeException MissingService(string service)
+    {
+        if (_context.GetProp("harnessOptions") is null && _context.GetProp("dshHomePath") is null)
+            return new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
+                $"TypeScript plugin {_package} uses the {service} service, which is unavailable in the sandbox worker; set plugins.\"{_package}\".execution: host to run it in the host process.");
+        return new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
+            $"TypeScript plugin {_package} requires the {service} service.");
+    }
 
     private sealed class TypeScriptErrorSink(Action<SharpTSHostedError> report) : ISharpTSHostedErrorSink
     {

@@ -10,7 +10,7 @@ using Dsh.Safety;
 namespace Dsh.Safety;
     public sealed class PluginCapabilityHost(
         Func<string, string, JsonElement, ToolRunContext?, CancellationToken, ValueTask<JsonElement>> invoke,
-        string package, Context pluginContext) : IPluginHost, IDisposable
+        string package, Context pluginContext, Action? onDispose = null) : IPluginHost, IDisposable
     {
         private readonly Lock _sync = new();
         private readonly Dictionary<int, ToolLease> _registrations = [];
@@ -165,6 +165,7 @@ namespace Dsh.Safety;
                 _lifetime.Dispose();
                 foreach (var lease in leases)
                     lease.Dispose();
+                onDispose?.Invoke();
             }
         }
 

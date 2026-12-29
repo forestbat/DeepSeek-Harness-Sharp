@@ -6,7 +6,9 @@ export class HarnessError {
   constructor(message: string, code?: string) {
     this.name = "HarnessError";
     this.message = message;
-    this.code = code;
+    if (code !== undefined) {
+      this.code = code;
+    }
   }
 }
 
@@ -18,7 +20,9 @@ export class LlmError {
   constructor(message: string, code?: string) {
     this.name = "LlmError";
     this.message = message;
-    this.code = code;
+    if (code !== undefined) {
+      this.code = code;
+    }
   }
 }
 
@@ -35,7 +39,9 @@ export class LlmFailure {
 
   constructor(message: string, code?: string) {
     this.message = message;
-    this.code = code;
+    if (code !== undefined) {
+      this.code = code;
+    }
   }
 }
 

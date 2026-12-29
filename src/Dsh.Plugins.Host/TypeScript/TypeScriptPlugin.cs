@@ -18,9 +18,8 @@ internal static class TypeScriptPluginFactory
         {
             _package = package;
             _assembly = assembly;
-            Inject = manifest.Inject.Contains(IPluginHostFactory.ServiceName, StringComparer.Ordinal)
-                ? [.. manifest.Inject]
-                : [.. manifest.Inject, IPluginHostFactory.ServiceName];
+            _ = manifest;
+            Inject = [IPluginHostFactory.ServiceName];
         }
 
         public string[] Inject { get; }

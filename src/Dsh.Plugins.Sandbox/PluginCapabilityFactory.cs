@@ -20,12 +20,19 @@ public sealed class PluginCapabilityFactory(Context context, PluginExecutionEnvi
     private readonly HttpClient _http = new(context.GetProp(OutboundProxy.PropName) is OutboundProxy proxy
         ? proxy.CreateHandler(useCookies: false)
         : new HttpClientHandler { UseCookies = false, UseProxy = false });
+    private PluginHostServiceBridge? _services;
+
+    private PluginHostServiceBridge Services
+        => _services ??= new PluginHostServiceBridge(context, environment, Require);
 
     private SafetyBoundary Safety => SafetyBoundary.Resolve(context)
         ?? throw new InvalidOperationException("Plugin operations require the host safety boundary.");
     public PluginCapabilityHost Create(string package, Context pluginContext)
     {
-        var host = new PluginCapabilityHost(ExecuteAsync, package, pluginContext);
+        var host = new PluginCapabilityHost(ExecuteAsync, package, pluginContext,
+            () => Services.ExecuteAsync(package, PluginHostServiceBridge.HostReleasePackageOperation,
+                JsonSerializer.SerializeToElement(new Dictionary<string, object?>()), CancellationToken.None)
+                .GetAwaiter().GetResult());
         pluginContext.Effect(() => host, IPluginHostFactory.ServiceName);
         return host;
     }
@@ -35,7 +42,9 @@ public sealed class PluginCapabilityFactory(Context context, PluginExecutionEnvi
 
     internal ValueTask<JsonElement> ExecuteAsync(string package, string operation, JsonElement arguments,
         ToolRunContext? execution, CancellationToken cancellationToken)
-        => operation switch
+        => PluginHostServiceBridge.Handles(operation)
+            ? new ValueTask<JsonElement>(Services.ExecuteAsync(package, operation, arguments, cancellationToken))
+            : operation switch
         {
             PluginHostOperations.ReadFile => ReadFileAsync(package, arguments, execution, cancellationToken),
             PluginHostOperations.WriteFile => WriteFileAsync(package, arguments, execution, cancellationToken),

@@ -25,10 +25,15 @@ export interface PluginContext {
     get(name: string): any;
     getAll(): any[];
     guard(handler: (execution: any) => any): () => void;
+    restrict(filter: any): () => void;
   };
   commands: {
     register(definition: any): () => void;
   };
+  settings: any;
+  agents: any;
+  sessions: any;
+  pluginCapabilities: any;
   llm: {
     listProviders(): any[];
     listModels(provider: string, sessionId?: string): any[];
@@ -68,7 +73,11 @@ const commandHandles: any = emptyObject();
 const providedServices: any = emptyObject();
 const toolGuards: any[] = [];
 let toolGuardSubscription: any = null;
-let currentContext: any = null;
+const settingsWatchers: any = emptyObject();
+const settingsValues: any = emptyObject();
+const agentFacades: any = emptyObject();
+const agentDisposers: any = emptyObject();
+const sessionFacades: any = emptyObject();
 
 function copyAnnotations(source: any, target: any): void {
   for (const key of ["description", "title", "default", "examples"]) {
@@ -300,7 +309,567 @@ function toolGuardListener(execution: any, next: any): any {
   return next();
 }
 
-function createContext(): PluginContext {
+function hostCommand(operation: string, payload: any): any {
+  const response = HostBridge.call(operation, JSON.stringify(payload || {}));
+  const parsed = JSON.parse(response);
+  if (parsed && parsed.ok === false) {
+    const error: any = new Error(parsed.error || operation + " failed");
+    if (parsed.code !== undefined) {
+      error.code = String(parsed.code);
+    }
+    throw error;
+  }
+  return parsed;
+}
+
+function hostAsync(operation: string, payload: any): any {
+  return Promise.resolve().then(() => hostCommand(operation, payload));
+}
+
+function addToolGuard(handler: any, scopeAgentId: string | null): any {
+  const wrapped: any = scopeAgentId === null
+    ? handler
+    : (execution: any): any => {
+      if (!agentMatchesId(execution ? execution.agent : null, scopeAgentId)) {
+        return undefined;
+      }
+      return handler(execution);
+    };
+  toolGuards.push(wrapped);
+  if (toolGuardSubscription === null) {
+    toolGuardSubscription = addEventSubscription("tools/pre-execute", toolGuardListener);
+  }
+  let active = true;
+  return (): void => {
+    if (!active) {
+      return;
+    }
+    active = false;
+    const index = toolGuards.indexOf(wrapped);
+    if (index >= 0) {
+      toolGuards.splice(index, 1);
+    }
+    if (toolGuards.length === 0 && toolGuardSubscription !== null) {
+      const dispose = toolGuardSubscription;
+      toolGuardSubscription = null;
+      dispose();
+    }
+  };
+}
+
+function agentMatchesId(agent: any, id: string): boolean {
+  if (!agent || typeof agent !== "object") {
+    return false;
+  }
+  return String(agent.id || "") === id || String(agent.agentId || "") === id;
+}
+
+function notifySetting(ns: string): void {
+  try {
+    const result = hostCommand("settings.get", { ns: ns });
+    const next = result.value;
+    const previous = settingsValues[ns];
+    settingsValues[ns] = next;
+    const watchers = settingsWatchers[ns];
+    if (watchers) {
+      for (let index = 0; index < watchers.length; index++) {
+        try {
+          watchers[index](next, previous);
+        } catch (error) {
+          HostBridge.log(3, "TypeScript settings watcher failed: " + errorMessage(error));
+        }
+      }
+    }
+    const documentListeners = eventListeners["settings/document-updated"] || [];
+    for (let index = 0; index < documentListeners.length; index++) {
+      documentListeners[index](ns, result.revision);
+    }
+    const updatedListeners = eventListeners["settings/updated"] || [];
+    for (let index = 0; index < updatedListeners.length; index++) {
+      updatedListeners[index](ns, next, previous, "update");
+    }
+  } catch (error) {
+    HostBridge.log(3, "TypeScript settings refresh failed: " + errorMessage(error));
+  }
+}
+
+function settingsWrite(operation: string, payload: any): any {
+  return Promise.resolve().then(() => {
+    hostCommand(operation, payload);
+    notifySetting(payload.ns);
+    return undefined;
+  });
+}
+
+function createSettingsScope(ns: string, initial: any): any {
+  settingsValues[ns] = initial;
+  const scope: any = emptyObject();
+  scope.get = (): any => hostCommand("settings.get", { ns: ns }).value;
+  scope.watch = (callback: any): any => {
+    if (!settingsWatchers[ns]) {
+      settingsWatchers[ns] = [];
+    }
+    settingsWatchers[ns].push(callback);
+    let active = true;
+    return (): void => {
+      if (!active) {
+        return;
+      }
+      active = false;
+      const list = settingsWatchers[ns];
+      if (!list) {
+        return;
+      }
+      const index = list.indexOf(callback);
+      if (index >= 0) {
+        list.splice(index, 1);
+      }
+    };
+  };
+  scope.update = (patch: any): any => settingsWrite("settings.update", { ns: ns, patch: patch });
+  scope.replace = (section: any): any => settingsWrite("settings.replace", { ns: ns, section: section });
+  return scope;
+}
+
+function createSettingsService(): any {
+  const service: any = emptyObject();
+  let status: any = { writable: true, hasDocument: true, documentPath: "" };
+  try {
+    status = hostCommand("settings.status", {});
+  } catch (_) {
+  }
+  service.writable = status.writable === true;
+  service.hasDocument = status.hasDocument === true;
+  service.documentPath = status.documentPath;
+  service.describe = (options?: any): any => {
+    const payload: any = emptyObject();
+    if (options && options.redactSecrets === true) {
+      payload.redactSecrets = true;
+    }
+    const result = hostCommand("settings.describe", payload);
+    service.writable = result.writable === true;
+    service.hasDocument = result.hasDocument === true;
+    if (result.documentPath !== undefined) {
+      service.documentPath = result.documentPath;
+    }
+    return result.namespaces || [];
+  };
+  service.get = (ns: string): any => {
+    try {
+      return hostCommand("settings.get", { ns: ns }).value;
+    } catch (_) {
+      return undefined;
+    }
+  };
+  service.register = (ns: string, schema: any, options?: any): any => {
+    const payload: any = emptyObject();
+    payload.ns = ns;
+    payload.schema = serializeConfigSchema(schema) || {};
+    if (options && options.base !== undefined) {
+      payload.base = options.base;
+    }
+    if (options && options.applies !== undefined) {
+      payload.applies = options.applies;
+    }
+    const result = hostCommand("settings.register", payload);
+    return createSettingsScope(ns, result.value);
+  };
+  service.installSection = (_owner: any, ns: string, schema: any, entry: any, hooks: any): any => {
+    const scope = service.register(ns, schema, { base: entry });
+    if (hooks) {
+      if (typeof hooks.setSource === "function") {
+        hooks.setSource(() => scope.get());
+      }
+      if (typeof hooks.onChange === "function") {
+        hooks.onChange();
+        scope.watch(() => hooks.onChange());
+      }
+    }
+    return scope;
+  };
+  service.configure = (_options?: any, _owner?: any): any => (): void => {};
+  service.update = (ns: string, patch: any, expectedRevision?: any): any => {
+    const payload: any = emptyObject();
+    payload.ns = ns;
+    payload.patch = patch;
+    if (expectedRevision !== undefined) {
+      payload.expectedRevision = expectedRevision;
+    }
+    return settingsWrite("settings.update", payload);
+  };
+  service.replace = (ns: string, section: any, expectedRevision?: any): any => {
+    const payload: any = emptyObject();
+    payload.ns = ns;
+    payload.section = section;
+    if (expectedRevision !== undefined) {
+      payload.expectedRevision = expectedRevision;
+    }
+    return settingsWrite("settings.replace", payload);
+  };
+  service.mutate = (ns: string, ops: any, expectedRevision?: any): any => {
+    const payload: any = emptyObject();
+    payload.ns = ns;
+    payload.ops = ops;
+    if (expectedRevision !== undefined) {
+      payload.expectedRevision = expectedRevision;
+    }
+    return settingsWrite("settings.mutate", payload);
+  };
+  service.prepareDocument = (): any => Promise.resolve().then(() => hostCommand("settings.prepare", {}).path);
+  return service;
+}
+
+function createSessionFacade(id: string): any {
+  const session: any = emptyObject();
+  session.id = id;
+  session.eventAt = (seq: any): any => {
+    const result = hostCommand("sessions.eventAt", { id: id, seq: seq });
+    return result.event === null ? undefined : result.event;
+  };
+  session.snapshotEvents = (from?: any, to?: any): any => {
+    const payload: any = emptyObject();
+    payload.id = id;
+    if (from !== undefined) {
+      payload.from = from;
+    }
+    if (to !== undefined) {
+      payload.to = to;
+    }
+    return hostCommand("sessions.snapshotEvents", payload).events || [];
+  };
+  session.ownEvents = (): any => hostCommand("sessions.ownEvents", { id: id }).events || [];
+  session.append = (type: string, data: any, opts?: any): any => {
+    const payload: any = emptyObject();
+    payload.id = id;
+    payload.type = type;
+    payload.data = data;
+    if (opts && typeof opts === "object") {
+      if (opts.surfaceOp !== undefined) {
+        payload.surfaceOp = opts.surfaceOp;
+      }
+      if (opts.sourceEventSeqs !== undefined) {
+        payload.sourceEventSeqs = opts.sourceEventSeqs;
+      }
+    }
+    return hostCommand("sessions.append", payload).event;
+  };
+  session.deriveMessages = (): any => hostCommand("sessions.deriveMessages", { id: id }).messages || [];
+  Object.defineProperty(session, "events", {
+    get: () => session.snapshotEvents(),
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(session, "cwd", {
+    get: () => session.header ? session.header.cwd : session.workingDirectory,
+    enumerable: false,
+    configurable: true,
+  });
+  return session;
+}
+
+function syncSessionFacade(session: any, snapshot: any): void {
+  if (!snapshot || typeof snapshot !== "object") {
+    return;
+  }
+  session.id = String(snapshot.id || session.id || "");
+  if (snapshot.header !== undefined) {
+    session.header = snapshot.header;
+  }
+  if (snapshot.seq !== undefined) {
+    session.seq = snapshot.seq;
+  }
+  if (snapshot.inheritedEventCount !== undefined) {
+    session.inheritedEventCount = snapshot.inheritedEventCount;
+  }
+  if (snapshot.firstLiveSeq !== undefined) {
+    session.firstLiveSeq = snapshot.firstLiveSeq;
+  }
+  if (snapshot.workingDirectory !== undefined) {
+    session.workingDirectory = snapshot.workingDirectory;
+  }
+  if (snapshot.surface !== undefined) {
+    session.surface = snapshot.surface;
+  }
+}
+
+function makeSessionFacade(snapshot: any): any {
+  const id = String(snapshot && snapshot.id ? snapshot.id : "");
+  if (!id) {
+    return snapshot;
+  }
+  let session = sessionFacades[id];
+  if (!session) {
+    session = createSessionFacade(id);
+    sessionFacades[id] = session;
+  }
+  syncSessionFacade(session, snapshot);
+  return session;
+}
+
+function createInboxFacade(agentId: string, initial: any): any {
+  const inbox: any = emptyObject();
+  let cached = initial || { nextTurn: [], nextStep: [], hasPending: false };
+  function refresh(): any {
+    try {
+      const result = hostCommand("agents.get", { id: agentId });
+      if (result.agent && result.agent.inbox) {
+        cached = result.agent.inbox;
+      }
+    } catch (_) {
+    }
+    return cached;
+  }
+  Object.defineProperty(inbox, "nextTurn", {
+    get: () => refresh().nextTurn || [],
+    enumerable: true,
+    configurable: true,
+  });
+  Object.defineProperty(inbox, "nextStep", {
+    get: () => refresh().nextStep || [],
+    enumerable: true,
+    configurable: true,
+  });
+  Object.defineProperty(inbox, "hasPending", {
+    get: () => refresh().hasPending === true,
+    enumerable: true,
+    configurable: true,
+  });
+  inbox.prepend = (target: string, message: any): any =>
+    hostAsync("agents.inbox.prepend", { id: agentId, target: target, message: message });
+  inbox.append = (target: string, message: any): any =>
+    hostAsync("agents.inbox.append", { id: agentId, target: target, message: message });
+  inbox.remove = (messageId: any): boolean => {
+    const result = hostCommand("agents.inbox.remove", { id: agentId, messageId: String(messageId) });
+    return result.removed === true;
+  };
+  inbox.clear = (): void => {
+    hostCommand("agents.inbox.clear", { id: agentId });
+  };
+  return inbox;
+}
+
+function createAgentFacade(id: string): any {
+  const agent: any = emptyObject();
+  agent.id = id;
+  agent.ctx = createContext(id);
+  agent.session = makeSessionFacade({ id: id, header: { id: id } });
+  agent.inbox = createInboxFacade(id, null);
+  agent.followup = (message: any): void => {
+    hostCommand("agents.followup", { id: id, message: message });
+  };
+  agent.steer = (message: any): void => {
+    hostCommand("agents.steer", { id: id, message: message });
+  };
+  agent.inject = (message: any): void => {
+    hostCommand("agents.inject", { id: id, message: message });
+  };
+  agent.send = (message: any, target: string, wakeup: boolean): void => {
+    hostCommand("agents.send", { id: id, message: message, target: target, wakeup: wakeup });
+  };
+  agent.cancel = (cause: any, options?: any): void => {
+    const payload: any = emptyObject();
+    payload.id = id;
+    if (cause !== undefined) {
+      payload.cause = cause;
+    }
+    if (options && options.keepInbox === true) {
+      payload.keepInbox = true;
+    }
+    hostCommand("agents.cancel", payload);
+  };
+  agent.whenIdle = (): any =>
+    Promise.resolve().then(() => {
+      hostCommand("agents.whenIdle", { id: id });
+      return undefined;
+    });
+  agent.model = {
+    current: (): any => {
+      if (!agent.options) {
+        return undefined;
+      }
+      return {
+        provider: agent.options.provider,
+        model: agent.options.model,
+        reasoningEffort: agent.options.reasoningEffort,
+        maxTokens: agent.options.maxTokens,
+      };
+    },
+  };
+  return agent;
+}
+
+function makeAgentFacade(snapshot: any): any {
+  const id = String(snapshot && snapshot.id ? snapshot.id : "");
+  if (!id) {
+    return snapshot;
+  }
+  let agent = agentFacades[id];
+  if (!agent) {
+    agent = createAgentFacade(id);
+    agentFacades[id] = agent;
+  }
+  agent.id = id;
+  if (snapshot.agentId !== undefined) {
+    agent.agentId = snapshot.agentId;
+  }
+  if (snapshot.status !== undefined) {
+    agent.status = snapshot.status;
+  }
+  if (snapshot.options !== undefined) {
+    agent.options = snapshot.options;
+  }
+  if (snapshot.session !== undefined) {
+    agent.session = makeSessionFacade(snapshot.session);
+  }
+  return agent;
+}
+
+function isAgentSnapshot(value: any): boolean {
+  return Boolean(value && typeof value === "object" && typeof value.id === "string"
+    && typeof value.agentId === "string" && value.session !== undefined);
+}
+
+function isSessionSnapshot(value: any): boolean {
+  return Boolean(value && typeof value === "object" && typeof value.id === "string"
+    && value.header && typeof value.header === "object" && value.header.id === value.id);
+}
+
+function hydrateEventValue(value: any): any {
+  if (Array.isArray(value)) {
+    const array: any[] = [];
+    for (let index = 0; index < value.length; index++) {
+      array.push(hydrateEventValue(value[index]));
+    }
+    return array;
+  }
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (isAgentSnapshot(value)) {
+    return makeAgentFacade(value);
+  }
+  if (isSessionSnapshot(value)) {
+    return makeSessionFacade(value);
+  }
+  const copy: any = emptyObject();
+  const keys = Object.keys(value);
+  for (let index = 0; index < keys.length; index++) {
+    copy[keys[index]] = hydrateEventValue(value[keys[index]]);
+  }
+  return copy;
+}
+
+function hydrateEventArgs(args: any): any[] {
+  const hydrated: any[] = [];
+  if (!Array.isArray(args)) {
+    return hydrated;
+  }
+  for (let index = 0; index < args.length; index++) {
+    hydrated.push(hydrateEventValue(args[index]));
+  }
+  return hydrated;
+}
+
+function createAgentsService(): any {
+  const service: any = emptyObject();
+  service.get = (id: any): any => {
+    const result = hostCommand("agents.get", { id: String(id) });
+    return result.agent ? makeAgentFacade(result.agent) : undefined;
+  };
+  service.list = (): any[] => {
+    const result = hostCommand("agents.list", {});
+    const agents = result.agents || [];
+    const output: any[] = [];
+    for (let index = 0; index < agents.length; index++) {
+      output.push(makeAgentFacade(agents[index]));
+    }
+    return output;
+  };
+  service.roots = (): any[] => {
+    const result = hostCommand("agents.roots", {});
+    const agents = result.agents || [];
+    const output: any[] = [];
+    for (let index = 0; index < agents.length; index++) {
+      output.push(makeAgentFacade(agents[index]));
+    }
+    return output;
+  };
+  service.isOwnedBy = (id: any, owner: any): boolean => {
+    if (!owner) {
+      return false;
+    }
+    const agent = service.get(id);
+    return Boolean(agent && owner && String(agent.agentId || "") === String(owner.agentId || ""));
+  };
+  service.currentInitiator = (): any => undefined;
+  service.withInitiator = (_agent: any, operation: any): any => operation();
+  service.withoutInitiator = (operation: any): any => operation();
+  return service;
+}
+
+function createSessionsService(): any {
+  const service: any = emptyObject();
+  service.get = (id: any): any => {
+    const result = hostCommand("sessions.get", { id: String(id) });
+    return result.session ? makeSessionFacade(result.session) : undefined;
+  };
+  service.list = (): any[] => {
+    const result = hostCommand("sessions.list", {});
+    const sessions = result.sessions || [];
+    const output: any[] = [];
+    for (let index = 0; index < sessions.length; index++) {
+      output.push(makeSessionFacade(sessions[index]));
+    }
+    return output;
+  };
+  service.flush = (session: any): any => {
+    const id = typeof session === "string" ? session : session && session.id ? String(session.id) : "";
+    return Promise.resolve().then(() => {
+      const result = hostCommand("sessions.flush", { id: id });
+      return result.participated === true;
+    });
+  };
+  return service;
+}
+
+function createCapabilitiesService(): any {
+  const service: any = emptyObject();
+  service.call = (operation: string, args?: any): any => hostCommand(operation, args || {});
+  service.readFile = (args: any): any => hostCommand("files.read", args || {});
+  service.writeFile = (args: any): any => hostCommand("files.write", args || {});
+  service.sendHttp = (args: any): any => hostCommand("http.send", args || {});
+  return service;
+}
+
+function eventMatchesScope(eventName: string, args: any[], scopeId: string): boolean {
+  if (eventName.indexOf("agent/") === 0 && args.length > 0 && args[0]) {
+    return agentMatchesId(args[0].agent, scopeId);
+  }
+  if (eventName.indexOf("session/") === 0 && args.length > 0 && args[0]) {
+    return String(args[0].id || "") === scopeId;
+  }
+  if (eventName.indexOf("tools/") === 0 && args.length > 0) {
+    return agentMatchesId(args[0] ? args[0].agent : null, scopeId);
+  }
+  return true;
+}
+
+function runAgentDisposers(agentId: string): void {
+  const list = agentDisposers[agentId];
+  if (!list) {
+    return;
+  }
+  delete agentDisposers[agentId];
+  for (let index = list.length - 1; index >= 0; index--) {
+    try {
+      list[index]();
+    } catch (_) {
+    }
+  }
+}
+
+function createContext(scopeAgentId?: string | null): PluginContext {
+  const scopeId = scopeAgentId === undefined || scopeAgentId === null ? null : String(scopeAgentId);
   const context: any = {
     tools: {
       register(definition: ToolDefinition): () => void {
@@ -333,6 +902,10 @@ function createContext(): PluginContext {
         };
       },
       get(name: string): any {
+        if (scopeId !== null) {
+          const scoped = hostCommand("agents.tools.get", { id: scopeId, name: name });
+          return scoped.tool === null || scoped.tool === undefined ? undefined : scoped.tool;
+        }
         const response = HostBridge.call("tools.get", JSON.stringify({ name: name }));
         const parsed = JSON.parse(response);
         if (!parsed.ok) {
@@ -341,6 +914,10 @@ function createContext(): PluginContext {
         return parsed.tool;
       },
       getAll(): any[] {
+        if (scopeId !== null) {
+          const scoped = hostCommand("agents.tools.list", { id: scopeId });
+          return scoped.tools || [];
+        }
         const response = HostBridge.call("tools.list", "{}");
         const parsed = JSON.parse(response);
         if (!parsed.ok || !Array.isArray(parsed.tools)) {
@@ -349,24 +926,30 @@ function createContext(): PluginContext {
         return parsed.tools;
       },
       guard(handler: (execution: any) => any): () => void {
-        toolGuards.push(handler);
-        if (toolGuardSubscription === null) {
-          toolGuardSubscription = addEventSubscription("tools/pre-execute", toolGuardListener);
+        return addToolGuard(handler, scopeId);
+      },
+      restrict(filter: any): () => void {
+        if (scopeId === null) {
+          throw new Error("tools.restrict() requires an agent-scoped context (agent.ctx)");
         }
+        const payload: any = emptyObject();
+        payload.id = scopeId;
+        if (filter && filter.allow !== undefined) {
+          payload.allow = filter.allow;
+        }
+        if (filter && filter.deny !== undefined) {
+          payload.deny = filter.deny;
+        }
+        const result = hostCommand("agents.tools.restrict", payload);
+        const handle = Number(result.handle || 0);
         let active = true;
         return (): void => {
           if (!active) {
             return;
           }
           active = false;
-          const index = toolGuards.indexOf(handler);
-          if (index >= 0) {
-            toolGuards.splice(index, 1);
-          }
-          if (toolGuards.length === 0 && toolGuardSubscription !== null) {
-            const dispose = toolGuardSubscription;
-            toolGuardSubscription = null;
-            dispose();
+          if (handle > 0) {
+            hostCommand("host.release", { handle: handle });
           }
         };
       },
@@ -402,6 +985,10 @@ function createContext(): PluginContext {
         };
       },
     },
+    settings: createSettingsService(),
+    agents: createAgentsService(),
+    sessions: createSessionsService(),
+    pluginCapabilities: createCapabilitiesService(),
     llm: {
       listProviders(): any[] {
         const response = HostBridge.call("llm.providers", "{}");
@@ -468,13 +1055,22 @@ function createContext(): PluginContext {
       warn(message: string): void { HostBridge.log(2, message); },
       error(message: string): void { HostBridge.log(3, message); },
     },
-    effect: registerEffect,
+    effect(execute: () => any, label?: string): () => void {
+      const dispose = registerEffect(execute, label);
+      if (scopeId !== null) {
+        if (!agentDisposers[scopeId]) {
+          agentDisposers[scopeId] = [];
+        }
+        agentDisposers[scopeId].push(dispose);
+      }
+      return dispose;
+    },
     get(name: string): any {
       if (providedServices[name] !== undefined) {
         return providedServices[name];
       }
-      if (currentContext !== null && currentContext[name] !== undefined) {
-        return currentContext[name];
+      if (context[name] !== undefined) {
+        return context[name];
       }
       return undefined;
     },
@@ -490,24 +1086,36 @@ function createContext(): PluginContext {
       };
     },
     inject(deps: string[], callback: (scoped: PluginContext) => any): () => void {
-      const available = ["tools", "commands", "llm", "systemPrompt", "logger", "pluginCapabilities"];
+      const available = ["tools", "commands", "llm", "systemPrompt", "logger", "pluginCapabilities",
+        "settings", "agents", "sessions"];
       for (let index = 0; index < deps.length; index++) {
         if (available.indexOf(deps[index]) < 0) {
           return (): void => {};
         }
       }
       try {
-        return registerEffect(() => callback(createContext()));
+        return registerEffect(() => callback(createContext(scopeId)));
       } catch (error) {
         HostBridge.log(3, "TypeScript ctx.inject failed: " + errorMessage(error));
         return (): void => {};
       }
     },
     on(event: string, listener: (...args: any[]) => any, _options?: any): () => void {
+      if (scopeId !== null) {
+        const scoped: any = (...args: any[]): any => {
+          if (!eventMatchesScope(event, args, scopeId)) {
+            const next = args.length > 0 && typeof args[args.length - 1] === "function"
+              ? args[args.length - 1]
+              : null;
+            return next ? next() : undefined;
+          }
+          return listener.apply(null, args);
+        };
+        return addEventSubscription(event, scoped);
+      }
       return addEventSubscription(event, listener);
     },
   };
-  currentContext = context;
   return context;
 }
 
@@ -559,6 +1167,21 @@ function stopPlugin(id: string): void {
   for (const name in commandHandlers) {
     delete commandHandlers[name];
   }
+  for (const id in agentDisposers) {
+    runAgentDisposers(id);
+  }
+  for (const name in agentFacades) {
+    delete agentFacades[name];
+  }
+  for (const name in sessionFacades) {
+    delete sessionFacades[name];
+  }
+  for (const name in settingsWatchers) {
+    delete settingsWatchers[name];
+  }
+  for (const name in settingsValues) {
+    delete settingsValues[name];
+  }
   toolGuards.length = 0;
   toolGuardSubscription = null;
   sendResponse(id, true, {});
@@ -570,7 +1193,7 @@ function dispatchWaterfall(id: string, payload: any): void {
     sendResponse(id, true, null);
     return;
   }
-  const args = payload.args || [];
+  const args = hydrateEventArgs(payload.args || []);
   let index = 0;
   let hostNextCalled = false;
   let hostNextValue: any = undefined;
@@ -677,13 +1300,20 @@ function dispatch(requestJson: string): string {
     return "";
   }
   if (request.op === "event") {
-    const listeners = eventListeners[payload.event] || [];
-    const args = payload.args || [];
+    const eventName = payload.event;
+    const listeners = eventListeners[eventName] || [];
+    const args = hydrateEventArgs(payload.args || []);
     for (let index = 0; index < listeners.length; index++) {
       try {
         listeners[index].apply(null, args);
       } catch (error) {
         HostBridge.log(3, "TypeScript event handler failed: " + errorMessage(error));
+      }
+    }
+    if (eventName === "agent/disposed") {
+      const disposed = args.length > 0 && args[0] ? args[0].agent : null;
+      if (disposed && disposed.id) {
+        runAgentDisposers(String(disposed.id));
       }
     }
     return "";
