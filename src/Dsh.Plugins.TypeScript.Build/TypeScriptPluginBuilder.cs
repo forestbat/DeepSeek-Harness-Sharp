@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Formats.Tar;
+using System.IO.Compression;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -19,6 +21,19 @@ public sealed record TypeScriptPluginBuildResult(
     string ManifestPath,
     string ArtifactPath,
     string EntryPath);
+
+/** A fetched plugin source directory; downloaded sources own a workspace that is removed on dispose. */
+public sealed class TypeScriptPluginSource(string directoryPath, string? workspace) : IDisposable
+{
+    public string DirectoryPath { get; } = directoryPath;
+
+    public void Dispose()
+    {
+        if (workspace is null)
+            return;
+        TypeScriptPluginBuilder.RemoveWorkspace(workspace);
+    }
+}
 
 /** Builds a DSH npm/TypeScript host plugin into a hosted SharpTS DLL and dsh-plugin.json package directory. */
 public static class TypeScriptPluginBuilder
@@ -84,6 +99,105 @@ public static class TypeScriptPluginBuilder
             {
             }
         }
+    }
+
+    /** Resolves a local package directory, npm package spec, or github:owner/repo source into a buildable directory. */
+    public static async Task<TypeScriptPluginSource> FetchSourceAsync(string source, string workspaceRoot,
+        CancellationToken cancellationToken = default)
+    {
+        if (Directory.Exists(source))
+            return new TypeScriptPluginSource(Path.GetFullPath(source), null);
+        var workspace = Path.Combine(Path.GetFullPath(workspaceRoot), ".sources", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workspace);
+        try
+        {
+            var pack = Path.Combine(workspace, "pack");
+            Directory.CreateDirectory(pack);
+            await RunExternalAsync("npm",
+                ["pack", NormalizeSourceSpec(source), "--pack-destination", pack], cancellationToken).ConfigureAwait(false);
+            var tarball = Directory.EnumerateFiles(pack, "*.tgz").FirstOrDefault()
+                ?? throw new InvalidOperationException($"npm pack produced no tarball for {source}");
+            var extract = Path.Combine(workspace, "extract");
+            Directory.CreateDirectory(extract);
+            await Task.Run(() => ExtractTarGzip(tarball, extract), cancellationToken)
+                .ConfigureAwait(false);
+            var packageDirectory = FindPackageDirectory(extract)
+                ?? throw new InvalidOperationException($"downloaded package {source} has no package.json");
+            return new TypeScriptPluginSource(packageDirectory, workspace);
+        }
+        catch
+        {
+            RemoveWorkspace(workspace);
+            throw;
+        }
+    }
+
+    internal static void RemoveWorkspace(string workspace)
+    {
+        try
+        {
+            if (Directory.Exists(workspace))
+                Directory.Delete(workspace, recursive: true);
+            var parent = Path.GetDirectoryName(workspace);
+            if (parent is not null && Directory.Exists(parent) && !Directory.EnumerateFileSystemEntries(parent).Any())
+                Directory.Delete(parent);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static void ExtractTarGzip(string archive, string destination)
+    {
+        var tar = Path.Combine(destination, "archive.tar");
+        try
+        {
+            using (var input = File.OpenRead(archive))
+            using (var gzip = new GZipStream(input, CompressionMode.Decompress))
+            using (var output = File.Create(tar))
+                gzip.CopyTo(output);
+            TarFile.ExtractToDirectory(tar, destination, overwriteFiles: true);
+        }
+        finally
+        {
+            if (File.Exists(tar))
+                File.Delete(tar);
+        }
+    }
+
+    private static string NormalizeSourceSpec(string source)
+    {
+        if (source.StartsWith("npm:", StringComparison.OrdinalIgnoreCase))
+            return source[4..];
+        if (source.StartsWith("github:", StringComparison.OrdinalIgnoreCase))
+            return source;
+        if (Uri.TryCreate(source, UriKind.Absolute, out var uri)
+            && uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
+            && uri.Segments.Length >= 3)
+        {
+            var owner = uri.Segments[1].Trim('/');
+            var repo = uri.Segments[2].Trim('/');
+            if (repo.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+                repo = repo[..^4];
+            return $"github:{owner}/{repo}";
+        }
+        return source;
+    }
+
+    private static string? FindPackageDirectory(string extract)
+    {
+        var direct = Path.Combine(extract, "package");
+        if (File.Exists(Path.Combine(direct, "package.json")))
+            return direct;
+        var candidates = Directory.EnumerateFiles(extract, "package.json", SearchOption.AllDirectories)
+            .Select(path => new FileInfo(path))
+            .OrderBy(info => info.FullName.Count(character => character is '/' or '\\'))
+            .ThenBy(info => info.FullName, StringComparer.Ordinal)
+            .ToList();
+        return candidates.Count == 0 ? null : Path.GetDirectoryName(candidates[0].FullName);
     }
 
     public static (string Package, string EntryPath, string? ClientEntry, IReadOnlyList<string> Inject)

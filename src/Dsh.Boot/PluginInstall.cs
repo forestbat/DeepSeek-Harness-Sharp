@@ -25,14 +25,15 @@ public static class PluginInstall
     }
 
     /** Installs one compiled TypeScript package directory (dsh-plugin.json + compiled DLL and its files). */
-    public static string InstallTypeScriptPackage(string sourceDirectory, string pluginsRoot, bool overwrite = false)
+    public static string InstallTypeScriptPackage(string sourceDirectory, string pluginsRoot, bool overwrite = false,
+        string? directoryName = null)
     {
         var source = Path.GetFullPath(sourceDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         if (!TypeScriptPluginManifest.ExistsIn(source))
             throw new InvalidOperationException($"TypeScript plugin directory has no {TypeScriptPluginManifest.FileName}: {source}");
-        var name = Path.GetFileName(source);
-        if (string.IsNullOrWhiteSpace(name))
-            throw new InvalidOperationException($"TypeScript plugin directory name is invalid: {source}");
+        var name = directoryName ?? Path.GetFileName(source);
+        if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new InvalidOperationException($"TypeScript plugin directory name is invalid: {name}");
         var destination = Path.Combine(Path.GetFullPath(pluginsRoot), name);
         if (string.Equals(Path.GetFullPath(source), Path.GetFullPath(destination),
                 OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))

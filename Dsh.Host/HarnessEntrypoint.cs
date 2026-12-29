@@ -104,7 +104,7 @@ public static class HarnessEntrypoint
                     positional.Add(args[index]);
                     positional.Add(args[++index]);
                     break;
-                case "--out" or "--sharpts" or "--esbuild" or "--contract" or "--entry" when index + 1 < args.Length:
+                case "--out" or "--sharpts" or "--esbuild" or "--contract" or "--entry" or "--plugins" when index + 1 < args.Length:
                     positional.Add(args[index]);
                     positional.Add(args[++index]);
                     break;
@@ -224,6 +224,7 @@ public static class HarnessEntrypoint
         string? sharpts = null;
         string? esbuild = null;
         string? contract = null;
+        string? plugins = null;
         for (var index = 1; index < arguments.Count; index++)
         {
             var argument = arguments[index];
@@ -242,6 +243,7 @@ public static class HarnessEntrypoint
                     case "--sharpts": sharpts = value; break;
                     case "--esbuild": esbuild = value; break;
                     case "--contract": contract = value; break;
+                    case "--plugins": plugins = value; break;
                     default:
                         await Console.Error.WriteLineAsync($"dsharp: unknown option \"{argument}\"");
                         return 2;
@@ -259,7 +261,7 @@ public static class HarnessEntrypoint
         }
         if (source is null)
         {
-            await Console.Error.WriteLineAsync("usage: dsharp plugin build <package-dir> --sharpts <SharpTS.dll> [--out <dir>] [--entry <file>] [--esbuild <command>] [--contract <dll>]");
+            await Console.Error.WriteLineAsync("usage: dsharp plugin build <package-dir|npm-spec|github:owner/repo> --sharpts <SharpTS.dll> [--out <dir>] [--plugins <dir>] [--entry <file>] [--esbuild <command>] [--contract <dll>]");
             return 2;
         }
         if (sharpts is null)
@@ -268,20 +270,35 @@ public static class HarnessEntrypoint
             return 2;
         }
         var sourceDirectory = Path.GetFullPath(source);
-        var options = new TypeScriptPluginBuildOptions(
-            sourceDirectory,
-            output ?? Path.Combine(sourceDirectory, "dsh-build"),
-            Path.GetFullPath(sharpts),
-            contract ?? Path.Combine(AppContext.BaseDirectory, "Dsh.Plugins.TypeScript.Contracts.dll"),
-            entry,
-            esbuild ?? "npx --yes esbuild");
+        var outputDirectory = output is not null
+            ? Path.GetFullPath(output)
+            : Directory.Exists(sourceDirectory)
+                ? Path.Combine(sourceDirectory, "dsh-build")
+                : Path.Combine(Environment.CurrentDirectory, "dsh-build");
         try
         {
+            using var fetched = await TypeScriptPluginBuilder.FetchSourceAsync(source, outputDirectory,
+                CancellationToken.None);
+            var options = new TypeScriptPluginBuildOptions(
+                fetched.DirectoryPath,
+                outputDirectory,
+                Path.GetFullPath(sharpts),
+                contract ?? Path.Combine(AppContext.BaseDirectory, "Dsh.Plugins.TypeScript.Contracts.dll"),
+                entry,
+                esbuild ?? "npx --yes esbuild");
             var result = await TypeScriptPluginBuilder.BuildAsync(options);
             await Console.Out.WriteLineAsync($"built {result.Package}: {result.OutputDirectory}");
+            if (plugins is not null)
+            {
+                var installed = PluginInstall.InstallTypeScriptPackage(result.OutputDirectory,
+                    Path.GetFullPath(plugins), overwrite: true,
+                    directoryName: result.Package.Replace('/', '-'));
+                await Console.Out.WriteLineAsync($"installed {result.Package}: {installed}");
+            }
             return 0;
         }
-        catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException
+            or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
             await Console.Error.WriteLineAsync($"dsharp: plugin build failed: {error.Message}");
             return 1;
