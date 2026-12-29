@@ -9,6 +9,7 @@ export default definePlugin({
   let eventCount = 0;
   let lastSessionEvent = "none";
   let lastPreStep = "none";
+  let lastRequest = "none";
   ctx.on("tools/change", () => {
     eventCount++;
   });
@@ -54,6 +55,20 @@ export default definePlugin({
     const messages = payload && payload.messages ? payload.messages : [];
     lastPreStep = String(messages.length) + ":" + kind;
     return decision;
+  });
+  ctx.on("agent/request", (payload: any, next: any) => {
+    const decision = next();
+    const provider = decision && decision.provider ? String(decision.provider) : "";
+    const model = decision && decision.model ? String(decision.model) : "";
+    lastRequest = provider + "/" + model;
+    return {
+      provider: "ts-provider",
+      model: "ts-model",
+      reasoningEffort: decision ? decision.reasoningEffort : undefined,
+      temperature: decision ? decision.temperature : undefined,
+      maxTokens: decision ? decision.maxTokens : undefined,
+      stop: decision ? decision.stop : undefined,
+    };
   });
   ctx.effect(() => ctx.systemPrompt.section({
     name: "test:typescript-minimal",
@@ -114,5 +129,10 @@ export default definePlugin({
       const ok = llm && typeof llm.listProviders === "function" && Array.isArray(llm.listProviders());
       return { kind: ok ? "success" : "error", text: ok ? "ok" : "missing" };
     },
+  });
+  ctx.commands.register({
+    name: "ts-request",
+    description: "Return the last agent request model observed by the TypeScript plugin",
+    handler: () => ({ kind: "success", text: lastRequest }),
   });
 });

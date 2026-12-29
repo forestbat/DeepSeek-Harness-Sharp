@@ -128,6 +128,18 @@ public sealed class TypeScriptPluginTests
                 TestContext.Current.CancellationToken);
             Assert.Equal("1:enter",
                 Assert.IsType<CommandResult.Success>(preStepExecution!.Result).Text);
+            var routed = await app.Ctx.Waterfall(
+                new AgentRequestNotification(new AgentRequestPayload(agent, 1, 1,
+                    TestContext.Current.CancellationToken)),
+                () => ValueTask.FromResult<object?>(
+                    new LlmCallConfig("base-provider", "base-model")));
+            var routedConfig = Assert.IsType<LlmCallConfig>(routed);
+            Assert.Equal("ts-provider", routedConfig.Provider);
+            Assert.Equal("ts-model", routedConfig.Model);
+            var requestExecution = await commands.Execute(agent, "/ts-request",
+                TestContext.Current.CancellationToken);
+            Assert.Equal("base-provider/base-model",
+                Assert.IsType<CommandResult.Success>(requestExecution!.Result).Text);
             var llmExecution = await commands.Execute(agent, "/ts-llm",
                 TestContext.Current.CancellationToken);
             Assert.Equal("ok",

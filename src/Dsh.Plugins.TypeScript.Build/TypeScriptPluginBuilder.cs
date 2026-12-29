@@ -31,6 +31,13 @@ public static class TypeScriptPluginBuilder
         "@deepseek-ai/dsh-llm",
     ];
 
+    private static readonly Dictionary<string, string[]> CompatSpecifiers = new(StringComparer.Ordinal)
+    {
+        ["dsh-session"] = ["@deepseek-ai/dsh-session", "@deepseek-ai/dsh-session/types"],
+        ["dsh-tools-pipeline"] = ["@deepseek-ai/dsh-tools/pipeline"],
+        ["dsh-typert-protocol-remote-info"] = ["@deepseek-ai/dsh-typert-protocol/remote-info"],
+    };
+
     public static async Task<TypeScriptPluginBuildResult> BuildAsync(TypeScriptPluginBuildOptions options,
         CancellationToken cancellationToken = default)
     {
@@ -197,7 +204,15 @@ public static class TypeScriptPluginBuilder
             if (name.StartsWith("compat.", StringComparison.Ordinal))
             {
                 var module = Path.GetFileNameWithoutExtension(name["compat.".Length..]);
-                aliases[$"@deepseek-ai/{module}"] = path;
+                if (CompatSpecifiers.TryGetValue(module, out var specifiers))
+                {
+                    foreach (var specifier in specifiers)
+                        aliases[specifier] = path;
+                }
+                else
+                {
+                    aliases[$"@deepseek-ai/{module}"] = path;
+                }
             }
         }
         foreach (var alias in BuiltinAliases)

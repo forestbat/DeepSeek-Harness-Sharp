@@ -38,6 +38,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private static readonly HashSet<string> WaterfallEventNames = new(StringComparer.Ordinal)
     {
         "agent/pre-step",
+        "agent/request",
         "tools/pre-execute",
         "tools/post-execute",
     };
@@ -901,6 +902,22 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
                     return result;
                 }
                 break;
+            case "agent/request":
+                if (typeName == "Dsh.Llm.LlmCallConfig")
+                {
+                    var type = value.GetType();
+                    var result = new JsonObject
+                    {
+                        ["provider"] = type.GetProperty("Provider")?.GetValue(value) as string,
+                        ["model"] = type.GetProperty("Model")?.GetValue(value) as string,
+                    };
+                    AddIfPresent(result, "reasoningEffort", type.GetProperty("ReasoningEffort")?.GetValue(value));
+                    AddIfPresent(result, "temperature", type.GetProperty("Temperature")?.GetValue(value));
+                    AddIfPresent(result, "maxTokens", type.GetProperty("MaxTokens")?.GetValue(value));
+                    AddIfPresent(result, "stop", type.GetProperty("Stop")?.GetValue(value));
+                    return result;
+                }
+                break;
         }
         return EventValue(value, [], 0);
     }
@@ -918,10 +935,39 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         return eventName switch
         {
             "agent/pre-step" => ConvertPreStepDecision(result, notification),
+            "agent/request" => ConvertLlmCallConfig(result, slot),
             "tools/pre-execute" => ConvertPreToolDecision(result),
             "tools/post-execute" => ConvertPostToolDecision(result),
             _ => slot.NextResult,
         };
+    }
+
+    private static object? ConvertLlmCallConfig(JsonElement result, WaterfallSlot slot)
+    {
+        var configType = FindLoadedType("Dsh.Llm.LlmCallConfig")
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "LlmCallConfig type was not found.");
+        var merged = new JsonObject();
+        if (slot.NextResult is { } fallback
+            && SerializeWaterfallValue("agent/request", fallback) is JsonObject fallbackObject)
+        {
+            foreach (var property in fallbackObject)
+            {
+                if (property.Value is not null)
+                    merged[property.Key] = property.Value.DeepClone();
+            }
+        }
+        if (result.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in result.EnumerateObject())
+            {
+                if (property.Value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+                    continue;
+                merged[property.Name] = JsonNode.Parse(property.Value.GetRawText());
+            }
+        }
+        using var document = JsonDocument.Parse(merged.ToJsonString());
+        var deserialize = FindDshJsonDeserialize(configType);
+        return deserialize.Invoke(null, [document.RootElement.Clone()]);
     }
 
     private static object ConvertPreToolDecision(JsonElement result)
