@@ -16,6 +16,7 @@ export default definePlugin({
   let scopedRestriction: any = null;
   let scopedGuard: any = null;
   let scopedTool: any = null;
+  let createdAgent: any = null;
   ctx.on("tools/change", () => {
     eventCount++;
   });
@@ -271,6 +272,65 @@ export default definePlugin({
         scopedTool = null;
       }
       return { kind: "success", text: "cleared" };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-agent-create",
+    description: "Create an agent through the agents facade",
+    handler: () => ctx.agents.create({}).then((handle: any) => {
+      createdAgent = handle;
+      return {
+        kind: "success",
+        text: String(handle.agent.id) + "|" + String(handle.agent.status)
+          + "|" + String(handle.agent.session.id),
+      };
+    }, (error: any) => ({
+      kind: "error",
+      text: error && error.message ? String(error.message) : String(error),
+    })),
+  });
+  ctx.commands.register({
+    name: "ts-agent-dispose",
+    description: "Dispose the agent created through the agents facade",
+    handler: () => {
+      if (!createdAgent) {
+        return { kind: "success", text: "none" };
+      }
+      const handle = createdAgent;
+      createdAgent = null;
+      return handle.dispose().then(() => ({ kind: "success", text: "disposed" }));
+    },
+  });
+  ctx.commands.register({
+    name: "ts-session-create",
+    description: "Create a session through the sessions facade",
+    input: { hint: "<cwd>" },
+    handler: (invocation: any) => {
+      const cwd = String(invocation && invocation.rawInput ? invocation.rawInput : "").trim();
+      const session = ctx.sessions.create({ meta: { cwd: cwd } });
+      return {
+        kind: "success",
+        text: String(session.id) + "|" + String(session.header.cwd)
+          + "|" + String(session.header.isSeeded),
+      };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-session-fork",
+    description: "Fork a session through the sessions facade",
+    input: { hint: "<session-id>" },
+    handler: (invocation: any) => {
+      const id = String(invocation && invocation.rawInput ? invocation.rawInput : "").trim();
+      const source = ctx.sessions.get(id);
+      if (!source) {
+        return { kind: "error", text: "session missing" };
+      }
+      const child = ctx.sessions.fork(source);
+      return {
+        kind: "success",
+        text: String(child.id) + "|" + String(child.header.parentSession)
+          + "|" + String(child.header.isSeeded),
+      };
     },
   });
   ctx.commands.register({

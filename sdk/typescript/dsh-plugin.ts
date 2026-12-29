@@ -824,6 +824,36 @@ function createAgentsService(): any {
   service.currentInitiator = (): any => undefined;
   service.withInitiator = (_agent: any, operation: any): any => operation();
   service.withoutInitiator = (operation: any): any => operation();
+  service.create = (options?: any): any =>
+    Promise.resolve().then(() => {
+      const result = hostCommand("agents.create", options || {});
+      const agent = makeAgentFacade(result.agent);
+      const handle = Number(result.handle || 0);
+      return {
+        agent: agent,
+        dispose: (): any => Promise.resolve().then(() => {
+          if (handle > 0) {
+            hostCommand("host.release", { handle: handle });
+          }
+          return undefined;
+        }),
+      };
+    });
+  service.resume = (options?: any): any =>
+    Promise.resolve().then(() => {
+      const result = hostCommand("agents.resume", options || {});
+      const agent = makeAgentFacade(result.agent);
+      const handle = Number(result.handle || 0);
+      return {
+        agent: agent,
+        dispose: (): any => Promise.resolve().then(() => {
+          if (handle > 0) {
+            hostCommand("host.release", { handle: handle });
+          }
+          return undefined;
+        }),
+      };
+    });
   return service;
 }
 
@@ -848,6 +878,22 @@ function createSessionsService(): any {
       const result = hostCommand("sessions.flush", { id: id });
       return result.participated === true;
     });
+  };
+  service.create = (options?: any): any => {
+    const result = hostCommand("sessions.create", options || {});
+    return makeSessionFacade(result.session);
+  };
+  service.fork = (source: any, boundary?: any, childSessionId?: any): any => {
+    const payload: any = emptyObject();
+    payload.id = typeof source === "string" ? source : String(source && source.id ? source.id : "");
+    if (boundary !== undefined) {
+      payload.boundary = boundary;
+    }
+    if (childSessionId !== undefined) {
+      payload.childId = childSessionId;
+    }
+    const result = hostCommand("sessions.fork", payload);
+    return makeSessionFacade(result.session);
   };
   return service;
 }

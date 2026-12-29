@@ -65,6 +65,8 @@ internal sealed class PluginHostServiceBridge(
             AgentsPrefix + "list" => ListAgents(),
             AgentsPrefix + "roots" => ListAgentRoots(),
             AgentsPrefix + "get" => GetAgent(arguments),
+            AgentsPrefix + "create" => await CreateAgent(package, arguments, cancellationToken).ConfigureAwait(false),
+            AgentsPrefix + "resume" => await ResumeAgent(package, arguments, cancellationToken).ConfigureAwait(false),
             AgentsPrefix + "followup" => SendAgentMessage(package, arguments, AgentMessageMode.Followup),
             AgentsPrefix + "steer" => SendAgentMessage(package, arguments, AgentMessageMode.Steer),
             AgentsPrefix + "inject" => SendAgentMessage(package, arguments, AgentMessageMode.Inject),
@@ -80,6 +82,8 @@ internal sealed class PluginHostServiceBridge(
             AgentsPrefix + "tools.list" => ScopedTool(arguments, list: true),
             SessionsPrefix + "list" => ListSessions(),
             SessionsPrefix + "get" => GetSession(arguments),
+            SessionsPrefix + "create" => CreateSession(package, arguments),
+            SessionsPrefix + "fork" => ForkSession(package, arguments),
             SessionsPrefix + "flush" => await FlushSession(arguments, cancellationToken).ConfigureAwait(false),
             SessionsPrefix + "deriveMessages" => SessionDeriveMessages(arguments),
             SessionsPrefix + "eventAt" => SessionEventAt(arguments),
@@ -505,6 +509,102 @@ internal sealed class PluginHostServiceBridge(
         return Ok(new JsonObject { ["agent"] = FindAgent(id) is { } agent ? AgentJson(agent) : null });
     }
 
+    private async Task<JsonElement> CreateAgent(string package, JsonElement arguments, CancellationToken cancellationToken)
+    {
+        require(package, PluginPermission.Write);
+        var options = new CreateAgentOptions(
+            SessionId: OptionalSessionId(arguments, "sessionId"),
+            Cwd: MetaString(arguments, "cwd"),
+            AgentOptions: ReadAgentOptions(arguments),
+            AgentPreset: MetaString(arguments, "agentPreset"),
+            Seed: null,
+            InheritedEventCount: null,
+            Setup: null,
+            AgentId: null,
+            DelegationDepth: MetaInt(arguments, "delegationDepth"));
+        var handle = await AgentService().Create(options, cancellationToken).ConfigureAwait(false);
+        var lease = AddLease(package, new ActionDisposable(() =>
+        {
+            handle.Dispose.Dispose();
+            if (handle.Agent is IDisposable disposable)
+                disposable.Dispose();
+            context.Get<SessionStore>(SessionStore.ServiceName, false)?.Release(handle.Agent.Id);
+        }));
+        return Ok(new JsonObject
+        {
+            ["agent"] = AgentJson(handle.Agent),
+            ["handle"] = lease,
+        });
+    }
+
+    private async Task<JsonElement> ResumeAgent(string package, JsonElement arguments, CancellationToken cancellationToken)
+    {
+        require(package, PluginPermission.Write);
+        var id = OptionalSessionId(arguments, "resumeSessionId") ?? OptionalSessionId(arguments, "sessionId")
+            ?? throw new ArgumentException("agents.resume requires resumeSessionId");
+        var handle = await AgentService().Resume(
+            new ResumeAgentOptions(id, ReadAgentOptions(arguments)), cancellationToken).ConfigureAwait(false);
+        var lease = AddLease(package, new ActionDisposable(() =>
+        {
+            handle.Dispose.Dispose();
+            if (handle.Agent is IDisposable disposable)
+                disposable.Dispose();
+            context.Get<SessionStore>(SessionStore.ServiceName, false)?.Release(handle.Agent.Id);
+        }));
+        return Ok(new JsonObject
+        {
+            ["agent"] = AgentJson(handle.Agent),
+            ["handle"] = lease,
+        });
+    }
+
+    private static SessionId? OptionalSessionId(JsonElement arguments, string name)
+    {
+        var value = arguments.TryGetProperty(name, out var property) && property.ValueKind == JsonValueKind.String
+            ? property.GetString()
+            : null;
+        return string.IsNullOrWhiteSpace(value) ? null : SessionId.Create(value);
+    }
+
+    private static string? MetaString(JsonElement arguments, string name)
+    {
+        if (!arguments.TryGetProperty("meta", out var meta) || meta.ValueKind != JsonValueKind.Object)
+            return null;
+        return meta.TryGetProperty(name, out var property) && property.ValueKind == JsonValueKind.String
+            ? property.GetString()
+            : null;
+    }
+
+    private static int? MetaInt(JsonElement arguments, string name)
+    {
+        if (!arguments.TryGetProperty("meta", out var meta) || meta.ValueKind != JsonValueKind.Object)
+            return null;
+        return meta.TryGetProperty(name, out var property) && property.ValueKind == JsonValueKind.Number
+            && property.TryGetInt32(out var value)
+                ? value
+                : null;
+    }
+
+    private static AgentOptions? ReadAgentOptions(JsonElement arguments)
+    {
+        if (!arguments.TryGetProperty("agentOptions", out var options) || options.ValueKind != JsonValueKind.Object)
+            return null;
+        var provider = options.TryGetProperty("provider", out var providerProperty) && providerProperty.ValueKind == JsonValueKind.String
+            ? providerProperty.GetString()
+            : null;
+        var model = options.TryGetProperty("model", out var modelProperty) && modelProperty.ValueKind == JsonValueKind.String
+            ? modelProperty.GetString()
+            : null;
+        var effort = options.TryGetProperty("reasoningEffort", out var effortProperty) && effortProperty.ValueKind == JsonValueKind.String
+            ? effortProperty.GetString()
+            : null;
+        var maxTokens = options.TryGetProperty("maxTokens", out var maxProperty) && maxProperty.ValueKind == JsonValueKind.Number
+            && maxProperty.TryGetInt32(out var value)
+                ? value
+                : (int?)null;
+        return new AgentOptions(provider, model, effort is null ? null : ReasoningEffortId.Create(effort), maxTokens);
+    }
+
     private JsonObject AgentJson(IAgent agent)
     {
         var options = agent.Options;
@@ -722,6 +822,60 @@ internal sealed class PluginHostServiceBridge(
         return Ok(new JsonObject { ["session"] = session is null ? null : SessionJson(session) });
     }
 
+    private JsonElement CreateSession(string package, JsonElement arguments)
+    {
+        require(package, PluginPermission.Write);
+        var id = OptionalSessionId(arguments, "id") ?? SessionId.Create(Guid.NewGuid().ToString("N"));
+        IReadOnlyList<SessionEvent>? seed = null;
+        if (arguments.TryGetProperty("seed", out var seedProperty) && seedProperty.ValueKind == JsonValueKind.Array)
+            seed = DshJson.Deserialize<List<SessionEvent>>(seedProperty) ?? [];
+        var header = new SessionHeader
+        {
+            Version = SessionHeader.SessionFormatVersion,
+            Id = id,
+            CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            Cwd = MetaString(arguments, "cwd"),
+            ParentSession = MetaString(arguments, "parentSession") is { } parent ? SessionId.Create(parent) : null,
+            IsSeeded = seed is not null,
+            Origin = MetaString(arguments, "origin"),
+            DelegationDepth = MetaInt(arguments, "delegationDepth"),
+            AgentPreset = MetaString(arguments, "agentPreset"),
+        };
+        var session = SessionService().Create(id, seed, header, seed?.Count ?? 0);
+        var lease = AddLease(package, new ActionDisposable(() => SessionService().Release(id)));
+        return Ok(new JsonObject
+        {
+            ["session"] = SessionJson(session),
+            ["handle"] = lease,
+        });
+    }
+
+    private JsonElement ForkSession(string package, JsonElement arguments)
+    {
+        require(package, PluginPermission.Write);
+        var source = RequireSession(arguments);
+        var boundary = arguments.TryGetProperty("boundary", out var boundaryProperty)
+            && boundaryProperty.ValueKind == JsonValueKind.Number
+                ? boundaryProperty.GetInt64()
+                : source.Seq;
+        var childId = OptionalSessionId(arguments, "childId") ?? SessionId.Create(Guid.NewGuid().ToString("N"));
+        var seed = source.SnapshotEvents(0, Math.Min(boundary, source.Seq));
+        var header = source.Header with
+        {
+            Id = childId,
+            CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            ParentSession = source.Id,
+            IsSeeded = true,
+        };
+        var session = SessionService().Create(childId, seed, header, seed.Count);
+        var lease = AddLease(package, new ActionDisposable(() => SessionService().Release(childId)));
+        return Ok(new JsonObject
+        {
+            ["session"] = SessionJson(session),
+            ["handle"] = lease,
+        });
+    }
+
     private async Task<JsonElement> FlushSession(JsonElement arguments, CancellationToken cancellationToken)
     {
         var session = RequireSession(arguments);
@@ -867,5 +1021,16 @@ internal sealed class PluginHostServiceBridge(
         Append,
         Remove,
         Clear,
+    }
+
+    private sealed class ActionDisposable(Action dispose) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                dispose();
+        }
     }
 }
