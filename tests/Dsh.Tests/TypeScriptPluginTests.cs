@@ -91,6 +91,17 @@ public sealed class TypeScriptPluginTests
             Assert.True(blocked.IsError);
             Assert.Contains("blocked by ts",
                 string.Concat(blocked.Content.OfType<TextBlock>().Select(block => block.Text)));
+            var guarded = await tools.Execute(new ToolExecutionInput
+            {
+                Name = "ts_echo",
+                Arguments = JsonSerializer.SerializeToElement(new { text = "guarded" }),
+                Agent = agent,
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = TestContext.Current.CancellationToken,
+            });
+            Assert.True(guarded.IsError);
+            Assert.Contains("guarded by ts",
+                string.Concat(guarded.Content.OfType<TextBlock>().Select(block => block.Text)));
             var post = await tools.Execute(new ToolExecutionInput
             {
                 Name = "ts_echo",
@@ -117,6 +128,10 @@ public sealed class TypeScriptPluginTests
                 TestContext.Current.CancellationToken);
             Assert.Equal("1:enter",
                 Assert.IsType<CommandResult.Success>(preStepExecution!.Result).Text);
+            var llmExecution = await commands.Execute(agent, "/ts-llm",
+                TestContext.Current.CancellationToken);
+            Assert.Equal("ok",
+                Assert.IsType<CommandResult.Success>(llmExecution!.Result).Text);
 
             await activation.DeactivateAsync();
             Assert.Null(tools.Get("ts_echo"));

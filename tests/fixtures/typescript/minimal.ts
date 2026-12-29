@@ -18,6 +18,12 @@ export default definePlugin({
       + "|" + String(event && event.seq !== undefined && event.seq !== null ? event.seq : "")
       + "|" + String(event && event.data && event.data.turn !== undefined ? event.data.turn : "");
   });
+  ctx.tools.guard((exec: any) => {
+    if (exec && exec.name === "ts_echo" && exec.arguments && exec.arguments.text === "guarded") {
+      return "guarded by ts";
+    }
+    return undefined;
+  });
   ctx.on("tools/pre-execute", (exec: any, next: any) => {
     if (exec && exec.name === "ts_echo" && exec.arguments && exec.arguments.text === "blocked") {
       return { kind: "deny", reason: "blocked by ts" };
@@ -99,5 +105,14 @@ export default definePlugin({
     name: "ts-prestep",
     description: "Return the last pre-step decision observed by the TypeScript plugin",
     handler: () => ({ kind: "success", text: lastPreStep }),
+  });
+  ctx.commands.register({
+    name: "ts-llm",
+    description: "Check that the llm service facade is exposed to the TypeScript plugin",
+    handler: () => {
+      const llm = ctx.get("llm");
+      const ok = llm && typeof llm.listProviders === "function" && Array.isArray(llm.listProviders());
+      return { kind: ok ? "success" : "error", text: ok ? "ok" : "missing" };
+    },
   });
 });

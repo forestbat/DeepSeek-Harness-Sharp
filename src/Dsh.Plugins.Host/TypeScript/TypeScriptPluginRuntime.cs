@@ -28,6 +28,9 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private const string CommandExecuteOperation = "command.execute";
     private const string EventsSubscribeOperation = "events.on";
     private const string EventsNextOperation = "events.next";
+    private const string LlmProvidersOperation = "llm.providers";
+    private const string LlmModelsOperation = "llm.models";
+    private const string LlmResolveOperation = "llm.resolve";
     private const string ServicesReleaseOperation = "services.release";
     /** System.Text.Json 的默认最大序列化深度为 64; 超过时停止投影, 避免事件载荷里的深链拖垮桥。 */
     private const int MaximumEventProjectionDepth = 64;
@@ -310,6 +313,9 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
                 CommandsRegisterOperation => RegisterCommand(payloadJson),
                 EventsSubscribeOperation => RegisterEventSubscription(payloadJson),
                 EventsNextOperation => InvokeEventNext(payloadJson),
+                LlmProvidersOperation => ListLlmProviders(),
+                LlmModelsOperation => ListLlmModels(payloadJson),
+                LlmResolveOperation => ResolveLlmModel(payloadJson),
                 ServicesReleaseOperation => ReleaseService(payloadJson),
                 _ => ErrorJson($"unsupported bridge operation: {operation}"),
             };
@@ -429,6 +435,84 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         if (Read("TimeoutMs") is { } timeout)
             result["timeoutMs"] = ToNode(timeout);
         return result;
+    }
+
+    private string ListLlmProviders()
+    {
+        var service = _context.Get("llm", strict: false)
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
+                $"TypeScript plugin {_package} requires the llm service.");
+        var method = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .SingleOrDefault(candidate => candidate.Name == "ListProviders"
+                && candidate.GetParameters().Length == 0)
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE",
+                "the llm service does not expose ListProviders()");
+        var providers = method.Invoke(service, null);
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["providers"] = EventValue(providers, [], 0),
+        }.ToJsonString();
+    }
+
+    private string ListLlmModels(string payloadJson)
+    {
+        using var document = JsonDocument.Parse(payloadJson);
+        var provider = document.RootElement.TryGetProperty("provider", out var providerProperty)
+            ? providerProperty.GetString()
+            : null;
+        if (string.IsNullOrWhiteSpace(provider))
+            return ErrorJson("llm.models requires a provider");
+        var sessionId = document.RootElement.TryGetProperty("sessionId", out var sessionProperty)
+            ? sessionProperty.GetString()
+            : null;
+        var service = _context.Get("llm", strict: false)
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
+                $"TypeScript plugin {_package} requires the llm service.");
+        var method = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .SingleOrDefault(candidate => candidate.Name == "ListModels"
+                && candidate.GetParameters().Length == 2
+                && candidate.GetParameters()[0].ParameterType == typeof(string))
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE",
+                "the llm service does not expose ListModels(string, string?)");
+        var models = method.Invoke(service, [provider, sessionId]);
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["models"] = EventValue(models, [], 0),
+        }.ToJsonString();
+    }
+
+    private string ResolveLlmModel(string payloadJson)
+    {
+        using var document = JsonDocument.Parse(payloadJson);
+        var provider = document.RootElement.TryGetProperty("provider", out var providerProperty)
+            ? providerProperty.GetString()
+            : null;
+        var model = document.RootElement.TryGetProperty("model", out var modelProperty)
+            ? modelProperty.GetString()
+            : null;
+        if (string.IsNullOrWhiteSpace(provider) || string.IsNullOrWhiteSpace(model))
+            return ErrorJson("llm.resolve requires provider and model");
+        var sessionId = document.RootElement.TryGetProperty("sessionId", out var sessionProperty)
+            ? sessionProperty.GetString()
+            : null;
+        var service = _context.Get("llm", strict: false)
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
+                $"TypeScript plugin {_package} requires the llm service.");
+        var method = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .SingleOrDefault(candidate => candidate.Name == "ResolveModelInfo"
+                && candidate.GetParameters().Length == 3
+                && candidate.GetParameters()[0].ParameterType == typeof(string)
+                && candidate.GetParameters()[1].ParameterType == typeof(string))
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE",
+                "the llm service does not expose ResolveModelInfo(string, string, string?)");
+        var info = method.Invoke(service, [provider, model, sessionId]);
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["info"] = EventValue(info, [], 0),
+        }.ToJsonString();
     }
 
     private string RegisterCommand(string payloadJson)

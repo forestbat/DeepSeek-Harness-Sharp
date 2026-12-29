@@ -24,9 +24,15 @@ export interface PluginContext {
     register(definition: ToolDefinition): () => void;
     get(name: string): any;
     getAll(): any[];
+    guard(handler: (execution: any) => any): () => void;
   };
   commands: {
     register(definition: any): () => void;
+  };
+  llm: {
+    listProviders(): any[];
+    listModels(provider: string, sessionId?: string): any[];
+    resolveModelInfo(provider: string, model: string, sessionId?: string): any;
   };
   systemPrompt: {
     section(options: any): () => void;
@@ -60,6 +66,8 @@ const eventHandles: any = emptyObject();
 const commandHandlers: any = emptyObject();
 const commandHandles: any = emptyObject();
 const providedServices: any = emptyObject();
+const toolGuards: any[] = [];
+let toolGuardSubscription: any = null;
 let currentContext: any = null;
 
 function copyAnnotations(source: any, target: any): void {
@@ -238,6 +246,60 @@ function registerEffect(execute: () => any, _label?: string): () => void {
   return (): void => {};
 }
 
+function addEventSubscription(event: string, listener: (...args: any[]) => any): () => void {
+  if (!eventListeners[event]) {
+    eventListeners[event] = [];
+  }
+  eventListeners[event].push(listener);
+  if (eventHandles[event] === undefined) {
+    const response = HostBridge.call("events.on", JSON.stringify({ event: event }));
+    const parsed = JSON.parse(response);
+    if (!parsed.ok) {
+      eventListeners[event].pop();
+      throw new Error(parsed.error || "event subscription failed");
+    }
+    eventHandles[event] = Number(parsed.handle);
+  }
+  let active = true;
+  return (): void => {
+    if (!active) {
+      return;
+    }
+    active = false;
+    const listeners = eventListeners[event];
+    if (listeners) {
+      const index = listeners.indexOf(listener);
+      if (index >= 0) {
+        listeners.splice(index, 1);
+      }
+      if (listeners.length === 0) {
+        const handle = eventHandles[event];
+        if (handle !== undefined) {
+          delete eventHandles[event];
+          releaseHostHandle("services.release", Number(handle));
+        }
+      }
+    }
+  };
+}
+
+function toolGuardListener(execution: any, next: any): any {
+  for (let index = 0; index < toolGuards.length; index++) {
+    const outcome = toolGuards[index](execution);
+    if (outcome === undefined || outcome === null) {
+      continue;
+    }
+    if (typeof outcome === "string") {
+      return { kind: "deny", reason: outcome };
+    }
+    if (typeof outcome === "object" && outcome.kind === undefined && outcome.reason !== undefined) {
+      return { kind: "deny", reason: String(outcome.reason) };
+    }
+    return outcome;
+  }
+  return next();
+}
+
 function createContext(): PluginContext {
   const context: any = {
     tools: {
@@ -286,6 +348,28 @@ function createContext(): PluginContext {
         }
         return parsed.tools;
       },
+      guard(handler: (execution: any) => any): () => void {
+        toolGuards.push(handler);
+        if (toolGuardSubscription === null) {
+          toolGuardSubscription = addEventSubscription("tools/pre-execute", toolGuardListener);
+        }
+        let active = true;
+        return (): void => {
+          if (!active) {
+            return;
+          }
+          active = false;
+          const index = toolGuards.indexOf(handler);
+          if (index >= 0) {
+            toolGuards.splice(index, 1);
+          }
+          if (toolGuards.length === 0 && toolGuardSubscription !== null) {
+            const dispose = toolGuardSubscription;
+            toolGuardSubscription = null;
+            dispose();
+          }
+        };
+      },
     },
     commands: {
       register(definition: any): () => void {
@@ -316,6 +400,39 @@ function createContext(): PluginContext {
             releaseHostHandle("services.release", handle);
           }
         };
+      },
+    },
+    llm: {
+      listProviders(): any[] {
+        const response = HostBridge.call("llm.providers", "{}");
+        const parsed = JSON.parse(response);
+        if (!parsed.ok || !Array.isArray(parsed.providers)) {
+          return [];
+        }
+        return parsed.providers;
+      },
+      listModels(provider: string, sessionId?: string): any[] {
+        const response = HostBridge.call("llm.models", JSON.stringify({
+          provider: provider,
+          sessionId: sessionId,
+        }));
+        const parsed = JSON.parse(response);
+        if (!parsed.ok || !Array.isArray(parsed.models)) {
+          return [];
+        }
+        return parsed.models;
+      },
+      resolveModelInfo(provider: string, model: string, sessionId?: string): any {
+        const response = HostBridge.call("llm.resolve", JSON.stringify({
+          provider: provider,
+          model: model,
+          sessionId: sessionId,
+        }));
+        const parsed = JSON.parse(response);
+        if (!parsed.ok) {
+          return undefined;
+        }
+        return parsed.info;
       },
     },
     systemPrompt: {
@@ -373,7 +490,7 @@ function createContext(): PluginContext {
       };
     },
     inject(deps: string[], callback: (scoped: PluginContext) => any): () => void {
-      const available = ["tools", "commands", "systemPrompt", "logger", "pluginCapabilities"];
+      const available = ["tools", "commands", "llm", "systemPrompt", "logger", "pluginCapabilities"];
       for (let index = 0; index < deps.length; index++) {
         if (available.indexOf(deps[index]) < 0) {
           return (): void => {};
@@ -387,40 +504,7 @@ function createContext(): PluginContext {
       }
     },
     on(event: string, listener: (...args: any[]) => any, _options?: any): () => void {
-      if (!eventListeners[event]) {
-        eventListeners[event] = [];
-      }
-      eventListeners[event].push(listener);
-      if (eventHandles[event] === undefined) {
-        const response = HostBridge.call("events.on", JSON.stringify({ event: event }));
-        const parsed = JSON.parse(response);
-        if (!parsed.ok) {
-          eventListeners[event].pop();
-          throw new Error(parsed.error || "event subscription failed");
-        }
-        eventHandles[event] = Number(parsed.handle);
-      }
-      let active = true;
-      return (): void => {
-        if (!active) {
-          return;
-        }
-        active = false;
-        const listeners = eventListeners[event];
-        if (listeners) {
-          const index = listeners.indexOf(listener);
-          if (index >= 0) {
-            listeners.splice(index, 1);
-          }
-          if (listeners.length === 0) {
-            const handle = eventHandles[event];
-            if (handle !== undefined) {
-              delete eventHandles[event];
-              releaseHostHandle("services.release", Number(handle));
-            }
-          }
-        }
-      };
+      return addEventSubscription(event, listener);
     },
   };
   currentContext = context;
@@ -475,6 +559,8 @@ function stopPlugin(id: string): void {
   for (const name in commandHandlers) {
     delete commandHandlers[name];
   }
+  toolGuards.length = 0;
+  toolGuardSubscription = null;
   sendResponse(id, true, {});
 }
 
