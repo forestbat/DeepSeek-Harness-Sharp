@@ -32,7 +32,8 @@ public sealed record PluginSandboxInspection(PluginSandboxMetadata[] Packages, s
 public sealed record PluginSandboxLoadRequest(string? ArtifactPath, string Package, JsonElement Configuration);
 public sealed record PluginSandboxUnloadRequest(string Package);
 public sealed record PluginSandboxInvokeRequest(string Package, int ToolId, JsonElement Arguments, string Invocation);
-public sealed record PluginSandboxToolRequest(string Package, int ToolId, string Name, string Description, JsonElement Parameters);
+public sealed record PluginSandboxToolRequest(string Package, int ToolId, string Name, string Description, JsonElement Parameters,
+    JsonElement? OutputSchema = null, long? TimeoutMs = null);
 public sealed record PluginSandboxUnregisterTool(string Package, int ToolId);
 public sealed record PluginSandboxHostCall(string Package, string? Invocation, string Operation, JsonElement Arguments);
 public sealed record PluginSandboxLog(string Package, int Level, string Message);

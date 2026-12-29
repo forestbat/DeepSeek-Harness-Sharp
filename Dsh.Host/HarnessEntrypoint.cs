@@ -1,5 +1,6 @@
 using Dsh.Boot;
 using Dsh.Plugins;
+using Dsh.Plugins.TypeScript.Build;
 
 using Dsh.Runtime;
 using Dsh.ScriptHost;
@@ -103,6 +104,10 @@ public static class HarnessEntrypoint
                     positional.Add(args[index]);
                     positional.Add(args[++index]);
                     break;
+                case "--out" or "--sharpts" or "--esbuild" or "--contract" or "--entry" when index + 1 < args.Length:
+                    positional.Add(args[index]);
+                    positional.Add(args[++index]);
+                    break;
                 case "--help" or "-h":
                     PrintUsage();
                     return 0;
@@ -194,6 +199,8 @@ public static class HarnessEntrypoint
                 return await RunStorageCommandAsync(harnessHome, positional.Skip(1).ToList());
             case "config":
                 return await RunConfigCommandAsync(positional.Skip(1).ToList());
+            case "plugin":
+                return await RunPluginCommandAsync(positional.Skip(1).ToList());
             case "register-terminal":
                 return await TerminalEntryRegistration.RegisterAsync(Console.Out);
             case null:
@@ -201,6 +208,83 @@ public static class HarnessEntrypoint
             default:
                 return await BootCli.RunHeadlessAsync(harnessHome, string.Join(' ', positional), runtimeFactory:
                     global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+        }
+    }
+
+    private static async Task<int> RunPluginCommandAsync(List<string> arguments)
+    {
+        if (arguments.FirstOrDefault() != "build")
+        {
+            await Console.Error.WriteLineAsync("dsharp: plugin requires a subcommand (build)");
+            return 2;
+        }
+        string? source = null;
+        string? output = null;
+        string? entry = null;
+        string? sharpts = null;
+        string? esbuild = null;
+        string? contract = null;
+        for (var index = 1; index < arguments.Count; index++)
+        {
+            var argument = arguments[index];
+            if (argument.StartsWith("--", StringComparison.Ordinal))
+            {
+                if (index + 1 >= arguments.Count)
+                {
+                    await Console.Error.WriteLineAsync($"dsharp: option {argument} requires a value");
+                    return 2;
+                }
+                var value = arguments[++index];
+                switch (argument)
+                {
+                    case "--out": output = value; break;
+                    case "--entry": entry = value; break;
+                    case "--sharpts": sharpts = value; break;
+                    case "--esbuild": esbuild = value; break;
+                    case "--contract": contract = value; break;
+                    default:
+                        await Console.Error.WriteLineAsync($"dsharp: unknown option \"{argument}\"");
+                        return 2;
+                }
+            }
+            else if (source is null)
+            {
+                source = argument;
+            }
+            else
+            {
+                await Console.Error.WriteLineAsync($"dsharp: unexpected argument \"{argument}\"");
+                return 2;
+            }
+        }
+        if (source is null)
+        {
+            await Console.Error.WriteLineAsync("usage: dsharp plugin build <package-dir> --sharpts <SharpTS.dll> [--out <dir>] [--entry <file>] [--esbuild <command>] [--contract <dll>]");
+            return 2;
+        }
+        if (sharpts is null)
+        {
+            await Console.Error.WriteLineAsync("dsharp: plugin build requires --sharpts <SharpTS.dll>");
+            return 2;
+        }
+        var sourceDirectory = Path.GetFullPath(source);
+        var options = new TypeScriptPluginBuildOptions(
+            sourceDirectory,
+            output ?? Path.Combine(sourceDirectory, "dsh-build"),
+            Path.GetFullPath(sharpts),
+            contract ?? Path.Combine(AppContext.BaseDirectory, "Dsh.Plugins.TypeScript.Contracts.dll"),
+            entry,
+            esbuild ?? "npx --yes esbuild");
+        try
+        {
+            var result = await TypeScriptPluginBuilder.BuildAsync(options);
+            await Console.Out.WriteLineAsync($"built {result.Package}: {result.OutputDirectory}");
+            return 0;
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            await Console.Error.WriteLineAsync($"dsharp: plugin build failed: {error.Message}");
+            return 1;
         }
     }
 

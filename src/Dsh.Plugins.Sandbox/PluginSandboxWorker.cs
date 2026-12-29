@@ -531,6 +531,21 @@ internal static class PluginSandboxWorker
 
         internal static Artifact Open(string path)
         {
+            var packageDirectory = System.IO.Path.GetDirectoryName(path);
+            if (RuntimeFeature.IsDynamicCodeSupported && packageDirectory is not null
+                && TypeScriptPluginManifest.ExistsIn(packageDirectory))
+            {
+                var typeScriptHost = new PluginHost();
+                var typeScript = typeScriptHost.TryLoadTypeScriptPackage(packageDirectory);
+                if (typeScript.Managed is { } managed && typeScript.Skipped.Count == 0)
+                    return new Artifact(path, typeScriptHost, managed.Context, null);
+                foreach (var package in typeScriptHost.Catalog.PackageNames.ToArray())
+                    typeScriptHost.Catalog.Remove(package);
+                var skipped = string.Join("; ", typeScript.Skipped.Select(skip => skip.Reason));
+                throw new InvalidOperationException(skipped.Length == 0
+                    ? "TypeScript artifact has no compatible plugin manifest."
+                    : $"TypeScript artifact load failed: {skipped}");
+            }
             if (RuntimeFeature.IsDynamicCodeSupported && PluginHost.InspectForm(path) == PluginForm.ManagedAssembly)
             {
                 var host = new PluginHost { SharedPool = new SharedAssemblyPool(PluginHost.SharedPoolDirectory(path)) };
@@ -561,6 +576,9 @@ internal static class PluginSandboxWorker
             }
             if (Host is not null)
             {
+                if (Host.Catalog.Descriptors.Any(descriptor => descriptor.Form == PluginForm.CompiledTypeScript)
+                    && Context is not null)
+                    PluginHost.ReleaseTypeScriptEphemerons(Context);
                 foreach (var package in Host.Catalog.PackageNames.ToArray())
                     Host.Catalog.Remove(package);
                 Host.SharedPool?.Release(SharedDependencies);

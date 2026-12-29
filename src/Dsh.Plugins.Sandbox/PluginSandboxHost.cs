@@ -136,6 +136,13 @@ internal sealed class PluginSandboxHost : PluginHost, IDisposable
         {
             if (Path.GetFileName(child) == SharedPoolDirectoryName)
                 continue;
+            if (TypeScriptPluginManifest.ExistsIn(child))
+            {
+                var manifest = TypeScriptPluginManifest.TryRead(child, out _);
+                if (manifest is not null)
+                    yield return Path.GetFullPath(Path.Combine(child, manifest.Artifact));
+                continue;
+            }
             foreach (var file in Directory.EnumerateFiles(child).OrderBy(path => path, StringComparer.Ordinal))
                 if (IsArtifact(file))
                     yield return Path.GetFullPath(file);

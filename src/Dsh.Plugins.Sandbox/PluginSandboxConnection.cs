@@ -190,7 +190,11 @@ internal sealed class PluginSandboxConnection : IAsyncDisposable
                 || string.IsNullOrWhiteSpace(request.Name) || request.Parameters.ValueKind != JsonValueKind.Object)
                 throw new ArgumentException("The isolated worker tool registration is invalid or exceeds the tool limit.");
             var definition = new PluginToolDefinition(request.Name, request.Description, request.Parameters,
-                (arguments, signal) => InvokeAsync(binding, request.ToolId, arguments, null, signal));
+                (arguments, signal) => InvokeAsync(binding, request.ToolId, arguments, null, signal))
+            {
+                OutputSchema = request.OutputSchema,
+                TimeoutMs = request.TimeoutMs,
+            };
             var lease = binding.Host.RegisterTool(definition,
                 (arguments, execution, signal) => InvokeAsync(binding, request.ToolId, arguments, execution, signal));
             _tools.Add((request.Package, request.ToolId), lease);

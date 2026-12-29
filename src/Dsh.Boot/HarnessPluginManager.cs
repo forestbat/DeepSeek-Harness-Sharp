@@ -214,6 +214,7 @@ public sealed class HarnessPluginManager : IDisposable
     {
         PluginForm.CompiledIn => "compiled-in",
         PluginForm.ManagedAssembly => "managed-assembly",
+        PluginForm.CompiledTypeScript => "compiled-typescript",
         PluginForm.NativeLibrary => "native-library",
         _ => null,
     };
@@ -254,11 +255,42 @@ public sealed class HarnessPluginManager : IDisposable
         var spec = packageOrPath.Trim();
         if (spec.Length == 0)
             return "usage: /plugins add <package|path>";
+        if (Directory.Exists(spec))
+            return await AddFromDirectoryAsync(spec, commit, cancellationToken);
         if (IsLibraryPath(spec) || File.Exists(spec))
             return await AddFromPathAsync(spec, commit, cancellationToken);
         if (IsKnown(spec))
             return await EnableCoreAsync(spec, commit);
         return $"plugin package not found: {spec}";
+    }
+
+    private async Task<string> AddFromDirectoryAsync(string spec, SettingsCommit? commit, CancellationToken signal)
+    {
+        signal.ThrowIfCancellationRequested();
+        var source = Path.GetFullPath(spec);
+        var manifest = TypeScriptPluginManifest.TryRead(source, out var failure);
+        if (manifest is null)
+            return $"plugin directory is not a compiled TypeScript package: {failure ?? source}";
+        await PersistAsync(manifest.Package, existing => Toggled(existing, enabled: true), commit);
+        string installDirectory;
+        try
+        {
+            installDirectory = PluginInstall.InstallTypeScriptPackage(source, _pluginsDirectory);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return $"plugin install failed: {error.Message}";
+        }
+        var loaded = _host.TryLoadTypeScriptPackage(installDirectory);
+        if (loaded.Managed is null)
+        {
+            var reasons = string.Join("; ", loaded.Skipped.Select(skip => skip.Reason));
+            return reasons.Length == 0 ? "plugin load failed: no packages were registered" : $"plugin load failed: {reasons}";
+        }
+        Track(new PluginScanResult([loaded.Managed with { InstallDirectory = installDirectory }], [], loaded.Skipped));
+        foreach (var skip in loaded.Skipped)
+            _composition.Root.Logger.Warn("%s", $"plugin skipped: {Path.GetFileName(skip.File)}: {skip.Reason}");
+        return string.Join('\n', await ActivatePackagesAsync([manifest.Package]));
     }
 
     public async Task<string> RemoveAsync(string package, bool force = false,
@@ -463,6 +495,8 @@ public sealed class HarnessPluginManager : IDisposable
         var path = Path.GetFullPath(spec);
         if (!File.Exists(path))
             return $"plugin file not found: {path}";
+        if (Path.GetDirectoryName(path) is { } packageDirectory && TypeScriptPluginManifest.ExistsIn(packageDirectory))
+            return await AddFromDirectoryAsync(packageDirectory, commit, signal);
         var packages = _sandbox is not null
             ? await _sandbox.InspectPackagesAsync(path, signal)
             : InspectLegacyPackages(path);
@@ -489,6 +523,17 @@ public sealed class HarnessPluginManager : IDisposable
     {
         var parentDirectory = Path.GetDirectoryName(installPath)!;
         var directory = IsInstallationDirectory(parentDirectory) ? parentDirectory : null;
+        if (TypeScriptPluginManifest.ExistsIn(parentDirectory))
+        {
+            var loaded = _host.TryLoadTypeScriptPackage(parentDirectory);
+            if (loaded.Managed is null)
+            {
+                var reasons = string.Join("; ", loaded.Skipped.Select(skip => skip.Reason));
+                return reasons.Length == 0 ? "plugin load failed: no packages were registered" : $"plugin load failed: {reasons}";
+            }
+            Track(new PluginScanResult([loaded.Managed with { InstallDirectory = directory }], [], loaded.Skipped));
+            return string.Join('\n', await ActivatePackagesAsync([loaded.Managed.Package]));
+        }
         if (_sandbox is not null)
         {
             var loaded = await _sandbox.LoadAsync(installPath, signal);
@@ -575,8 +620,26 @@ public sealed class HarnessPluginManager : IDisposable
         if (string.IsNullOrWhiteSpace(artifactPath))
             return (null, null);
         var fullPath = Path.GetFullPath(artifactPath.Trim());
+        if (Directory.Exists(fullPath) && TypeScriptPluginManifest.ExistsIn(fullPath))
+        {
+            var manifest = TypeScriptPluginManifest.TryRead(fullPath, out var failure);
+            if (manifest is null)
+                return (null, $"plugin directory is invalid: {failure}");
+            return string.Equals(manifest.Package, package, StringComparison.Ordinal)
+                ? (fullPath, null)
+                : (null, $"plugin {package} was not found in {fullPath}");
+        }
         if (!File.Exists(fullPath))
             return (null, $"plugin file not found: {fullPath}");
+        if (Path.GetDirectoryName(fullPath) is { } packageDirectory && TypeScriptPluginManifest.ExistsIn(packageDirectory))
+        {
+            var manifest = TypeScriptPluginManifest.TryRead(packageDirectory, out var failure);
+            if (manifest is null)
+                return (null, $"plugin directory is invalid: {failure}");
+            return string.Equals(manifest.Package, package, StringComparison.Ordinal)
+                ? (packageDirectory, null)
+                : (null, $"plugin {package} was not found in {fullPath}");
+        }
         var inspected = _sandbox is not null
             ? await _sandbox.InspectPackagesAsync(fullPath, signal)
             : InspectLegacyPackages(fullPath);
@@ -620,6 +683,16 @@ public sealed class HarnessPluginManager : IDisposable
     {
         try
         {
+            if (Directory.Exists(sourcePath))
+            {
+                var installedDirectory = PluginInstall.InstallTypeScriptPackage(sourcePath, _pluginsDirectory, overwrite: true);
+                var manifest = TypeScriptPluginManifest.TryRead(installedDirectory, out var failure)
+                    ?? throw new InvalidOperationException(failure ?? "invalid TypeScript plugin manifest");
+                if (previousDirectory is not null && !PathsEqual(previousDirectory, installedDirectory))
+                    UninstallInstalled(package);
+                _installedDirectories[package] = installedDirectory;
+                return (Path.Combine(installedDirectory, manifest.Artifact), null);
+            }
             var installed = PluginInstall.Install(sourcePath, _pluginsDirectory, overwrite: true);
             var directory = Path.GetDirectoryName(installed)!;
             if (previousDirectory is not null && !PathsEqual(previousDirectory, directory))
@@ -716,6 +789,20 @@ public sealed class HarnessPluginManager : IDisposable
         {
             if (Path.GetFileName(subdirectory) == PluginHost.SharedPoolDirectoryName)
                 continue;
+            if (TypeScriptPluginManifest.ExistsIn(subdirectory))
+            {
+                var manifest = TypeScriptPluginManifest.TryRead(subdirectory, out var manifestFailure);
+                if (manifest is null)
+                {
+                    _composition.Root.Logger.Warn("%s", $"plugin skipped: {Path.GetFileName(subdirectory)}: {manifestFailure}");
+                    continue;
+                }
+                var artifact = Path.GetFullPath(Path.Combine(subdirectory, manifest.Artifact));
+                if (tracked.Contains(artifact))
+                    continue;
+                TrackTypeScriptPackage(subdirectory);
+                continue;
+            }
             foreach (var file in Directory.EnumerateFiles(subdirectory).OrderBy(path => path, StringComparer.Ordinal))
             {
                 var fullPath = Path.GetFullPath(file);
@@ -727,6 +814,12 @@ public sealed class HarnessPluginManager : IDisposable
 
     private void LoadUntrackedFile(string fullPath, string subdirectory)
     {
+        var packageDirectory = Path.GetDirectoryName(fullPath)!;
+        if (TypeScriptPluginManifest.ExistsIn(packageDirectory))
+        {
+            TrackTypeScriptPackage(packageDirectory);
+            return;
+        }
         if (Path.GetExtension(fullPath).Equals(".dll", StringComparison.OrdinalIgnoreCase) && RuntimeFeature.IsDynamicCodeSupported)
         {
             try
@@ -753,6 +846,15 @@ public sealed class HarnessPluginManager : IDisposable
         var native = _host.LoadNativePlugin(fullPath, _nativeBridge);
         if (native.Succeeded)
             Track(new PluginScanResult([], [native.Plugin!], []));
+    }
+
+    private void TrackTypeScriptPackage(string packageDirectory)
+    {
+        var loaded = _host.TryLoadTypeScriptPackage(packageDirectory);
+        foreach (var skip in loaded.Skipped)
+            _composition.Root.Logger.Warn("%s", $"plugin skipped: {Path.GetFileName(skip.File)}: {skip.Reason}");
+        if (loaded.Managed is { } managed)
+            Track(new PluginScanResult([managed], [], []));
     }
 
     private static bool PathsEqual(string left, string right)
@@ -930,6 +1032,9 @@ public sealed class HarnessPluginManager : IDisposable
     {
         if (reclaim && _loadedContexts.Remove(package, out var context))
         {
+            if (_host.Catalog.TryDescribe(package, out var descriptor)
+                && descriptor.Form == PluginForm.CompiledTypeScript)
+                PluginHost.ReleaseTypeScriptEphemerons(context);
             _host.Catalog.Remove(package);
             _sharedDependencies.Remove(package, out var shared);
             // One assembly can register several packages; unload its ALC and shared lease only after the last registration is gone.
@@ -962,7 +1067,7 @@ public sealed class HarnessPluginManager : IDisposable
             || _settings.Plugins.ContainsKey(package);
 
     private bool IsManaged(string package)
-        => Descriptor(package)?.Form == PluginForm.ManagedAssembly;
+        => Descriptor(package)?.Form is PluginForm.ManagedAssembly or PluginForm.CompiledTypeScript;
 
     private PluginDescriptor? Descriptor(string package)
         => _host.Catalog.TryDescribe(package, out var descriptor) ? descriptor : null;
@@ -979,6 +1084,7 @@ public sealed class HarnessPluginManager : IDisposable
         {
             PluginForm.CompiledIn => "compiled-in",
             PluginForm.ManagedAssembly => "managed-assembly",
+            PluginForm.CompiledTypeScript => "compiled-typescript",
             _ => "native-library",
         };
         return descriptor.Capabilities.HasFlag(PluginCapabilities.Unload) ? $"{form}, reclaimable" : form;
@@ -1039,6 +1145,9 @@ public sealed class HarnessPluginManager : IDisposable
                     _host.Catalog.Remove(package);
         foreach (var group in _loadedContexts.GroupBy(entry => entry.Value))
         {
+            if (group.Any(entry => _host.Catalog.TryDescribe(entry.Key, out var descriptor)
+                && descriptor.Form == PluginForm.CompiledTypeScript))
+                PluginHost.ReleaseTypeScriptEphemerons(group.Key);
             foreach (var entry in group)
                 _host.Catalog.Remove(entry.Key);
             if (_sharedDependencies.TryGetValue(group.First().Key, out var shared))

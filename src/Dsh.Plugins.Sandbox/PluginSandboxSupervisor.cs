@@ -195,7 +195,8 @@ internal sealed class PluginSandboxSupervisor(Context context, PluginExecutionEn
             || name.Contains(".so.", StringComparison.OrdinalIgnoreCase)
             || name.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase)
             || name.EndsWith(".deps.json", StringComparison.OrdinalIgnoreCase)
-            || name.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase);
+            || name.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase)
+            || name.Equals(TypeScriptPluginManifest.FileName, StringComparison.OrdinalIgnoreCase);
     }
 
     private static void CopyFile(string source, string destination)
