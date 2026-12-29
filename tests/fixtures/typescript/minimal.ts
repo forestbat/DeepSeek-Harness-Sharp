@@ -7,8 +7,15 @@ export default definePlugin({
 }, (ctx, config) => {
   const prefix = config && config.prefix ? String(config.prefix) : "echo";
   let eventCount = 0;
+  let lastSessionEvent = "none";
   ctx.on("tools/change", () => {
     eventCount++;
+  });
+  ctx.on("session/event", (session: any, event: any) => {
+    lastSessionEvent = String(session && session.id ? session.id : "")
+      + "|" + String(event && event.type ? event.type : "")
+      + "|" + String(event && event.seq !== undefined && event.seq !== null ? event.seq : "")
+      + "|" + String(event && event.data && event.data.turn !== undefined ? event.data.turn : "");
   });
   ctx.effect(() => ctx.systemPrompt.section({
     name: "test:typescript-minimal",
@@ -36,4 +43,24 @@ export default definePlugin({
       return { text: prefix + ":" + args.text, count: args.text.length, events: eventCount };
     },
   }));
+  ctx.commands.register({
+    name: "ts-echo",
+    description: "Echo text through a compiled TypeScript plugin command",
+    input: { hint: "<text>" },
+    handler: (invocation: any) => {
+      const tools = ctx.get("tools");
+      const existing = tools && typeof tools.get === "function" ? tools.get("ts_echo") : undefined;
+      const all = tools && typeof tools.getAll === "function" ? tools.getAll() : [];
+      const state = existing && all.length > 0 ? "ok" : "missing";
+      return {
+        kind: existing ? "success" : "error",
+        text: prefix + ":" + String(invocation && invocation.rawInput ? invocation.rawInput : "") + ":" + state,
+      };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-event",
+    description: "Return the last session event observed by the TypeScript plugin",
+    handler: () => ({ kind: "success", text: lastSessionEvent }),
+  });
 });

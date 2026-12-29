@@ -22,6 +22,11 @@ export interface ToolDefinition {
 export interface PluginContext {
   tools: {
     register(definition: ToolDefinition): () => void;
+    get(name: string): any;
+    getAll(): any[];
+  };
+  commands: {
+    register(definition: any): () => void;
   };
   systemPrompt: {
     section(options: any): () => void;
@@ -42,6 +47,7 @@ export interface PluginContext {
 
 let applyPlugin: any = null;
 let configSchema: any = null;
+let configSchemaInfo: any = null;
 const disposers: Array<() => void> = [];
 function emptyObject(): any {
   return JSON.parse("{}");
@@ -51,6 +57,10 @@ const toolHandlers: any = emptyObject();
 const toolHandles: any = emptyObject();
 const eventListeners: any = emptyObject();
 const eventHandles: any = emptyObject();
+const commandHandlers: any = emptyObject();
+const commandHandles: any = emptyObject();
+const providedServices: any = emptyObject();
+let currentContext: any = null;
 
 function copyAnnotations(source: any, target: any): void {
   for (const key of ["description", "title", "default", "examples"]) {
@@ -160,6 +170,43 @@ function errorMessage(error: any): string {
   return String(error);
 }
 
+function serializeConfigSchema(schema: any): any {
+  if (!schema || typeof schema !== "object" || !schema.state) {
+    return null;
+  }
+  const state = schema.state;
+  const out = emptyObject();
+  out.kind = state.kind;
+  if (state.descriptionValue !== undefined) {
+    out.description = String(state.descriptionValue);
+  }
+  if (state.hasDefault) {
+    out.hasDefault = true;
+    out.defaultValue = state.defaultValue;
+  }
+  if (state.required === true) {
+    out.required = true;
+  }
+  if (state.kind === "array" && state.items) {
+    const item = serializeConfigSchema(state.items);
+    if (item) {
+      out.items = item;
+    }
+  }
+  if (state.kind === "object" && state.fields) {
+    const fields = emptyObject();
+    const keys = Object.keys(state.fields);
+    for (let index = 0; index < keys.length; index++) {
+      const child = serializeConfigSchema(state.fields[keys[index]]);
+      if (child) {
+        fields[keys[index]] = child;
+      }
+    }
+    out.fields = fields;
+  }
+  return out;
+}
+
 function sendResponse(id: string, ok: boolean, result?: any, error?: string): void {
   HostBridge.send(JSON.stringify({
     id: id,
@@ -192,7 +239,7 @@ function registerEffect(execute: () => any, _label?: string): () => void {
 }
 
 function createContext(): PluginContext {
-  return {
+  const context: any = {
     tools: {
       register(definition: ToolDefinition): () => void {
         const registered = HostBridge.registerTool(JSON.stringify({
@@ -220,6 +267,53 @@ function createContext(): PluginContext {
           if (handle !== undefined) {
             delete toolHandles[definition.name];
             HostBridge.unregisterTool(handle);
+          }
+        };
+      },
+      get(name: string): any {
+        const response = HostBridge.call("tools.get", JSON.stringify({ name: name }));
+        const parsed = JSON.parse(response);
+        if (!parsed.ok) {
+          return undefined;
+        }
+        return parsed.tool;
+      },
+      getAll(): any[] {
+        const response = HostBridge.call("tools.list", "{}");
+        const parsed = JSON.parse(response);
+        if (!parsed.ok || !Array.isArray(parsed.tools)) {
+          return [];
+        }
+        return parsed.tools;
+      },
+    },
+    commands: {
+      register(definition: any): () => void {
+        const response = HostBridge.call("commands.register", JSON.stringify({
+          name: definition?.name,
+          description: definition?.description,
+          input: definition?.input,
+          recordInput: definition?.recordInput,
+          acceptsPrompt: definition?.acceptsPrompt === true,
+        }));
+        const parsed = JSON.parse(response);
+        if (!parsed.ok) {
+          throw new Error(parsed.error || "command registration failed");
+        }
+        const name = String(definition?.name ?? "");
+        commandHandlers[name] = definition;
+        commandHandles[name] = Number(parsed.handle);
+        let active = true;
+        return (): void => {
+          if (!active) {
+            return;
+          }
+          active = false;
+          delete commandHandlers[name];
+          const handle: number | undefined = commandHandles[name];
+          if (handle !== undefined) {
+            delete commandHandles[name];
+            releaseHostHandle("services.release", handle);
           }
         };
       },
@@ -258,14 +352,28 @@ function createContext(): PluginContext {
       error(message: string): void { HostBridge.log(3, message); },
     },
     effect: registerEffect,
-    get(_name: string): any {
+    get(name: string): any {
+      if (providedServices[name] !== undefined) {
+        return providedServices[name];
+      }
+      if (currentContext !== null && currentContext[name] !== undefined) {
+        return currentContext[name];
+      }
       return undefined;
     },
-    provide(_name: string, _value?: any): () => void {
-      return (): void => {};
+    provide(name: string, value?: any): () => void {
+      providedServices[name] = value === undefined ? true : value;
+      let active = true;
+      return (): void => {
+        if (!active) {
+          return;
+        }
+        active = false;
+        delete providedServices[name];
+      };
     },
     inject(deps: string[], callback: (scoped: PluginContext) => any): () => void {
-      const available = ["tools", "systemPrompt", "logger", "pluginCapabilities"];
+      const available = ["tools", "commands", "systemPrompt", "logger", "pluginCapabilities"];
       for (let index = 0; index < deps.length; index++) {
         if (available.indexOf(deps[index]) < 0) {
           return (): void => {};
@@ -315,22 +423,28 @@ function createContext(): PluginContext {
       };
     },
   };
+  currentContext = context;
+  return context;
 }
 
 function finishApply(id: string, result: any): void {
+  const resultPayload: any = JSON.parse("{}");
+  if (configSchemaInfo !== null) {
+    resultPayload.schema = configSchemaInfo;
+  }
   if (result && typeof result.then === "function") {
     result.then((value: any) => {
       if (typeof value === "function") {
         disposers.push(value);
       }
-      sendResponse(id, true, {});
+      sendResponse(id, true, resultPayload);
     }, (error: any) => sendResponse(id, false, undefined, errorMessage(error)));
     return;
   }
   if (typeof result === "function") {
     disposers.push(result);
   }
-  sendResponse(id, true, {});
+  sendResponse(id, true, resultPayload);
 }
 
 function stopPlugin(id: string): void {
@@ -353,6 +467,13 @@ function stopPlugin(id: string): void {
   }
   for (const event in eventListeners) {
     delete eventListeners[event];
+  }
+  for (const name in commandHandles) {
+    releaseHostHandle("services.release", Number(commandHandles[name]));
+    delete commandHandles[name];
+  }
+  for (const name in commandHandlers) {
+    delete commandHandlers[name];
   }
   sendResponse(id, true, {});
 }
@@ -406,6 +527,25 @@ function dispatch(requestJson: string): string {
     }
     return "";
   }
+  if (request.op === "command.execute") {
+    const definition = commandHandlers[payload.name];
+    if (!definition || typeof definition.handler !== "function") {
+      sendResponse(id, false, undefined, "unknown command: " + payload.name);
+      return "";
+    }
+    try {
+      const result = definition.handler(payload.invocation || {});
+      if (result && typeof result.then === "function") {
+        result.then((value: any) => sendResponse(id, true, value),
+          (error: any) => sendResponse(id, false, undefined, errorMessage(error)));
+      } else {
+        sendResponse(id, true, result);
+      }
+    } catch (error) {
+      sendResponse(id, false, undefined, errorMessage(error));
+    }
+    return "";
+  }
   if (request.op === "event") {
     const listeners = eventListeners[payload.event] || [];
     const args = payload.args || [];
@@ -438,6 +578,7 @@ function dispatch(requestJson: string): string {
 export function definePlugin(manifest: PluginManifest, setup: (ctx: PluginContext, config: any) => any, schema?: any): any {
   applyPlugin = setup;
   configSchema = schema ?? null;
+  configSchemaInfo = serializeConfigSchema(configSchema);
   HostBridge.initialize(dispatch);
   return {
     name: manifest.name,

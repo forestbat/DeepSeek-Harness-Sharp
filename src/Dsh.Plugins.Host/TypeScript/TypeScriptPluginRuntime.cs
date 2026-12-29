@@ -18,12 +18,25 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
 {
     private const string ToolsRegisterOperation = "tools.register";
     private const string ToolsUnregisterOperation = "tools.unregister";
+    private const string ToolsGetOperation = "tools.get";
+    private const string ToolsListOperation = "tools.list";
     private const string ToolExecuteOperation = "tool.execute";
     private const string ToolRenderOperation = "tool.render";
     private const string SystemPromptSectionOperation = "systemPrompt.section";
+    private const string CommandsRegisterOperation = "commands.register";
+    private const string CommandExecuteOperation = "command.execute";
     private const string EventsSubscribeOperation = "events.on";
     private const string ServicesReleaseOperation = "services.release";
+    /** System.Text.Json 的默认最大序列化深度为 64; 超过时停止投影, 避免事件载荷里的深链拖垮桥。 */
+    private const int MaximumEventProjectionDepth = 64;
     private static readonly ConcurrentDictionary<string, Type?> EventTypes = new(StringComparer.Ordinal);
+    private static readonly HashSet<string> ProjectedObjectProperties = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CallId", "RootCallId", "Agent", "Session", "Run", "Result", "Event", "Payload", "Error", "Content",
+        "Value", "Arguments", "Message", "Messages", "Source", "Header", "Data", "Parent", "Options", "Status",
+        "Reason", "Origin", "Request", "Response", "Failure", "RetryPolicy", "Usage", "Selection", "ModelSelection",
+        "Tool", "Tools", "Entries", "Items", "Files", "Attachments", "Text", "Decision",
+    };
 
     private readonly string _package;
     private readonly Context _context;
@@ -37,6 +50,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private readonly Dictionary<int, IDisposable> _tools = [];
     private readonly Dictionary<int, IDisposable> _services = [];
     private readonly List<SharpTSHostedError> _errors = [];
+    private IDisposable? _settingsSchema;
     private ISharpTSHostedRuntime? _runtime;
     private Func<string, string>? _dispatch;
     private int _nextCall;
@@ -85,6 +99,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             var configJson = SerializeConfig(config);
             var response = await SendRequestAsync("start", configJson, cancellationToken).ConfigureAwait(false);
             ThrowIfFailedResponse(response, "activation");
+            RegisterSettingsSchema(response);
         }
         catch
         {
@@ -95,6 +110,77 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
 
     private static string SerializeConfig(object? config)
         => ToNode(config)?.ToJsonString() ?? "{}";
+
+    private void RegisterSettingsSchema(string startResponse)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(startResponse);
+            if (!document.RootElement.TryGetProperty("result", out var result)
+                || result.ValueKind != JsonValueKind.Object
+                || !result.TryGetProperty("schema", out var schema)
+                || schema.ValueKind != JsonValueKind.Object)
+                return;
+            if (!schema.TryGetProperty("kind", out var kind)
+                || !string.Equals(kind.GetString(), "object", StringComparison.Ordinal))
+                return;
+            var specs = new List<PluginSettingSpec>();
+            if (schema.TryGetProperty("fields", out var fields) && fields.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var field in fields.EnumerateObject())
+                {
+                    if (SettingSpec(field.Name, field.Value) is { } spec)
+                        specs.Add(spec);
+                }
+            }
+            if (specs.Count > 0)
+                _settingsSchema = DshPluginSettingsRegistry.RegisterScoped(_package, specs);
+        }
+        catch (Exception error)
+        {
+            _context.LoggerFor("plugin-ts").Warn("%s",
+                $"TypeScript plugin {_package} settings schema could not be registered: {error.Message}");
+        }
+    }
+
+    private static PluginSettingSpec? SettingSpec(string key, JsonElement schema)
+    {
+        if (schema.ValueKind != JsonValueKind.Object)
+            return null;
+        var kindText = schema.TryGetProperty("kind", out var kindProperty) ? kindProperty.GetString() : null;
+        var kind = kindText switch
+        {
+            "string" or "const" or "literal" => PluginSettingKind.Text,
+            "boolean" => PluginSettingKind.Boolean,
+            "number" or "natural" => PluginSettingKind.Number,
+            "array" or "tuple" => PluginSettingKind.List,
+            "object" or "dict" => PluginSettingKind.Mapping,
+            _ => PluginSettingKind.Unknown,
+        };
+        string? description = schema.TryGetProperty("description", out var descriptionProperty)
+            && descriptionProperty.ValueKind == JsonValueKind.String
+                ? descriptionProperty.GetString()
+                : null;
+        string? defaultLiteral = null;
+        if (schema.TryGetProperty("hasDefault", out var hasDefault)
+            && hasDefault.ValueKind == JsonValueKind.True
+            && schema.TryGetProperty("defaultValue", out var defaultValue))
+            defaultLiteral = defaultValue.GetRawText();
+        List<PluginSettingSpec>? children = null;
+        if (schema.TryGetProperty("fields", out var fields) && fields.ValueKind == JsonValueKind.Object)
+        {
+            children = [];
+            foreach (var field in fields.EnumerateObject())
+            {
+                if (SettingSpec(field.Name, field.Value) is { } child)
+                    children.Add(child);
+            }
+            if (children.Count == 0)
+                children = null;
+        }
+        return new PluginSettingSpec(key, kind, defaultLiteral, description, children,
+            DynamicKeys: kindText == "dict");
+    }
 
     /**
      * Compiled hosted modules guard their top-level initialization with a static bool.
@@ -209,7 +295,10 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             {
                 ToolsRegisterOperation => RegisterTool(payloadJson),
                 ToolsUnregisterOperation => UnregisterTool(payloadJson),
+                ToolsGetOperation => GetTool(payloadJson),
+                ToolsListOperation => ListTools(),
                 SystemPromptSectionOperation => RegisterSystemPromptSection(payloadJson),
+                CommandsRegisterOperation => RegisterCommand(payloadJson),
                 EventsSubscribeOperation => RegisterEventSubscription(payloadJson),
                 ServicesReleaseOperation => ReleaseService(payloadJson),
                 _ => ErrorJson($"unsupported bridge operation: {operation}"),
@@ -269,6 +358,230 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             lease = _tools.Remove(handle, out var removed) ? removed : null;
         lease?.Dispose();
         return new JsonObject { ["ok"] = true }.ToJsonString();
+    }
+
+    private string GetTool(string payloadJson)
+    {
+        using var document = JsonDocument.Parse(payloadJson);
+        var name = document.RootElement.TryGetProperty("name", out var nameProperty)
+            ? nameProperty.GetString()
+            : null;
+        if (string.IsNullOrWhiteSpace(name))
+            return ErrorJson("tools.get requires a tool name");
+        var service = _context.Get("tools", strict: false)
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
+                $"TypeScript plugin {_package} requires the tools service.");
+        var get = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .SingleOrDefault(method => method.Name == "Get"
+                && method.GetParameters().Length == 2
+                && method.GetParameters()[0].ParameterType == typeof(string));
+        if (get is null)
+            return ErrorJson("the tools service does not expose Get(string, ScopeKey?)");
+        var tool = get.Invoke(service, [name, null]);
+        return new JsonObject { ["ok"] = true, ["tool"] = ToolJson(tool) }.ToJsonString();
+    }
+
+    private string ListTools()
+    {
+        var service = _context.Get("tools", strict: false)
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
+                $"TypeScript plugin {_package} requires the tools service.");
+        var all = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .SingleOrDefault(method => method.Name == "All"
+                && method.GetParameters().Length == 1);
+        if (all is null)
+            return ErrorJson("the tools service does not expose All(ScopeKey?)");
+        var tools = new JsonArray();
+        if (all.Invoke(service, [null]) is IEnumerable sequence)
+            foreach (var tool in sequence)
+                tools.Add(ToolJson(tool));
+        return new JsonObject { ["ok"] = true, ["tools"] = tools }.ToJsonString();
+    }
+
+    private static JsonNode? ToolJson(object? tool)
+    {
+        if (tool is null)
+            return null;
+        var type = tool.GetType();
+        object? Read(string name) => type.GetProperty(name)?.GetValue(tool);
+        var result = new JsonObject
+        {
+            ["name"] = Read("Name") as string ?? "",
+            ["description"] = Read("Description") as string ?? "",
+            ["parameters"] = ToNode(Read("Parameters")),
+        };
+        if (Read("Output") is { } output)
+        {
+            var schema = output.GetType().GetProperty("Schema")?.GetValue(output);
+            if (schema is not null)
+                result["outputSchema"] = ToNode(schema);
+        }
+        if (Read("TimeoutMs") is { } timeout)
+            result["timeoutMs"] = ToNode(timeout);
+        return result;
+    }
+
+    private string RegisterCommand(string payloadJson)
+    {
+        using var document = JsonDocument.Parse(payloadJson);
+        var root = document.RootElement;
+        var name = root.TryGetProperty("name", out var nameProperty) ? nameProperty.GetString() : null;
+        var description = root.TryGetProperty("description", out var descriptionProperty)
+            ? descriptionProperty.GetString() ?? ""
+            : "";
+        if (string.IsNullOrWhiteSpace(name))
+            return ErrorJson("commands.register requires a name");
+        if (string.IsNullOrWhiteSpace(description))
+            return ErrorJson("commands.register requires a description");
+        var service = _context.Get("commands", strict: false)
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
+                $"TypeScript plugin {_package} requires the commands service.");
+        var assembly = service.GetType().Assembly;
+        var definitionType = assembly.GetType("Dsh.Interaction.CommandDefinition")
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandDefinition type was not found.");
+        var invocationType = assembly.GetType("Dsh.Interaction.CommandInvocation")
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandInvocation type was not found.");
+        var definition = Activator.CreateInstance(definitionType)
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandDefinition could not be constructed.");
+        definitionType.GetProperty("Name")!.SetValue(definition, name);
+        definitionType.GetProperty("Description")!.SetValue(definition, description);
+        var recordInput = !root.TryGetProperty("recordInput", out var recordProperty)
+            || recordProperty.ValueKind != JsonValueKind.False;
+        definitionType.GetProperty("RecordInput")!.SetValue(definition, recordInput);
+        if (root.TryGetProperty("acceptsPrompt", out var acceptsProperty)
+            && acceptsProperty.ValueKind == JsonValueKind.True)
+            definitionType.GetProperty("AcceptsPrompt")!.SetValue(definition, true);
+        if (root.TryGetProperty("input", out var inputProperty)
+            && inputProperty.ValueKind == JsonValueKind.Object
+            && inputProperty.TryGetProperty("hint", out var hintProperty)
+            && hintProperty.GetString() is { Length: > 0 } hint)
+        {
+            var inputType = assembly.GetType("Dsh.Interaction.CommandInputDescriptor")
+                ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandInputDescriptor type was not found.");
+            var images = inputProperty.TryGetProperty("images", out var imagesProperty)
+                && imagesProperty.ValueKind == JsonValueKind.True;
+            var input = Activator.CreateInstance(inputType, [hint, images]);
+            definitionType.GetProperty("Input")!.SetValue(definition, input);
+        }
+        var handlerSlot = definitionType.GetProperty("Handler")!.PropertyType;
+        var handlerReturn = handlerSlot.GetMethod("Invoke")?.ReturnType
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandDefinition.Handler has no Invoke method.");
+        var invocationParameter = Expression.Parameter(invocationType, "invocation");
+        var execute = typeof(TypeScriptPluginRuntime).GetMethod(nameof(ExecuteCommandHandler),
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var handlerBody = Expression.Convert(
+            Expression.Call(Expression.Constant(this), execute,
+                Expression.Constant(name), Expression.Convert(invocationParameter, typeof(object))),
+            handlerReturn);
+        var handler = Expression.Lambda(handlerSlot, handlerBody, invocationParameter).Compile();
+        definitionType.GetProperty("Handler")!.SetValue(definition, handler);
+        var register = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .SingleOrDefault(method => method.Name == "Register"
+                && method.GetParameters().Length == 2
+                && method.GetParameters()[0].ParameterType == definitionType);
+        if (register is null)
+            return ErrorJson("the commands service does not expose Register(CommandDefinition, ScopeKey?)");
+        var lease = (IDisposable)register.Invoke(service, [definition, null])!;
+        var handle = Interlocked.Increment(ref _nextService);
+        lock (_sync)
+            _services[handle] = lease;
+        return new JsonObject { ["ok"] = true, ["handle"] = handle }.ToJsonString();
+    }
+
+    private object ExecuteCommandHandler(string name, object invocation)
+    {
+        var invocationJson = SerializeCommandInvocation(invocation);
+        var task = ExecuteCommandRequestAsync(name, invocationJson);
+        var resultType = invocation.GetType().Assembly.GetType("Dsh.Interaction.CommandResult")!;
+        var adapt = typeof(TypeScriptPluginRuntime)
+            .GetMethod(nameof(AdaptTask), BindingFlags.Static | BindingFlags.NonPublic)!
+            .MakeGenericMethod(resultType);
+        return adapt.Invoke(null, [task])!;
+    }
+
+    private static async Task<T> AdaptTask<T>(Task<object> source)
+        where T : class
+        => (T)(await source.ConfigureAwait(false));
+
+    private async Task<object> ExecuteCommandRequestAsync(string name, string invocationJson)
+    {
+        var payload = new JsonObject
+        {
+            ["name"] = name,
+            ["invocation"] = JsonNode.Parse(invocationJson),
+        }.ToJsonString();
+        var response = await SendRequestAsync(CommandExecuteOperation, payload, CancellationToken.None)
+            .ConfigureAwait(false);
+        using var document = JsonDocument.Parse(response);
+        var root = document.RootElement;
+        if (!root.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+            throw new InvalidOperationException(root.TryGetProperty("error", out var error)
+                ? error.GetString() ?? "TypeScript command failed"
+                : "TypeScript command failed");
+        var result = root.TryGetProperty("result", out var resultProperty)
+            ? resultProperty.Clone()
+            : default;
+        return BuildCommandResult(result);
+    }
+
+    private object BuildCommandResult(JsonElement result)
+    {
+        var commandsService = _context.Get("commands", strict: false)
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_MISSING",
+                $"TypeScript plugin {_package} requires the commands service.");
+        var resultType = commandsService.GetType().Assembly.GetType("Dsh.Interaction.CommandResult")
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandResult type was not found.");
+        string? kind = null;
+        string? text = null;
+        string? followup = null;
+        if (result.ValueKind == JsonValueKind.Object)
+        {
+            if (result.TryGetProperty("kind", out var kindProperty) && kindProperty.ValueKind == JsonValueKind.String)
+                kind = kindProperty.GetString();
+            if (result.TryGetProperty("text", out var textProperty) && textProperty.ValueKind == JsonValueKind.String)
+                text = textProperty.GetString();
+            if (result.TryGetProperty("followupPrompt", out var followupProperty)
+                && followupProperty.ValueKind == JsonValueKind.String)
+                followup = followupProperty.GetString();
+        }
+        if (string.Equals(kind, "error", StringComparison.OrdinalIgnoreCase))
+        {
+            var errorType = resultType.GetNestedType("Error")
+                ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandResult.Error type was not found.");
+            return Activator.CreateInstance(errorType, [text ?? "", followup])!;
+        }
+        var successType = resultType.GetNestedType("Success")
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandResult.Success type was not found.");
+        return Activator.CreateInstance(successType, [text, null, followup])!;
+    }
+
+    private static string SerializeCommandInvocation(object invocation)
+    {
+        var type = invocation.GetType();
+        object? Read(string name) => type.GetProperty(name)?.GetValue(invocation);
+        var payload = new JsonObject
+        {
+            ["commandId"] = Read("CommandId") as string ?? "",
+            ["rawInput"] = Read("RawInput") as string ?? "",
+        };
+        if (Read("Agent") is { } agent)
+        {
+            var agentType = agent.GetType();
+            object? ReadAgent(string name) => agentType.GetProperty(name)?.GetValue(agent);
+            var id = ReadAgent("Id");
+            if (id is not null)
+                id = id.GetType().GetProperty("Value")?.GetValue(id) ?? id;
+            var agentId = ReadAgent("AgentId");
+            if (agentId is not null)
+                agentId = agentId.GetType().GetProperty("Value")?.GetValue(agentId) ?? agentId;
+            payload["agent"] = new JsonObject
+            {
+                ["id"] = id?.ToString(),
+                ["agentId"] = agentId?.ToString(),
+                ["status"] = ReadAgent("Status")?.ToString(),
+            };
+        }
+        return payload.ToJsonString();
     }
 
     private string RegisterSystemPromptSection(string payloadJson)
@@ -341,11 +654,9 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         var notificationType = EventTypes.GetOrAdd(eventName, ResolveEventType);
         if (notificationType is null)
             return ErrorJson($"event type is not available in this host: {eventName}");
-        var unsubscribe = _context.On(notificationType, notification =>
-        {
-            _ = DeliverEventAsync(eventName, notificationType, notification);
-            return ValueTask.CompletedTask;
-        }, new EventOptions { Global = true });
+        var unsubscribe = _context.On(notificationType,
+            notification => new ValueTask(DeliverEventAsync(eventName, notificationType, notification)),
+            new EventOptions { Global = true });
         var handle = Interlocked.Increment(ref _nextService);
         lock (_sync)
             _services[handle] = new DelegateDisposable(() => unsubscribe());
@@ -463,7 +774,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             return JsonValue.Create(type.FullName);
         if (value is CancellationToken or Delegate or Stream)
             return null;
-        if (depth >= JsonSerializerOptions.Default.MaxDepth)
+        if (depth >= MaximumEventProjectionDepth)
             return null;
         var valueType = value.GetType();
         if (valueType.FullName is "Dsh.Llm.SessionId" or "Dsh.Llm.ToolCallId")
@@ -515,10 +826,14 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private static bool ShouldProjectEventProperty(string name, object? value)
     {
         if (value is null or string or bool or char or Enum or JsonNode or JsonElement or Type or CancellationToken
-            or Delegate or Stream || value.GetType().IsPrimitive || value is decimal)
+            or Delegate or Stream or Task || value.GetType().IsPrimitive || value is decimal)
             return true;
-        return name is "CallId" or "RootCallId" or "Agent" or "Session" or "Run" or "Result" or "Event"
-            or "Payload" or "Error" or "Content" or "Value" or "Arguments" or "Message" or "Source";
+        var valueType = value.GetType();
+        if (valueType == typeof(object) || valueType.FullName == "Dsh.Runtime.Context")
+            return false;
+        if (valueType.IsValueType && valueType.Namespace?.StartsWith("Dsh.", StringComparison.Ordinal) == true)
+            return true;
+        return ProjectedObjectProperties.Contains(name);
     }
 
     private static string ToCamelCase(string name)
@@ -640,6 +955,8 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             }
             foreach (var service in services)
                 service.Dispose();
+            _settingsSchema?.Dispose();
+            _settingsSchema = null;
             _dispatcher.Dispose();
             _runtime = null;
             Volatile.Write(ref _dispatch, null);

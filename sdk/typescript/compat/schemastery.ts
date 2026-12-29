@@ -5,6 +5,8 @@ function makeSchema(kind?: string, fields?: any): any {
   state.required = false;
   state.hasDefault = false;
   state.defaultValue = undefined;
+  state.descriptionValue = undefined;
+  state.items = null;
   const schema = JSON.parse("{}");
   schema.kind = state.kind;
   schema.state = state;
@@ -17,10 +19,21 @@ function makeSchema(kind?: string, fields?: any): any {
     state.required = true;
     return schema;
   };
+  schema.description = (text: any): any => {
+    state.descriptionValue = String(text);
+    return schema;
+  };
+  schema.array = (items?: any): any => {
+    if (items !== undefined) {
+      state.items = items;
+      state.kind = "array";
+    }
+    return schema;
+  };
   const chain = (): any => schema;
   const methods = [
-    "description", "role", "pattern", "min", "max", "step", "alias",
-    "hidden", "disabled", "deprecated", "extra", "meta", "array", "object", "dict", "union",
+    "role", "pattern", "min", "max", "step", "alias",
+    "hidden", "disabled", "deprecated", "extra", "meta", "object", "dict", "union",
     "intersect", "transform", "computed", "validate", "toJSON", "toString", "comment", "example",
   ];
   for (const method of methods) {

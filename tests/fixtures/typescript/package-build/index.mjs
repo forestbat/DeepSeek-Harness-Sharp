@@ -4,7 +4,10 @@ import { Service } from "@deepseek-ai/cordis";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 
 export const inject = [];
-export const Config = z.object({ prefix: z.string().default("schema") });
+export const Config = z.object({
+  prefix: z.string().default("schema").description("Reply prefix"),
+  flags: z.object({ loud: z.boolean().default(true) }),
+});
 
 export function apply(ctx, config) {
   const unused = Service;

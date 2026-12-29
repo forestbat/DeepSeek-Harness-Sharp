@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
+using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.Plugins;
 using Dsh.Plugins.TypeScript.Build;
@@ -37,7 +38,7 @@ public sealed class TypeScriptPluginTests
 
             var activation = app.Composition!.Find(Package);
             Assert.NotNull(activation);
-            Assert.Equal(ActivationState.Active, activation.State);
+            Assert.True(activation.State == ActivationState.Active, activation.Error);
             var prompt = await app.Ctx.Get<SystemPrompt>(SystemPrompt.ServiceName)!
                 .Assemble(new AssembleContext());
             Assert.Contains(prompt.Sections, section => section.Name == "test:typescript-minimal"
@@ -51,7 +52,7 @@ public sealed class TypeScriptPluginTests
                 Version = SessionHeader.SessionFormatVersion, Id = id, Cwd = root, CreatedAt = 0, IsSeeded = false,
             });
             using var agent = new AgentLoopAgent(app.Ctx, id, new AgentOptions(), session, _ => 0);
-            session.Append(new TurnStartPayload(1));
+            var sessionEvent = session.Append(new TurnStartPayload(1));
             var result = await tools.Execute(new ToolExecutionInput
             {
                 Name = "ts_echo",
@@ -67,9 +68,22 @@ public sealed class TypeScriptPluginTests
             var success = Assert.IsType<ToolExecutionResult.Success>(result);
             Assert.Equal(2, success.Value.GetProperty("count").GetInt32());
             Assert.True(success.Value.GetProperty("events").GetInt32() >= 1);
+            var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
+            var execution = await commands.Execute(agent, "/ts-echo hello",
+                TestContext.Current.CancellationToken);
+            Assert.NotNull(execution);
+            var commandSuccess = Assert.IsType<CommandResult.Success>(execution.Result);
+            Assert.Equal("custom: hello:ok", commandSuccess.Text);
+            await app.Ctx.Parallel(new SessionEventNotification(session, sessionEvent));
+            var eventExecution = await commands.Execute(agent, "/ts-event",
+                TestContext.Current.CancellationToken);
+            Assert.NotNull(eventExecution);
+            Assert.Equal($"{id.Value}|turn/start|{sessionEvent.Seq}|1",
+                Assert.IsType<CommandResult.Success>(eventExecution.Result).Text);
 
             await activation.DeactivateAsync();
             Assert.Null(tools.Get("ts_echo"));
+            Assert.DoesNotContain(commands.List(agent), descriptor => descriptor.Name == "ts-echo");
 
             var manager = app.Ctx.Get<HarnessPluginManager>("pluginManager")!;
             var enabled = await manager.EnableAsync(Package);
@@ -78,6 +92,11 @@ public sealed class TypeScriptPluginTests
             Assert.NotNull(reactivated);
             Assert.Equal(ActivationState.Active, reactivated.State);
             Assert.NotNull(tools.Get("ts_echo"));
+            var reactivatedExecution = await commands.Execute(agent, "/ts-echo again",
+                TestContext.Current.CancellationToken);
+            Assert.NotNull(reactivatedExecution);
+            Assert.Equal("custom: again:ok",
+                Assert.IsType<CommandResult.Success>(reactivatedExecution.Result).Text);
         }
         finally { TempTree.Delete(root); }
     }
@@ -250,6 +269,18 @@ public sealed class TypeScriptPluginTests
                 .Assemble(new AssembleContext());
             Assert.Contains(prompt.Sections, section => section.Name == "test:built-ts-plugin"
                 && section.Text == "Built TS prompt: schema");
+            var schemaProvider = Assert.Single(DshPluginSettingsRegistry.All(),
+                provider => provider.Package == "test/built-ts-plugin");
+            var prefixSetting = Assert.Single(schemaProvider.Settings, setting => setting.Key == "prefix");
+            Assert.Equal(PluginSettingKind.Text, prefixSetting.Kind);
+            Assert.Equal("\"schema\"", prefixSetting.DefaultLiteral);
+            Assert.Equal("Reply prefix", prefixSetting.Description);
+            var flagsSetting = Assert.Single(schemaProvider.Settings, setting => setting.Key == "flags");
+            Assert.Equal(PluginSettingKind.Mapping, flagsSetting.Kind);
+            var loudSetting = Assert.Single(flagsSetting.Children!);
+            Assert.Equal("loud", loudSetting.Key);
+            Assert.Equal(PluginSettingKind.Boolean, loudSetting.Kind);
+            Assert.Equal("true", loudSetting.DefaultLiteral);
             var id = SessionId.Create(Guid.NewGuid().ToString("N"));
             var session = Session.Create(id, null, new SessionHeader
             {
@@ -267,6 +298,9 @@ public sealed class TypeScriptPluginTests
             });
             Assert.False(toolResult.IsError, string.Concat(toolResult.Content.OfType<TextBlock>().Select(block => block.Text)));
             Assert.Contains("schema:ok", string.Concat(toolResult.Content.OfType<TextBlock>().Select(block => block.Text)));
+            await activation.DeactivateAsync();
+            Assert.DoesNotContain(DshPluginSettingsRegistry.All(),
+                provider => provider.Package == "test/built-ts-plugin");
         }
         finally { TempTree.Delete(root); }
     }
