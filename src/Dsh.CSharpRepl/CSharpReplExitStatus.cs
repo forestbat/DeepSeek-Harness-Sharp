@@ -17,11 +17,11 @@ internal sealed class CSharpReplExitStatus : IDisposable
         OwnerOnlyFiles.EnsureDirectory(_directory);
         try
         {
-            OwnerOnlyFiles.Write(_statusPath, "");
+            OwnerOnlyFiles.WriteForSandbox(_statusPath, "");
             var literal = $"@\"{_statusPath.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
             // The documented startup script runs before collected stdin without rewriting the submitted program.
             // https://github.com/waf/CSharpRepl/blob/v0.9.2/CSharpRepl/Repls/PipedInputEvaluator.cs
-            OwnerOnlyFiles.Write(PreloadPath, $$"""
+            OwnerOnlyFiles.WriteForSandbox(PreloadPath, $$"""
                 // Persist the final managed exit code synchronously before process shutdown completes.
                 System.AppDomain.CurrentDomain.ProcessExit += (_, _) =>
                     System.IO.File.WriteAllText({{literal}}, System.Environment.ExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture));

@@ -1,0 +1,273 @@
+using System.Collections.Concurrent;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using Dsh.NtfsOffline;
+using Dsh.Runtime;
+using Microsoft.Win32.SafeHandles;
+
+namespace Dsh.Sandbox;
+
+[SupportedOSPlatform("windows")]
+internal sealed record WindowsAclBatchChange(FileIdentity FileId, bool IsDirectory, string RelativePath, byte[]? OldDacl,
+    ushort OldControlFlags);
+
+[SupportedOSPlatform("windows")]
+internal sealed record WindowsAclBatchResult(string RootPath, FileIdentity RootFileId, bool IsRefs,
+    IReadOnlyList<WindowsAclBatchChange> Changes, byte[]? OldRootLabel, bool LabelModified);
+
+/// <summary>Online NTFS/ReFS ACL batch planner using directory index file identities and parallel NtSetSecurityObject calls.</summary>
+[SupportedOSPlatform("windows")]
+internal static class WindowsAclBatchPlanner
+{
+    public static WindowsAclBatchResult ApplyDirectory(string rootPath, SecurityIdentifier sid, int accessMask,
+        bool lowIntegrityLabel, CancellationToken cancellationToken)
+    {
+        rootPath = Path.GetFullPath(rootPath);
+        if (!Directory.Exists(rootPath))
+            throw new DirectoryNotFoundException(rootPath);
+        var mountPoint = Path.GetPathRoot(rootPath)
+            ?? throw new ArgumentException("root path has no volume root", nameof(rootPath));
+        var format = new DriveInfo(mountPoint).DriveFormat;
+        var isRefs = string.Equals(format, "ReFS", StringComparison.OrdinalIgnoreCase);
+        if (!isRefs && !string.Equals(format, "NTFS", StringComparison.OrdinalIgnoreCase))
+            throw new NotSupportedException($"online batch ACL planning is not supported on {format}.");
+        IDirectoryIndex index = isRefs
+            ? RefsDirectoryIndex.Build(rootPath, cancellationToken: cancellationToken)
+            : NtfsDirectoryIndex.TryLoadCache(rootPath, cancellationToken: cancellationToken)
+                ?? NtfsDirectoryIndex.BuildScoped(rootPath, cancellationToken: cancellationToken);
+        var rootFileId = isRefs
+            ? FileIdentity.FromRefs(checked((ulong)((RefsDirectoryIndex)index).RootOid))
+            : FileIdentity.FromNtfs(AclTemplate.GetFileId(rootPath));
+        var targets = new List<(FileIdentity FileId, bool IsDirectory, string Relative)>
+        {
+            (rootFileId, true, "."),
+        };
+        var seen = new HashSet<FileIdentity> { rootFileId };
+        foreach (var (relative, entries) in index.Directories)
+        {
+            foreach (var entry in entries)
+            {
+                if (entry.FileId.IsEmpty)
+                    continue;
+                if ((entry.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0)
+                    continue;
+                if (!seen.Add(entry.FileId))
+                    continue;
+                var path = relative == "." ? entry.Name : relative + "\\" + entry.Name;
+                targets.Add((entry.FileId, entry.IsDirectory, path));
+            }
+        }
+        using var hint = OpenVolumeHint(rootPath);
+        var changes = new ConcurrentBag<WindowsAclBatchChange>();
+        try
+        {
+            Parallel.ForEach(targets, new ParallelOptions
+            {
+                CancellationToken = cancellationToken,
+                MaxDegreeOfParallelism = Environment.ProcessorCount,
+            }, target =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    using var handle = OpenById(hint, target.FileId, target.IsDirectory, isRefs);
+                    ApplyToHandle(handle, target.IsDirectory, sid, accessMask, out var oldDacl, out var oldControlFlags);
+                    changes.Add(new WindowsAclBatchChange(target.FileId, target.IsDirectory, target.Relative, oldDacl,
+                        oldControlFlags));
+                }
+                catch (Exception error)
+                {
+                    throw new InvalidOperationException(
+                        $"{target.Relative} dir={target.IsDirectory} id=0x{target.FileId.High:x}:0x{target.FileId.Low:x}: {error.Message}",
+                        error);
+                }
+            });
+        }
+        catch
+        {
+            RestoreChanges(rootPath, changes.ToArray(), isRefs);
+            throw;
+        }
+        byte[]? oldRootLabel = null;
+        if (lowIntegrityLabel)
+        {
+            try
+            {
+                oldRootLabel = ApplyLowLabel(hint, rootFileId, isRefs);
+            }
+            catch
+            {
+                RestoreChanges(rootPath, changes.ToArray(), isRefs);
+                throw;
+            }
+        }
+        var result = new WindowsAclBatchResult(rootPath, rootFileId, isRefs,
+            changes.OrderBy(change => change.RelativePath, StringComparer.OrdinalIgnoreCase).ToArray(), oldRootLabel,
+            lowIntegrityLabel);
+        return result;
+    }
+
+    public static void Restore(WindowsAclBatchResult result)
+    {
+        if (!Directory.Exists(result.RootPath) && !File.Exists(result.RootPath))
+            return;
+        RestoreChanges(result.RootPath, result.Changes, result.IsRefs);
+        if (!result.LabelModified)
+            return;
+        using var hint = OpenVolumeHint(result.RootPath);
+        using var handle = OpenById(hint, result.RootFileId, true, result.IsRefs);
+        RestoreLowLabel(handle, result.OldRootLabel);
+    }
+
+    private static void RestoreChanges(string rootPath, IReadOnlyList<WindowsAclBatchChange> changes, bool isRefs)
+    {
+        if (!Directory.Exists(rootPath) && !File.Exists(rootPath))
+            return;
+        using var hint = OpenVolumeHint(rootPath);
+        foreach (var change in changes)
+        {
+            try
+            {
+                using var handle = OpenById(hint, change.FileId, change.IsDirectory, isRefs);
+                RestoreToHandle(handle, change.OldDacl, change.OldControlFlags);
+            }
+            catch (IOException)
+            {
+                // objects deleted during the sandbox lifetime no longer need restoration
+            }
+            catch (Win32Exception)
+            {
+                // objects deleted during the sandbox lifetime no longer need restoration
+            }
+        }
+    }
+
+    public static int RepairFromUsn(string rootPath, SecurityIdentifier sid, int accessMask,
+        WindowsAclUsnCursor cursor, CancellationToken cancellationToken)
+    {
+        rootPath = Path.GetFullPath(rootPath);
+        var changes = WindowsAclUsnJournal.Read(rootPath, cursor);
+        var repaired = 0;
+        using var hint = OpenVolumeHint(rootPath);
+        foreach (var change in changes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var reason = change.Reason & ~0x80000000u;
+            if (reason == 0 || (reason & ~0x00000800u) == 0)
+                continue;
+            var record = unchecked((ulong)change.FileReferenceNumber);
+            if (record == 0)
+                continue;
+            try
+            {
+                var isDirectory = (change.FileAttributes & 0x10u) != 0;
+                using var handle = OpenById(hint, FileIdentity.FromNtfs(record), isDirectory, isRefs: false);
+                var path = FinalPath(handle);
+                if (path is null || !SandboxPolicy.Contains(rootPath, path))
+                    continue;
+                ApplyToHandle(handle, isDirectory, sid, accessMask, out _, out _);
+                repaired++;
+            }
+            catch (Win32Exception)
+            {
+                // deleted between the journal read and the open
+            }
+            catch (IOException)
+            {
+                // deleted between the journal read and the open
+            }
+        }
+        return repaired;
+    }
+
+    private static void ApplyToHandle(SafeFileHandle handle, bool isDirectory, SecurityIdentifier sid, int accessMask,
+        out byte[]? oldDaclBytes, out ushort oldControlFlags)
+    {
+        oldDaclBytes = WindowsAclNative.ReadAclBytes(handle, WindowsAclNative.DaclSecurityInformation,
+            out oldControlFlags, "read the object DACL for online batch authorization.");
+        RawAcl original;
+        if (oldDaclBytes is null)
+        {
+            original = new RawAcl(GenericAcl.AclRevision, 4);
+        }
+        else
+        {
+            original = new RawAcl(oldDaclBytes, 0);
+        }
+        var updated = WindowsAclEditor.SetSidAccess(original, sid, accessMask, isDirectory);
+        WindowsAclNative.WriteDacl(handle, updated, oldControlFlags, WindowsAclNative.DaclControl.Preserve,
+            "cannot write the object DACL with NtSetSecurityObject.");
+    }
+
+    private static void RestoreToHandle(SafeFileHandle handle, byte[]? oldDaclBytes, ushort oldControlFlags)
+    {
+        WindowsAclNative.RestoreDacl(handle, oldDaclBytes, oldControlFlags,
+            "cannot restore the object DACL with NtSetSecurityObject.");
+    }
+
+    private static byte[]? ApplyLowLabel(SafeFileHandle hint, FileIdentity rootFileId, bool isRefs)
+    {
+        using var handle = OpenById(hint, rootFileId, true, isRefs);
+        var oldLabel = WindowsAclNative.ReadLabel(handle, "read the object integrity label.");
+        WindowsAclNative.WriteLowIntegrityLabel(handle, directory: true, "write the low integrity label.");
+        return oldLabel;
+    }
+
+    private static void RestoreLowLabel(SafeFileHandle handle, byte[]? label)
+    {
+        if (label is null)
+            WindowsAclNative.ClearLabel(handle, "remove the object integrity label.");
+        else
+            WindowsAclNative.WriteLabelBytes(handle, label, "restore the object integrity label.");
+    }
+
+    private static SafeFileHandle OpenVolumeHint(string rootPath)
+    {
+        var handle = WindowsNative.CreateFileW(rootPath, 0x80, 7, 0, 3, 0x02000000 | 0x00200000, 0);
+        if (handle.IsInvalid)
+            throw new Win32Exception(Marshal.GetLastPInvokeError(), "open a volume hint for OpenFileById.");
+        return handle;
+    }
+
+    private static SafeFileHandle OpenById(SafeFileHandle hint, FileIdentity fileId, bool isDirectory, bool isRefs)
+    {
+        var id = new WindowsNative.FileIdDescriptor
+        {
+            Size = (uint)Marshal.SizeOf<WindowsNative.FileIdDescriptor>(),
+            Type = isRefs ? 2 : 0,
+            FileId = unchecked((long)fileId.Low),
+            HighFileId = unchecked((long)fileId.High),
+        };
+        var flags = 0x02000000u | 0x00200000u;
+        var handle = WindowsNative.OpenFileById(hint, ref id, 0x40000 | 0x20000 | 0x80000 | 0x80, 7, 0, flags);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(error,
+                $"open file ID 0x{fileId.High:x}{fileId.Low:x16} for online ACL update (Win32 error {error}).");
+        }
+        return handle;
+    }
+
+    private static string? FinalPath(SafeFileHandle handle)
+    {
+        var builder = new System.Text.StringBuilder(1024);
+        var length = WindowsNative.GetFinalPathNameByHandleW(handle, builder, (uint)builder.Capacity, 0);
+        if (length >= builder.Capacity)
+        {
+            builder = new System.Text.StringBuilder((int)length + 1);
+            length = WindowsNative.GetFinalPathNameByHandleW(handle, builder, (uint)builder.Capacity, 0);
+        }
+        if (length == 0 || length >= builder.Capacity)
+            return null;
+        var path = builder.ToString();
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            path = @"\\" + path[8..];
+        else if (path.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
+            path = path[4..];
+        return path;
+    }
+}

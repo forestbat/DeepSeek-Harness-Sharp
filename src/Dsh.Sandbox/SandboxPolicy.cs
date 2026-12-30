@@ -2,12 +2,22 @@ using System.Text;
 
 namespace Dsh.Sandbox;
 
-internal sealed record SandboxPath(string Source, string Target, bool IsDirectory);
+internal sealed record SandboxPath(string Source, string Target, bool IsDirectory)
+{
+    /// <summary>Grant only the directory object itself without inheriting to descendants; used by virtual-root projections.</summary>
+    public bool RootOnly { get; init; }
+
+    /// <summary>Remove this grant when the launching lease is disposed even when the sandbox identity is persistent.</summary>
+    public bool Ephemeral { get; init; }
+
+    /// <summary>Keep this grant on a reusable virtual root instead of removing it with each launching lease.</summary>
+    public bool Durable { get; init; }
+}
 
 internal sealed record SandboxPolicy(
     string Executable, string[] Arguments, string WorkingDirectory, bool GuestOnlyWorkingDirectory,
     SandboxPath[] Readable, SandboxPath[] Writable, string[] Denied,
-    bool AllowNetwork, bool AllowChildProcesses, string[] EnvironmentEntries)
+    bool AllowNetwork, bool AllowChildProcesses, bool PersistentSandboxIdentity, string[] EnvironmentEntries)
 {
     private static readonly StringComparison PathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
     private const int MaximumPaths = 4096;
@@ -50,6 +60,7 @@ internal sealed record SandboxPolicy(
         ValidateGrants(readable, writable, denied);
         return new SandboxPolicy(executable.Source, arguments, working, options.GuestOnlyWorkingDirectory,
             readable, writable, denied, options.AllowNetwork, options.AllowChildProcesses,
+            options.PersistentSandboxIdentity,
             SandboxEnvironment.Create(options.Environment, writable));
     }
 
