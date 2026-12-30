@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json;
 using Dsh.Boot;
 using Dsh.Core;
@@ -221,6 +223,458 @@ public sealed class ScriptPermissionBoundaryTests
         Assert.False(File.Exists(fixture.Output));
     }
 
+    [Fact(Timeout = 300000)]
+    [Trait("Category", "SandboxNative")]
+    public async Task WindowsScriptDefaults_UsePrivateScratchAndPersistentIdentity()
+    {
+        if (!OperatingSystem.IsWindows())
+            Assert.Skip("These script sandbox settings require Windows AppContainer.");
+        using var fixture = new Fixture(true, true, true, true, TestContext.Current.CancellationToken);
+        string executable;
+        try
+        {
+            executable = await fixture.Processes.ResolveExecutable("csharprepl", signal: TestContext.Current.CancellationToken);
+        }
+        catch (FileNotFoundException)
+        {
+            Assert.Skip("The optional real C# frontend is not installed.");
+            return;
+        }
+        using var registration = ToolRunCSharpRepl.Register(fixture.Context, new CSharpReplConfig { Executable = executable });
+        var workdir = Directory.CreateDirectory(Path.Combine(fixture.Root, "sandbox-work")).FullName;
+        var program = $$"""
+            await System.Console.Out.WriteLineAsync("sid=" + System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value);
+            await System.Console.Out.WriteLineAsync("cwd=" + System.Environment.CurrentDirectory);
+            await System.IO.File.WriteAllTextAsync("probe.txt", "sandbox-output");
+            await System.Console.Out.WriteLineAsync("probe=" + await System.IO.File.ReadAllTextAsync("probe.txt"));
+            await System.IO.File.WriteAllTextAsync("rename-src.txt", "rename-output");
+            System.IO.File.Move("rename-src.txt", "rename-dst.txt", overwrite: true);
+            await System.IO.File.WriteAllTextAsync("delete-me.txt", "delete-output");
+            System.IO.File.Delete("delete-me.txt");
+            try { await System.IO.File.ReadAllTextAsync(@"{{fixture.Input}}"); await System.Console.Out.WriteLineAsync("host-read=allowed"); }
+            catch (System.Exception error) { await System.Console.Out.WriteLineAsync("host-read=" + error.GetType().Name); }
+            """;
+
+        var scratchResult = await fixture.Execute("run_csharp_repl", new
+        {
+            code = program,
+            description = "Verify private script scratch",
+            timeoutMs = 120000,
+        });
+        Assert.False(scratchResult.IsError, TextOf(scratchResult));
+        var scratchOutput = StdoutOf(scratchResult);
+        var scratchCwd = ValueOf(scratchOutput, "cwd=");
+        Assert.NotEqual(Path.GetFullPath(fixture.Workspace), Path.GetFullPath(scratchCwd));
+        Assert.StartsWith(Path.GetFullPath(Path.GetTempPath()), Path.GetFullPath(scratchCwd), StringComparison.OrdinalIgnoreCase);
+        Assert.False(Directory.Exists(scratchCwd), "The default script scratch directory must be deleted after the call.");
+        Assert.Contains("probe=sandbox-output", scratchOutput);
+        Assert.Contains("host-read=UnauthorizedAccessException", scratchOutput);
+
+        var baseline = DaclSids(workdir);
+        var first = await fixture.Execute("run_csharp_repl", new
+        {
+            code = program,
+            description = "Verify persistent sandbox identity",
+            workdir,
+            timeoutMs = 120000,
+        });
+        Assert.False(first.IsError, TextOf(first));
+        var firstCwd = Path.GetFullPath(ValueOf(StdoutOf(first), "cwd="));
+        Assert.NotEqual(Path.GetFullPath(workdir), firstCwd);
+        Assert.StartsWith(Path.GetFullPath(Path.GetTempPath()), firstCwd, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("sandbox-output", await File.ReadAllTextAsync(Path.Combine(workdir, "probe.txt"), TestContext.Current.CancellationToken));
+        Assert.Equal("rename-output", await File.ReadAllTextAsync(Path.Combine(workdir, "rename-dst.txt"), TestContext.Current.CancellationToken));
+        Assert.False(File.Exists(Path.Combine(workdir, "rename-src.txt")));
+        Assert.False(File.Exists(Path.Combine(workdir, "delete-me.txt")));
+        var added = DaclSids(workdir).Except(baseline, StringComparer.OrdinalIgnoreCase).ToArray();
+        var sid = Assert.Single(added);
+        Assert.StartsWith("S-1-15-2-", sid, StringComparison.Ordinal);
+        Assert.DoesNotContain(sid, DaclSids(Path.Combine(workdir, "probe.txt")), StringComparer.OrdinalIgnoreCase);
+        var second = await fixture.Execute("run_csharp_repl", new
+        {
+            code = program,
+            description = "Reuse persistent sandbox grants",
+            workdir,
+            timeoutMs = 120000,
+        });
+        Assert.False(second.IsError, TextOf(second));
+        Assert.Equal(added, DaclSids(workdir).Except(baseline, StringComparer.OrdinalIgnoreCase).ToArray());
+
+        Dsh.Sandbox.WindowsAclLease.RemovePersistentGrants();
+        Assert.Empty(DaclSids(workdir).Except(baseline, StringComparer.OrdinalIgnoreCase));
+    }
+
+    [Fact(Timeout = 300000)]
+    [Trait("Category", "SandboxNative")]
+    public async Task WindowsCsxWithoutWorkdir_UsesPrivateScratch()
+    {
+        if (!OperatingSystem.IsWindows())
+            Assert.Skip("These script sandbox settings require Windows AppContainer.");
+        using var fixture = new Fixture(true, true, true, true, TestContext.Current.CancellationToken);
+        string executable;
+        try
+        {
+            executable = await fixture.Processes.ResolveExecutable("dotnet-script", signal: TestContext.Current.CancellationToken);
+        }
+        catch (FileNotFoundException)
+        {
+            Assert.Skip("The optional real dotnet-script frontend is not installed.");
+            return;
+        }
+        using var registration = ToolRunCsx.Register(fixture.Context, fixture.Workspace, new CsxPluginConfig { Executable = executable });
+        var script = Path.Combine(fixture.Workspace, "default-scratch.csx");
+        await File.WriteAllTextAsync(script, $$"""
+            await Console.Out.WriteLineAsync("cwd=" + Environment.CurrentDirectory);
+            await File.WriteAllTextAsync("csx-probe.txt", "csx-output");
+            await Console.Out.WriteLineAsync("probe=" + await File.ReadAllTextAsync("csx-probe.txt"));
+            try { await File.ReadAllTextAsync(@"{{fixture.Input}}"); await Console.Out.WriteLineAsync("host-read=allowed"); }
+            catch (Exception error) { await Console.Out.WriteLineAsync("host-read=" + error.GetType().Name); }
+            """, TestContext.Current.CancellationToken);
+
+        var result = await fixture.Execute("run_csx", new
+        {
+            script = "default-scratch.csx",
+            timeoutMs = 240000,
+        });
+
+        Assert.False(result.IsError, TextOf(result));
+        var stdout = Assert.IsType<ToolExecutionResult.Success>(result).Value.GetProperty("stdout").GetString()!;
+        var cwd = ValueOf(stdout, "cwd=");
+        Assert.NotEqual(Path.GetFullPath(fixture.Workspace), Path.GetFullPath(cwd));
+        Assert.StartsWith(Path.GetFullPath(Path.GetTempPath()), Path.GetFullPath(cwd), StringComparison.OrdinalIgnoreCase);
+        Assert.False(Directory.Exists(cwd), "The default script scratch directory must be deleted after the call.");
+        Assert.Contains("probe=csx-output", stdout);
+        Assert.Contains("host-read=UnauthorizedAccessException", stdout);
+    }
+
+    [Fact(Timeout = 120000)]
+    [Trait("Category", "SandboxNative")]
+    public async Task WindowsReadOnlyWorkdir_UsesProjFsWithoutWriteAccess()
+    {
+        if (!OperatingSystem.IsWindows())
+            Assert.Skip("These script sandbox settings require Windows AppContainer.");
+        using var fixture = new Fixture(true, true, false, false, TestContext.Current.CancellationToken);
+        string executable;
+        try
+        {
+            executable = await fixture.Processes.ResolveExecutable("csharprepl", signal: TestContext.Current.CancellationToken);
+        }
+        catch (FileNotFoundException)
+        {
+            Assert.Skip("The optional real C# frontend is not installed.");
+            return;
+        }
+        using var registration = ToolRunCSharpRepl.Register(fixture.Context, new CSharpReplConfig { Executable = executable });
+        var program = """
+            await System.Console.Out.WriteLineAsync("cwd=" + System.Environment.CurrentDirectory);
+            await System.Console.Out.WriteLineAsync("input=" + await System.IO.File.ReadAllTextAsync("host-input"));
+            try
+            {
+                await System.IO.File.WriteAllTextAsync("denied.txt", "nope");
+                await System.Console.Out.WriteLineAsync("write=allowed");
+            }
+            catch (System.Exception error)
+            {
+                await System.Console.Out.WriteLineAsync("write=" + error.GetType().Name);
+            }
+            """;
+        var result = await fixture.Execute("run_csharp_repl", new
+        {
+            code = program,
+            description = "Verify read-only ProjFS workdir",
+            workdir = fixture.Workspace,
+            timeoutMs = 60000,
+        });
+        Assert.False(result.IsError, TextOf(result));
+        var stdout = StdoutOf(result);
+        var cwd = Path.GetFullPath(ValueOf(stdout, "cwd="));
+        Assert.NotEqual(Path.GetFullPath(fixture.Workspace), cwd);
+        Assert.StartsWith(Path.GetFullPath(Path.GetTempPath()), cwd, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("input=host input 中文", stdout);
+        Assert.Contains("write=UnauthorizedAccessException", stdout);
+        Assert.False(File.Exists(Path.Combine(fixture.Workspace, "denied.txt")));
+    }
+
+    [Fact(Timeout = 600000)]
+    [Trait("Category", "SandboxNative")]
+    public async Task Real500k_ProjFsWorkdir_ReadsWritesAndTraversesRealTree()
+    {
+        const string realRoot = @"I:\real-500k";
+        if (!OperatingSystem.IsWindows() || !Directory.Exists(realRoot))
+            Assert.Skip("The real >500k-file ReFS validation tree is not mounted.");
+        using var fixture = new Fixture(true, true, true, true, TestContext.Current.CancellationToken);
+        string executable;
+        try
+        {
+            executable = await fixture.Processes.ResolveExecutable("csharprepl", signal: TestContext.Current.CancellationToken);
+        }
+        catch (FileNotFoundException)
+        {
+            Assert.Skip("The optional real C# frontend is not installed.");
+            return;
+        }
+        using var registration = ToolRunCSharpRepl.Register(fixture.Context, new CSharpReplConfig { Executable = executable });
+        var program = """
+            using System.Threading.Channels;
+            using System.Diagnostics;
+            using System.Linq;
+            using System.Runtime.InteropServices;
+            using System.Threading;
+            await System.Console.Out.WriteLineAsync("cwd=" + System.Environment.CurrentDirectory);
+            var root = System.Environment.CurrentDirectory;
+            var read = await System.IO.File.ReadAllTextAsync(@"Users\k6789\AppData\Roaming\npm\bash-language-server.cmd");
+            await System.Console.Out.WriteLineAsync("read_len=" + read.Length);
+            await System.IO.File.WriteAllTextAsync("dsh-real-probe.txt", "real-probe");
+            await System.Console.Out.WriteLineAsync("probe=" + await System.IO.File.ReadAllTextAsync("dsh-real-probe.txt"));
+            System.IO.File.Move("dsh-real-probe.txt", "dsh-real-renamed.txt", overwrite: true);
+            await System.Console.Out.WriteLineAsync("renamed=" + await System.IO.File.ReadAllTextAsync("dsh-real-renamed.txt"));
+            System.IO.File.Delete("dsh-real-renamed.txt");
+            var watch = Stopwatch.StartNew();
+            long files = 0, dirs = 0, errors = 0, pending = 0;
+            var queue = Channel.CreateUnbounded<string>();
+            void Enqueue(string path) { Interlocked.Increment(ref pending); queue.Writer.TryWrite(path); }
+            var kernel = NativeLibrary.Load("kernel32.dll");
+            var findFirst = Marshal.GetDelegateForFunctionPointer<FindFirstFileFn>(NativeLibrary.GetExport(kernel, "FindFirstFileW"));
+            var findNext = Marshal.GetDelegateForFunctionPointer<FindNextFileFn>(NativeLibrary.GetExport(kernel, "FindNextFileW"));
+            var findClose = Marshal.GetDelegateForFunctionPointer<FindCloseFn>(NativeLibrary.GetExport(kernel, "FindClose"));
+            System.Collections.Generic.IEnumerable<(string Path, uint Attributes)> ReadChildren(string directory)
+            {
+                var full = directory == "." ? root : System.IO.Path.Combine(root, directory);
+                var handle = findFirst(@"\\?\" + full + "\\*", out var data);
+                if (handle == new System.IntPtr(-1))
+                {
+                    Interlocked.Increment(ref errors);
+                    yield break;
+                }
+                try
+                {
+                    do
+                    {
+                        if (data.FileName is not ("." or ".."))
+                            yield return (directory == "." ? data.FileName : directory + "\\" + data.FileName, data.FileAttributes);
+                    }
+                    while (findNext(handle, out data));
+                }
+                finally
+                {
+                    findClose(handle);
+                }
+            }
+            async System.Threading.Tasks.Task WorkerAsync()
+            {
+                while (await queue.Reader.WaitToReadAsync())
+                {
+                    while (queue.Reader.TryRead(out var dir))
+                    {
+                        try
+                        {
+                            foreach (var entry in ReadChildren(dir))
+                            {
+                                if ((entry.Attributes & (uint)System.IO.FileAttributes.Directory) != 0)
+                                {
+                                    Interlocked.Increment(ref dirs);
+                                    Enqueue(entry.Path);
+                                }
+                                else
+                                    Interlocked.Increment(ref files);
+                            }
+                        }
+                        catch { Interlocked.Increment(ref errors); }
+                        if (Interlocked.Decrement(ref pending) == 0)
+                            queue.Writer.TryComplete();
+                    }
+                }
+            }
+            Enqueue(".");
+            var workers = Enumerable.Range(0, System.Environment.ProcessorCount).Select(_ => System.Threading.Tasks.Task.Run(WorkerAsync)).ToArray();
+            await System.Threading.Tasks.Task.WhenAll(workers);
+            await System.Console.Out.WriteLineAsync($"walk files={files} dirs={dirs} errors={errors} ms={watch.ElapsedMilliseconds}");
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 4)]
+            struct FindData
+            {
+                public uint FileAttributes;
+                public long CreationTime, LastAccessTime, LastWriteTime;
+                public uint FileSizeHigh, FileSizeLow, Reserved0, Reserved1;
+                [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+                public string FileName;
+                [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+                public string AlternateFileName;
+            }
+            [UnmanagedFunctionPointer(CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+            delegate System.IntPtr FindFirstFileFn(string pattern, out FindData data);
+            [UnmanagedFunctionPointer(CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            delegate bool FindNextFileFn(System.IntPtr handle, out FindData data);
+            [UnmanagedFunctionPointer(CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            delegate bool FindCloseFn(System.IntPtr handle);
+            """;
+        var baseline = DaclSids(realRoot);
+        try
+        {
+            var result = await fixture.Execute("run_csharp_repl", new
+            {
+                code = program,
+                description = "Validate real >500k ReFS ProjFS projection",
+                workdir = realRoot,
+                timeoutMs = 300000,
+            });
+            Assert.False(result.IsError, TextOf(result));
+            var stdout = StdoutOf(result);
+            var cwd = Path.GetFullPath(ValueOf(stdout, "cwd="));
+            Assert.NotEqual(Path.GetFullPath(realRoot), cwd);
+            Assert.StartsWith(Path.GetFullPath(Path.GetTempPath()), cwd, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("read_len=346", stdout);
+            Assert.Contains("probe=real-probe", stdout);
+            Assert.Contains("renamed=real-probe", stdout);
+            Assert.False(File.Exists(Path.Combine(realRoot, "dsh-real-probe.txt")));
+            Assert.False(File.Exists(Path.Combine(realRoot, "dsh-real-renamed.txt")));
+            var walkLine = stdout.Split('\n').First(line => line.StartsWith("walk files=", StringComparison.Ordinal)).Trim();
+            var walkFields = walkLine.Split(' ');
+            var walkedFiles = long.Parse(walkFields[1]["files=".Length..], System.Globalization.CultureInfo.InvariantCulture);
+            var walkedErrors = long.Parse(walkFields[3]["errors=".Length..], System.Globalization.CultureInfo.InvariantCulture);
+            Assert.True(walkedFiles >= 500000, walkLine);
+            Assert.Equal(0, walkedErrors);
+        }
+        finally
+        {
+            Dsh.Sandbox.WindowsAclLease.RemovePersistentGrants();
+        }
+        Assert.Empty(DaclSids(realRoot).Except(baseline, StringComparer.OrdinalIgnoreCase));
+    }
+
+    [Fact(Timeout = 60000)]
+    [Trait("Category", "SandboxNative")]
+    public async Task RefsVhdx_Real500k_ProjFsWorkdir_ReadsWritesAndCleansAcl()
+    {
+        const string vhdx = @"F:\DshFsLab\DshFsLabReFSWork.vhdx";
+        const string realRoot = @"I:\real-500k";
+        if (!OperatingSystem.IsWindows() || !File.Exists(vhdx) || !Directory.Exists(realRoot))
+            Assert.Skip("The real ReFS VHDX validation tree is not mounted.");
+        if (!string.Equals(new DriveInfo(Path.GetPathRoot(realRoot)!).DriveFormat, "ReFS", StringComparison.OrdinalIgnoreCase))
+            Assert.Skip("The real validation mount is not ReFS.");
+        var baseline = DaclSids(realRoot);
+        using var fixture = new Fixture(true, true, true, true, TestContext.Current.CancellationToken);
+        string executable;
+        try
+        {
+            executable = await fixture.Processes.ResolveExecutable("csharprepl", signal: TestContext.Current.CancellationToken);
+        }
+        catch (FileNotFoundException)
+        {
+            Assert.Skip("The optional real C# frontend is not installed.");
+            return;
+        }
+        using var registration = ToolRunCSharpRepl.Register(fixture.Context, new CSharpReplConfig { Executable = executable });
+        var program = """
+            using System.Linq;
+            using System.Threading;
+            await System.Console.Out.WriteLineAsync("cwd=" + System.Environment.CurrentDirectory);
+            var read = await System.IO.File.ReadAllTextAsync(@"Users\k6789\AppData\Roaming\npm\bash-language-server.cmd");
+            await System.Console.Out.WriteLineAsync("read_len=" + read.Length);
+            await System.IO.File.WriteAllTextAsync("dsh-vhdx-probe.txt", "vhdx-probe");
+            await System.Console.Out.WriteLineAsync("probe=" + await System.IO.File.ReadAllTextAsync("dsh-vhdx-probe.txt"));
+            System.IO.File.Move("dsh-vhdx-probe.txt", "dsh-vhdx-renamed.txt", overwrite: true);
+            await System.Console.Out.WriteLineAsync("renamed=" + await System.IO.File.ReadAllTextAsync("dsh-vhdx-renamed.txt"));
+            System.IO.File.Delete("dsh-vhdx-renamed.txt");
+            """;
+        try
+        {
+            var result = await fixture.Execute("run_csharp_repl", new
+            {
+                code = program,
+                description = "Validate real ReFS VHDX ProjFS read/write/cleanup",
+                workdir = realRoot,
+                timeoutMs = 45000,
+            });
+            Assert.False(result.IsError, TextOf(result));
+            var stdout = StdoutOf(result);
+            var cwd = Path.GetFullPath(ValueOf(stdout, "cwd="));
+            Assert.NotEqual(Path.GetFullPath(realRoot), cwd);
+            Assert.StartsWith(Path.GetFullPath(Path.GetTempPath()), cwd, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("read_len=346", stdout);
+            Assert.Contains("probe=vhdx-probe", stdout);
+            Assert.Contains("renamed=vhdx-probe", stdout);
+            Assert.False(File.Exists(Path.Combine(realRoot, "dsh-vhdx-probe.txt")));
+            Assert.False(File.Exists(Path.Combine(realRoot, "dsh-vhdx-renamed.txt")));
+            var added = DaclSids(realRoot).Except(baseline, StringComparer.OrdinalIgnoreCase).ToArray();
+            var addedSid = Assert.Single(added);
+            Assert.StartsWith("S-1-15-2-", addedSid, StringComparison.Ordinal);
+            Assert.DoesNotContain(addedSid, DaclSids(Path.Combine(realRoot, "Users")), StringComparer.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Dsh.Sandbox.WindowsAclLease.RemovePersistentGrants();
+        }
+        Assert.Empty(DaclSids(realRoot).Except(baseline, StringComparer.OrdinalIgnoreCase));
+    }
+
+    [Fact(Timeout = 300000)]
+    [Trait("Category", "SandboxNative")]
+    public async Task Real500k_TrivialScripts_MeasureToolCallOverhead()
+    {
+        const string realRoot = @"I:\real-500k";
+        if (!OperatingSystem.IsWindows() || !Directory.Exists(realRoot))
+            Assert.Skip("The real >500k-file ReFS validation tree is not mounted.");
+        string? cachedView = null;
+        if (Dsh.Sandbox.ProjFsViewManifest.TryGetRootIdentity(realRoot, out var serial, out var fileId))
+        {
+            cachedView = Dsh.Sandbox.ProjFsViewManifest.GetViewRoot(realRoot, serial, fileId);
+            Dsh.Sandbox.WindowsProjFsWorkspace.PurgeCachedView(cachedView);
+        }
+        using var fixture = new Fixture(true, true, true, true, TestContext.Current.CancellationToken);
+        string replExecutable, csxExecutable;
+        try
+        {
+            replExecutable = await fixture.Processes.ResolveExecutable("csharprepl", signal: TestContext.Current.CancellationToken);
+            csxExecutable = await fixture.Processes.ResolveExecutable("dotnet-script", signal: TestContext.Current.CancellationToken);
+        }
+        catch (FileNotFoundException)
+        {
+            Assert.Skip("The optional real script frontends are not installed.");
+            return;
+        }
+        using var replRegistration = ToolRunCSharpRepl.Register(fixture.Context, new CSharpReplConfig { Executable = replExecutable });
+        using var csxRegistration = ToolRunCsx.Register(fixture.Context, fixture.Workspace,
+            new CsxPluginConfig { Executable = csxExecutable });
+        var csxScript = Path.Combine(fixture.Workspace, "overhead.csx");
+        await File.WriteAllTextAsync(csxScript, "await Console.Out.WriteLineAsync(\"ok\");",
+            TestContext.Current.CancellationToken);
+        try
+        {
+            for (var round = 1; round <= 2; round++)
+            {
+                var replWatch = System.Diagnostics.Stopwatch.StartNew();
+                var replResult = await fixture.Execute("run_csharp_repl", new
+                {
+                    code = "await System.Console.Out.WriteLineAsync(\"ok\");",
+                    description = "Measure trivial csharprepl overhead on real tree",
+                    workdir = realRoot,
+                    timeoutMs = 60000,
+                });
+                replWatch.Stop();
+                Assert.False(replResult.IsError, TextOf(replResult));
+                var csxWatch = System.Diagnostics.Stopwatch.StartNew();
+                var csxResult = await fixture.Execute("run_csx", new
+                {
+                    script = csxScript,
+                    workdir = realRoot,
+                    timeoutMs = 60000,
+                });
+                csxWatch.Stop();
+                Assert.False(csxResult.IsError, TextOf(csxResult));
+                await Console.Out.WriteLineAsync(
+                    $"trivial_tool_call round={round} csharp_repl_ms={replWatch.ElapsedMilliseconds} "
+                    + $"csx_ms={csxWatch.ElapsedMilliseconds}");
+            }
+        }
+        finally
+        {
+            if (cachedView is not null)
+                Dsh.Sandbox.WindowsProjFsWorkspace.PurgeCachedView(cachedView);
+        }
+    }
+
 
     [Theory(Timeout = 60000)]
     [InlineData("scripts: false\n")]
@@ -247,6 +701,20 @@ public sealed class ScriptPermissionBoundaryTests
     }
 
     private static string TextOf(ToolExecutionResult result) => string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text));
+
+    private static string StdoutOf(ToolExecutionResult result)
+        => Assert.IsType<ToolExecutionResult.Success>(result).Value.GetProperty("stdout").GetProperty("text").GetString()!;
+
+    private static string ValueOf(string output, string prefix)
+        => output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(static line => line.Trim())
+            .First(line => line.StartsWith(prefix, StringComparison.Ordinal))[prefix.Length..];
+
+    private static string[] DaclSids(string path)
+        => [.. new DirectoryInfo(path).GetAccessControl(AccessControlSections.Access)
+            .GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier))
+            .Cast<FileSystemAccessRule>()
+            .Select(rule => rule.IdentityReference.Value)];
 
     private sealed class Fixture : IDisposable
     {
