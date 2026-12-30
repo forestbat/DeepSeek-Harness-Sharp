@@ -60,7 +60,10 @@ internal sealed class NtfsRecord
     private const int SequenceNumberOffset = 0x10;
     private const int StandardInformationFileAttributesOffset = 0x20;
     private const int StandardInformationSecurityIdOffset = 0x34;
+    private const int StandardInformationCreationTimeOffset = 0x00;
+    private const int StandardInformationLastWriteTimeOffset = 0x08;
     private const int StandardInformationChangeTimeOffset = 0x10;
+    private const int StandardInformationLastAccessTimeOffset = 0x18;
     private const int StandardInformationLastUsnOffset = 0x40;
     private const int ResidentValueOffsetField = 0x14;
     private const int FileNameParentOffset = 0x00;
@@ -77,6 +80,11 @@ internal sealed class NtfsRecord
     public ulong BaseRecord { get; private set; }
     public ushort SequenceNumber { get; private set; }
     public uint FileAttributes { get; private set; }
+    public long CreationTime { get; private set; }
+    public long LastAccessTime { get; private set; }
+    public long LastWriteTime { get; private set; }
+    public long ChangeTime { get; private set; }
+    public long FileSize { get; private set; }
     public bool HasStandardInformation { get; private set; }
     public uint SecurityId { get; private set; }
     public int SecurityIdOffset { get; private set; }
@@ -224,6 +232,8 @@ internal sealed class NtfsRecord
                 ParseStandardInformation(record, attribute);
             else if (attribute.Type == NtfsAttribute.FileNameType && !attribute.NonResident)
                 ParseFileName(record, attribute, ref bestNameLength);
+            else if (attribute.Type == NtfsAttribute.DataType && attribute.Name.Length == 0)
+                FileSize = attribute.NonResident ? attribute.DataSize : attribute.ValueLength;
             else if (attribute.Type == NtfsAttribute.SecurityDescriptorType && !attribute.NonResident)
             {
                 HasInlineSecurityDescriptor = true;
@@ -240,6 +250,10 @@ internal sealed class NtfsRecord
         var body = attribute.ValueOffset;
         if (valueLength < 0x30)
             throw new InvalidDataException($"MFT record {RecordIndex} has an invalid $STANDARD_INFORMATION value (attr={attribute.Offset}, attrLen={attribute.Length}, valueOffset={attribute.ValueOffset}, valueLength={valueLength}).");
+        CreationTime = BinaryPrimitives.ReadInt64LittleEndian(record[(body + StandardInformationCreationTimeOffset)..]);
+        LastWriteTime = BinaryPrimitives.ReadInt64LittleEndian(record[(body + StandardInformationLastWriteTimeOffset)..]);
+        ChangeTime = BinaryPrimitives.ReadInt64LittleEndian(record[(body + StandardInformationChangeTimeOffset)..]);
+        LastAccessTime = BinaryPrimitives.ReadInt64LittleEndian(record[(body + StandardInformationLastAccessTimeOffset)..]);
         FileAttributes = BinaryPrimitives.ReadUInt32LittleEndian(record[(body + StandardInformationFileAttributesOffset)..]);
         ChangeTimeOffset = body + StandardInformationChangeTimeOffset;
         if (valueLength >= StandardInformationLastUsnOffset + sizeof(long))

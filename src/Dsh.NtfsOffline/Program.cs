@@ -28,10 +28,13 @@ internal static class Program
                 "sandbox-exec" => await SandboxExecAsync(options).ConfigureAwait(false),
                 "native-grant" => await NativeGrantAsync(options).ConfigureAwait(false),
                 "ntfs-inspect" => await NtfsInspect.InspectAsync(options).ConfigureAwait(false),
+                "ntfs-index" => await NtfsIndexAsync(options).ConfigureAwait(false),
+                "ntfs-top" => await NtfsTopAsync(options).ConfigureAwait(false),
                 "refs-inspect" => await RefsInspectAsync(options).ConfigureAwait(false),
                 "refs-layout" => await RefsOfflineImage.LayoutAsync(Required(options, "drive")).ConfigureAwait(false),
+                "refs-index" => await RefsIndexAsync(options).ConfigureAwait(false),
                 "refs-apply" => await RefsApplyAsync(options).ConfigureAwait(false),
-        "refs-restore" => await RefsOfflineImage.RestoreAsync(Required(options, "map"), options.ContainsKey("in-place")).ConfigureAwait(false),
+                "refs-restore" => await RefsOfflineImage.RestoreAsync(Required(options, "map"), !options.ContainsKey("cow")).ConfigureAwait(false),
                 _ => throw new ArgumentException($"unknown command: {args[0]}"),
             };
         }
@@ -80,7 +83,7 @@ internal static class Program
         using var volume = RawVolume.LockAndDismount(mountPoint);
         var mft = new NtfsMft(volume);
         var scanWatch = Stopwatch.StartNew();
-        var scan = ScanMft(mft);
+        var scan = NtfsMftScan.Scan(mft);
         scanWatch.Stop();
         if (templateRecord >= (ulong)scan.RecordCount || !scan.InUse[(int)templateRecord])
             throw new InvalidDataException($"template record {templateRecord} is missing.");
@@ -142,7 +145,7 @@ internal static class Program
         using (var volume = RawVolume.LockAndDismount(mountPoint))
         {
             var mft = new NtfsMft(volume);
-            var scan = ScanMft(mft);
+            var scan = NtfsMftScan.Scan(mft);
             if (!scan.InUse[(int)rootRecord])
                 throw new InvalidDataException($"root record {rootRecord} is not in use.");
             var targets = CollectSubtree(scan, rootRecord, templateRecord);
@@ -226,7 +229,7 @@ internal static class Program
             using (var volume = RawVolume.LockAndDismount(mountPoint))
             {
                 var mft = new NtfsMft(volume);
-                var scan = ScanMft(mft);
+                var scan = NtfsMftScan.Scan(mft);
                 var newSecurityIds = new Dictionary<(uint SecurityId, bool IsDirectory), uint>();
                 foreach (var entry in templates)
                 {
@@ -296,7 +299,7 @@ internal static class Program
         return 0;
     }
 
-    private static string? TryBuildPath(MftScan scan, long record, string mountPoint)
+    private static string? TryBuildPath(NtfsMftScan scan, long record, string mountPoint)
     {
         if (record == 5)
             return mountPoint;
@@ -409,9 +412,93 @@ internal static class Program
         return 0;
     }
 
+    private static async Task<int> NtfsIndexAsync(IReadOnlyDictionary<string, string> options)
+    {
+        var watch = Stopwatch.StartNew();
+        var index = NtfsDirectoryIndex.Build(Required(options, "root"));
+        watch.Stop();
+        var files = index.Directories.Values.Sum(entries => entries.Count(entry => !entry.IsDirectory));
+        var dirs = index.Directories.Values.Sum(entries => entries.Count(entry => entry.IsDirectory));
+        await Console.Out.WriteLineAsync(
+            $"ntfs-index root_record={index.RootRecord} directories={index.Directories.Count} entries={index.EntryCount} "
+            + $"files={files} dirs={dirs} ms={watch.ElapsedMilliseconds}").ConfigureAwait(false);
+        return 0;
+    }
+
+    private static async Task<int> NtfsTopAsync(IReadOnlyDictionary<string, string> options)
+    {
+        var mountPoint = options.TryGetValue("drive", out var requestedDrive)
+            ? requestedDrive
+            : Path.GetPathRoot(Path.GetFullPath(Required(options, "root")))!;
+        if (!mountPoint.EndsWith('\\'))
+            mountPoint += "\\";
+        using var volume = RawVolume.OpenReadOnly(mountPoint);
+        var mft = new NtfsMft(volume);
+        var watch = Stopwatch.StartNew();
+        var scan = NtfsMftScan.Scan(mft);
+        watch.Stop();
+        var rootRecord = options.TryGetValue("root", out var rootPath)
+            ? AclTemplate.GetRecordNumber(Path.GetFullPath(rootPath))
+            : 5UL;
+        if (!scan.Children.TryGetValue(rootRecord, out var roots))
+        {
+            await Console.Out.WriteLineAsync("no root children").ConfigureAwait(false);
+            return 1;
+        }
+        var results = new List<(int Record, string Name, long Files, long Dirs, long Bytes)>();
+        foreach (var child in roots)
+        {
+            var record = checked((int)child);
+            if (record < 0 || record >= scan.RecordCount || !scan.InUse[record])
+                continue;
+            var name = scan.FileNames[record] ?? $"record-{record}";
+            long files = 0, dirs = 0, bytes = 0;
+            var stack = new Stack<int>();
+            var seen = new HashSet<long>();
+            stack.Push(record);
+            while (stack.Count > 0)
+            {
+                var current = stack.Pop();
+                if (!seen.Add(current))
+                    continue;
+                if (scan.IsDirectory[current])
+                    dirs++;
+                else
+                {
+                    files++;
+                    bytes += scan.FileSizes[current];
+                }
+                if (scan.Children.TryGetValue((ulong)current, out var children))
+                    foreach (var grandchild in children)
+                        if (grandchild >= 0 && grandchild < scan.RecordCount)
+                            stack.Push((int)grandchild);
+            }
+            results.Add((record, name, files, dirs, bytes));
+        }
+        await Console.Out.WriteLineAsync($"drive={mountPoint} root_record={rootRecord} records={scan.RecordCount} scan_ms={watch.ElapsedMilliseconds}").ConfigureAwait(false);
+        foreach (var item in results.OrderByDescending(item => item.Files).Take(30))
+            await Console.Out.WriteLineAsync(
+                $"top record={item.Record} name='{item.Name}' files={item.Files} dirs={item.Dirs} entries={item.Files + item.Dirs} bytes={item.Bytes}")
+                .ConfigureAwait(false);
+        return 0;
+    }
+
+    private static async Task<int> RefsIndexAsync(IReadOnlyDictionary<string, string> options)
+    {
+        var watch = Stopwatch.StartNew();
+        var index = RefsDirectoryIndex.Build(Required(options, "root"));
+        watch.Stop();
+        var files = index.Directories.Values.Sum(entries => entries.Count(entry => !entry.IsDirectory));
+        var dirs = index.Directories.Values.Sum(entries => entries.Count(entry => entry.IsDirectory));
+        await Console.Out.WriteLineAsync(
+            $"refs-index root_oid=0x{index.RootOid:x} directories={index.Directories.Count} entries={index.EntryCount} "
+            + $"files={files} dirs={dirs} ms={watch.ElapsedMilliseconds} {index.Diagnostics}").ConfigureAwait(false);
+        return 0;
+    }
+
     private static Task<int> RefsApplyAsync(IReadOnlyDictionary<string, string> options)
         => RefsOfflineImage.RunAsync(Required(options, "root"), Required(options, "template"),
-            options.ContainsKey("dry-run"), options.GetValueOrDefault("map-out"), options.ContainsKey("in-place"));
+            options.ContainsKey("dry-run"), options.GetValueOrDefault("map-out"), !options.ContainsKey("cow"));
 
     private static async Task<int> RestoreAsync(IReadOnlyDictionary<string, string> options)
     {
@@ -421,7 +508,7 @@ internal static class Program
         var mft = new NtfsMft(volume);
         if (entries.Any(entry => entry.Record >= mft.RecordCount))
             throw new InvalidDataException("map contains a record outside the MFT.");
-        var scan = ScanMft(mft);
+        var scan = NtfsMftScan.Scan(mft);
         var usnOffsets = AppendUsn(volume, mft, scan, entries.Select(entry => entry.Record), DateTime.UtcNow.ToFileTimeUtc());
         mft.PatchRecords(entries.Select(entry => entry.InlineDescriptor is not null
                 ? new NtfsRecordPatch(entry.Record, null, entry.InlineDescriptor,
@@ -451,55 +538,7 @@ internal static class Program
         return exitCode == 0 ? 0 : 1;
     }
 
-    private static MftScan ScanMft(NtfsMft mft)
-    {
-        var count = checked((int)mft.RecordCount);
-        var scan = new MftScan(count);
-        var recordSize = mft.Boot.RecordSize;
-        var chunkRecords = Math.Max(1, Math.Min(NtfsMft.ChunkRecords, count));
-        var chunk = new byte[checked(chunkRecords * recordSize)];
-        var physical = new byte[recordSize];
-        for (var start = 0; start < count; start += chunkRecords)
-        {
-            var recordsInChunk = Math.Min(chunkRecords, count - start);
-            mft.ReadRecordChunk(start, chunk.AsSpan(0, recordsInChunk * recordSize));
-            for (var offset = 0; offset < recordsInChunk; offset++)
-            {
-                chunk.AsSpan(offset * recordSize, recordSize).CopyTo(physical);
-                if (!NtfsRecord.ContainsFileSignature(physical))
-                    continue;
-                var record = NtfsRecord.Parse(physical, mft.Boot.BytesPerSector, start + offset);
-                if (!record.InUse || record.BaseRecord != 0)
-                    continue;
-                var index = start + offset;
-                scan.InUse[index] = true;
-                scan.SecurityIds[index] = record.SecurityId;
-                scan.HasStandardInformation[index] = record.HasStandardInformation;
-                scan.InlineSecurityDescriptor[index] = record.HasInlineSecurityDescriptor;
-                scan.InlineSecurityDescriptors[index] = record.InlineSecurityDescriptor;
-                scan.SequenceNumbers[index] = record.SequenceNumber;
-                scan.FileNameParentReferences[index] = record.FileNameParentReference;
-                scan.FileAttributes[index] = record.FileAttributes | (record.IsDirectory ? 0x10u : 0u);
-                scan.IsDirectory[index] = record.IsDirectory;
-                scan.FileNames[index] = record.FileName;
-                scan.FileNameParents[index] = record.FileNameParentRecord;
-                foreach (var parent in record.ParentRecords)
-                {
-                    if (parent == 0)
-                        continue;
-                    if (!scan.Children.TryGetValue(parent, out var list))
-                    {
-                        list = [];
-                        scan.Children[parent] = list;
-                    }
-                    list.Add(index);
-                }
-            }
-        }
-        return scan;
-    }
-
-    private static List<long> CollectSubtree(MftScan scan, ulong rootRecord, ulong excludedRecord)
+    private static List<long> CollectSubtree(NtfsMftScan scan, ulong rootRecord, ulong excludedRecord)
     {
         var root = checked((long)rootRecord);
         if (root < 0 || root >= scan.RecordCount || !scan.InUse[root])
@@ -532,7 +571,7 @@ internal static class Program
     private static bool IsVolumeRootSystemDirectory(string? name)
         => name is "System Volume Information" or "$Recycle.Bin" or "$WinREAgent" or "Recovery";
 
-    private static Dictionary<long, long> AppendUsn(RawVolume volume, NtfsMft mft, MftScan scan,
+    private static Dictionary<long, long> AppendUsn(RawVolume volume, NtfsMft mft, NtfsMftScan scan,
         IEnumerable<long> records, long timestamp)
     {
         long? usnRecord = null;
@@ -612,7 +651,7 @@ internal static class Program
             if (!argument.StartsWith("--", StringComparison.Ordinal))
                 throw new ArgumentException($"unexpected argument: {argument}");
             var name = argument[2..];
-            if (name is "no-label" or "dry-run" or "preserve-acl" or "in-place")
+            if (name is "no-label" or "dry-run" or "preserve-acl" or "in-place" or "cow")
             {
                 options[name] = "";
                 continue;
@@ -644,28 +683,14 @@ internal static class Program
           Dsh.NtfsOffline sandbox-exec --sid <appcontainer-sid> --root <dir> --file <file> [--command <cmd>]
           Dsh.NtfsOffline native-grant --dir <dir> --sid <appcontainer-sid> [--access modify|read] [--no-label]
           Dsh.NtfsOffline ntfs-inspect --drive <X:\> --record <n> [--dump-stream <name>] [--dump-out <file>]
+          Dsh.NtfsOffline ntfs-index --root <dir>
+          Dsh.NtfsOffline ntfs-top --drive <X:\>
           Dsh.NtfsOffline refs-inspect --drive <X:\> [--scan-mb <n>]
           Dsh.NtfsOffline refs-layout --drive <X:\>
-        Dsh.NtfsOffline refs-apply --root <dir> --template <dir> [--dry-run] [--map-out <file>] [--in-place]
-        Dsh.NtfsOffline refs-restore --map <file> [--in-place]
+        Dsh.NtfsOffline refs-index --root <dir>
+        Dsh.NtfsOffline refs-apply --root <dir> --template <dir> [--dry-run] [--map-out <file>] [--cow]
+        Dsh.NtfsOffline refs-restore --map <file> [--cow]
         """;
-
-    private sealed class MftScan(int recordCount)
-    {
-        public int RecordCount { get; } = recordCount;
-        public bool[] InUse { get; } = new bool[recordCount];
-        public uint[] SecurityIds { get; } = new uint[recordCount];
-        public bool[] HasStandardInformation { get; } = new bool[recordCount];
-        public bool[] InlineSecurityDescriptor { get; } = new bool[recordCount];
-        public byte[]?[] InlineSecurityDescriptors { get; } = new byte[]?[recordCount];
-        public bool[] IsDirectory { get; } = new bool[recordCount];
-        public ushort[] SequenceNumbers { get; } = new ushort[recordCount];
-        public ulong[] FileNameParentReferences { get; } = new ulong[recordCount];
-        public uint[] FileAttributes { get; } = new uint[recordCount];
-        public string?[] FileNames { get; } = new string?[recordCount];
-        public ulong[] FileNameParents { get; } = new ulong[recordCount];
-        public Dictionary<ulong, List<long>> Children { get; } = [];
-    }
 
     private readonly record struct AclCandidateKey(uint SecurityId, bool IsDirectory, string? InlineDescriptorKey);
     private sealed record MapEntry(long Record, uint OldSecurityId, byte[]? InlineDescriptor);

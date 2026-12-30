@@ -21,6 +21,7 @@ internal sealed class NtfsMft
     public long RecordCount { get; }
     public long DataSize { get; }
     public NtfsBootSector Boot => _boot;
+    internal bool SupportsConcurrentRead => _volume.SupportsConcurrentRead;
 
     public NtfsMft(RawVolume volume)
     {
@@ -39,8 +40,10 @@ internal sealed class NtfsMft
         var recordZero = new byte[_boot.RecordSize];
         volume.Read(_boot.MftCluster * _boot.BytesPerCluster, recordZero);
         NtfsFixup.Remove(recordZero, _boot.BytesPerSector);
-        (_runs, DataSize) = ReadMftData(recordZero);
+        var (baseRuns, dataSize) = ReadMftData(recordZero);
+        DataSize = dataSize;
         RecordCount = DataSize / _boot.RecordSize;
+        _runs = ExpandMftData(recordZero, baseRuns);
         long streamCluster = 0;
         foreach (var run in _runs)
         {
@@ -199,5 +202,69 @@ internal sealed class NtfsMft
             offset += length;
         }
         throw new InvalidDataException("The $MFT data attribute was not found in record zero.");
+    }
+
+    private IReadOnlyList<NtfsDataRun> ExpandMftData(byte[] recordZero, IReadOnlyList<NtfsDataRun> baseRuns)
+    {
+        var attributeList = NtfsAttribute.Parse(recordZero).FirstOrDefault(static attribute =>
+            attribute.Type == 0x20 && attribute.Name.Length == 0);
+        if (attributeList is null)
+            return baseRuns;
+        byte[] listData;
+        if (attributeList.NonResident)
+        {
+            if (attributeList.DataSize < 0 || attributeList.DataSize > Array.MaxLength)
+                throw new InvalidDataException("The $MFT $ATTRIBUTE_LIST is too large.");
+            listData = new byte[attributeList.DataSize];
+            new NtfsRunStream(_volume, _boot, attributeList.Runs).Read(0, listData);
+        }
+        else
+            listData = recordZero.AsSpan(attributeList.ValueOffset, attributeList.ValueLength).ToArray();
+        var runs = new List<NtfsDataRun>(baseRuns);
+        var offset = 0;
+        while (offset + 0x1A <= listData.Length)
+        {
+            var type = BinaryPrimitives.ReadUInt32LittleEndian(listData.AsSpan(offset));
+            var length = BinaryPrimitives.ReadUInt16LittleEndian(listData.AsSpan(offset + 4));
+            if (length < 0x1A || offset + length > listData.Length)
+                break;
+            var nameLength = listData[offset + 6];
+            var lowestVcn = BinaryPrimitives.ReadUInt64LittleEndian(listData.AsSpan(offset + 8));
+            var fileReference = BinaryPrimitives.ReadUInt64LittleEndian(listData.AsSpan(offset + 0x10));
+            var recordIndex = checked((long)(fileReference & 0x0000FFFFFFFFFFFFUL));
+            if (type == 0x80 && nameLength == 0 && lowestVcn > 0 && recordIndex != 0 && recordIndex < RecordCount)
+            {
+                var extension = new byte[_boot.RecordSize];
+                var (diskOffset, _) = MapWithRuns(runs, recordIndex * _boot.RecordSize);
+                _volume.Read(diskOffset, extension);
+                NtfsFixup.Remove(extension, _boot.BytesPerSector);
+                var data = NtfsAttribute.Parse(extension).FirstOrDefault(attribute =>
+                    attribute.Type == 0x80 && attribute.Name.Length == 0 && attribute.NonResident
+                    && attribute.LowestVcn == checked((long)lowestVcn));
+                if (data is not null)
+                    runs.AddRange(data.Runs);
+            }
+            offset += length;
+        }
+        return runs;
+    }
+
+    private (long DiskOffset, long Available) MapWithRuns(IReadOnlyList<NtfsDataRun> runs, long streamOffset)
+    {
+        var streamCluster = streamOffset / _boot.BytesPerCluster;
+        var offsetInCluster = streamOffset % _boot.BytesPerCluster;
+        long start = 0;
+        foreach (var run in runs)
+        {
+            var end = start + run.ClusterCount;
+            if (streamCluster >= start && streamCluster < end)
+            {
+                var diskCluster = run.StartCluster + (streamCluster - start);
+                return (diskCluster * _boot.BytesPerCluster + offsetInCluster,
+                    (end - streamCluster) * _boot.BytesPerCluster - offsetInCluster);
+            }
+            start = end;
+        }
+        throw new InvalidDataException($"MFT stream offset {streamOffset} is outside the $MFT data runs.");
     }
 }

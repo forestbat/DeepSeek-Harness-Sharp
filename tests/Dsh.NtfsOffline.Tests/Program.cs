@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.ComponentModel;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -167,6 +168,57 @@ var pageRef = RefsPageRef.Parse(pageRefBytes);
 Check(pageRef.Lcns.SequenceEqual([0x100L, 0x101L, 0x102L, 0x103L])
     && pageRef.ChecksumType == 2 && pageRef.Digest.SequenceEqual(BitConverter.GetBytes(0x123456789ABCDEF0UL)),
     "ReFS page reference parse");
+
+if (OperatingSystem.IsWindows() && Directory.Exists(@"I:\"))
+{
+    using var held = Win32.CreateFileW(@"\\.\I:", Win32.GenericRead, Win32.FileShareAll, 0, Win32.OpenExisting, 0, 0);
+    Check(!held.IsInvalid, "open volume handle for lock diagnostic");
+    string? lockFailure = null;
+    try
+    {
+        using var volume = RawVolume.LockAndDismount(@"I:\");
+    }
+    catch (Win32Exception error)
+    {
+        lockFailure = error.Message;
+    }
+    var diagnosticsOk = lockFailure is not null
+        && lockFailure.Contains($"pid={Environment.ProcessId}", StringComparison.Ordinal)
+        && lockFailure.Contains("HarddiskVolume", StringComparison.Ordinal);
+    if (!diagnosticsOk)
+        Console.Error.WriteLine($"lockFailure={lockFailure}");
+    Check(diagnosticsOk, "volume lock failure diagnostics reports occupying handle");
+}
+
+if (OperatingSystem.IsWindows() && Directory.Exists(@"D:\"))
+{
+    try
+    {
+        using var volume = RawVolume.OpenReadOnly(@"D:\");
+        var mft = new NtfsMft(volume);
+        var serial = NtfsMftScan.Scan(mft, default, concurrent: false);
+        var parallel = NtfsMftScan.Scan(mft, default, concurrent: true);
+        var sameNames = true;
+        for (var index = 0; index < serial.RecordCount && sameNames; index++)
+            sameNames = serial.FileNames[index] == parallel.FileNames[index];
+        var sameChildren = serial.Children.Count == parallel.Children.Count
+            && serial.Children.All(pair => parallel.Children.TryGetValue(pair.Key, out var other)
+                && pair.Value.SequenceEqual(other));
+        Check(serial.InUse.SequenceEqual(parallel.InUse)
+            && serial.SecurityIds.SequenceEqual(parallel.SecurityIds)
+            && serial.IsDirectory.SequenceEqual(parallel.IsDirectory)
+            && serial.FileAttributes.SequenceEqual(parallel.FileAttributes)
+            && serial.FileSizes.SequenceEqual(parallel.FileSizes)
+            && sameNames && sameChildren
+            && serial.InUse.Length > 5 && serial.InUse[5] && serial.IsDirectory[5]
+            && serial.Children.TryGetValue(5, out var rootChildren) && rootChildren.Count > 0,
+            "NTFS MFT parallel scan matches serial on real D: volume");
+    }
+    catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception)
+    {
+        Console.WriteLine($"SKIP NTFS MFT parallel scan: {error.Message}");
+    }
+}
 
 Console.WriteLine(failures == 0 ? "ALL TESTS PASSED" : $"{failures} TEST(S) FAILED");
 return failures == 0 ? 0 : 1;

@@ -12,18 +12,13 @@ internal static class Win32
     internal const uint FileShareAll = 0x00000007;
     internal const uint OpenExisting = 3;
     internal const uint FileFlagBackupSemantics = 0x02000000;
+    internal const uint FileFlagOverlapped = 0x40000000;
     internal const uint ReadControl = 0x00020000;
     internal const uint WriteDacl = 0x00040000;
     internal const uint WriteOwner = 0x00080000;
-    internal const uint DaclSecurityInformation = 0x00000004;
-    internal const uint LabelSecurityInformation = 0x00000010;
-    internal const uint SaclSecurityInformation = 0x00000008;
-    internal const uint OwnerSecurityInformation = 0x00000001;
-    internal const uint GroupSecurityInformation = 0x00000002;
     internal const uint LockVolume = 0x00090018;
     internal const uint UnlockVolume = 0x0009001C;
     internal const uint DismountVolume = 0x00090020;
-    internal const int SeFileObject = 1;
     internal const uint ExtendedStartupInfoPresent = 0x00080000;
     internal const uint Infinite = 0xFFFFFFFF;
     internal const uint WaitObject0 = 0;
@@ -86,27 +81,6 @@ internal static class Win32
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool GetFileInformationByHandle(SafeFileHandle file, out ByHandleFileInformation information);
 
-    [DllImport("advapi32.dll")]
-    internal static extern uint GetSecurityInfo(SafeFileHandle handle, int type, uint information,
-        out nint owner, out nint group, out nint dacl, out nint sacl, out nint descriptor);
-
-    [DllImport("advapi32.dll")]
-    internal static extern uint SetSecurityInfo(SafeFileHandle handle, int type, uint information,
-        nint owner, nint group, nint dacl, nint sacl);
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string descriptor, uint revision,
-        out nint converted, out uint size);
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static extern bool GetFileSecurityW(string path, uint information, byte[]? descriptor, uint length,
-        out uint needed);
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static extern bool SetFileSecurityW(string path, uint information, byte[] descriptor, uint length);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -132,13 +106,6 @@ internal static class Win32
         public uint Attributes;
     }
 
-    [DllImport("advapi32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static extern bool GetSecurityDescriptorSacl(nint descriptor,
-        [MarshalAs(UnmanagedType.Bool)] out bool present, out nint sacl,
-        [MarshalAs(UnmanagedType.Bool)] out bool defaulted);
-
-    [DllImport("kernel32.dll")] internal static extern nint LocalFree(nint value);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -173,9 +140,4 @@ internal static class Win32
             throw Error(operation);
     }
 
-    internal static void CheckError(uint error, string operation)
-    {
-        if (error != 0)
-            throw new Win32Exception((int)error, $"Cannot {operation} (Win32 error {error}).");
-    }
 }

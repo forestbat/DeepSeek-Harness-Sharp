@@ -7,6 +7,10 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Dsh.Sandbox" />
     <InternalsVisibleTo Include="Dsh.NtfsOffline.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Dsh.Runtime\Dsh.Runtime.csproj" />
   </ItemGroup>
 </Project>

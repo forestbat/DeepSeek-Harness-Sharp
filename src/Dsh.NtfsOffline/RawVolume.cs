@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
@@ -10,15 +12,24 @@ internal sealed class RawVolume : IDisposable
     private readonly string _mountPoint;
     private readonly string _volumeGuid;
     private readonly int _sectorSize;
+    private readonly bool _locked;
+    private readonly bool _overlapped;
+    private readonly string _devicePath;
     private bool _disposed;
 
-    private RawVolume(SafeFileHandle handle, string mountPoint, string volumeGuid, int sectorSize)
+    private RawVolume(SafeFileHandle handle, string mountPoint, string volumeGuid, int sectorSize, bool locked,
+        bool overlapped)
     {
         _handle = handle;
         _mountPoint = mountPoint;
         _volumeGuid = volumeGuid;
         _sectorSize = sectorSize;
+        _locked = locked;
+        _overlapped = overlapped;
+        _devicePath = $@"\\.\{mountPoint[0]}:";
     }
+
+    internal bool SupportsConcurrentRead => _overlapped;
 
     public static RawVolume LockAndDismount(string mountPoint)
     {
@@ -36,16 +47,65 @@ internal sealed class RawVolume : IDisposable
             throw Win32.Error($"open raw volume {devicePath}");
         try
         {
-            Win32.Check(Win32.DeviceIoControl(handle, Win32.LockVolume, 0, 0, 0, 0, out _, 0),
-                $"lock volume {mountPoint}");
-            Win32.Check(Win32.DeviceIoControl(handle, Win32.DismountVolume, 0, 0, 0, 0, out _, 0),
-                $"dismount volume {mountPoint}");
-            return new RawVolume(handle, mountPoint, volumeName.ToString(), checked((int)bytesPerSector));
+            if (!Win32.DeviceIoControl(handle, Win32.LockVolume, 0, 0, 0, 0, out _, 0))
+            {
+                var error = Marshal.GetLastWin32Error();
+                var diagnostics = VolumeHandleDiagnostics.DescribeOpenHandles(mountPoint, handle.DangerousGetHandle());
+                throw new Win32Exception(error, $"Cannot lock volume {mountPoint} (Win32 error {error}). {diagnostics}");
+            }
+            if (!Win32.DeviceIoControl(handle, Win32.DismountVolume, 0, 0, 0, 0, out _, 0))
+            {
+                var error = Marshal.GetLastWin32Error();
+                var diagnostics = VolumeHandleDiagnostics.DescribeOpenHandles(mountPoint, handle.DangerousGetHandle());
+                throw new Win32Exception(error, $"Cannot dismount volume {mountPoint} (Win32 error {error}). {diagnostics}");
+            }
+            return new RawVolume(handle, mountPoint, volumeName.ToString(), checked((int)bytesPerSector), locked: true,
+                overlapped: false);
         }
         catch
         {
             handle.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>Opens raw read-only access to a mounted volume without locking or dismounting it.</summary>
+    public static RawVolume OpenReadOnly(string mountPoint)
+    {
+        if (mountPoint.Length != 3 || mountPoint[1] != ':' || mountPoint[2] != '\\')
+            throw new ArgumentException("volume must be a drive letter root such as G:\\", nameof(mountPoint));
+        var volumeName = new StringBuilder(1024);
+        Win32.Check(Win32.GetVolumeNameForVolumeMountPointW(mountPoint, volumeName, (uint)volumeName.Capacity),
+            $"resolve the volume name for {mountPoint}");
+        Win32.Check(Win32.GetDiskFreeSpaceW(mountPoint, out _, out var bytesPerSector, out _, out _),
+            $"query the sector size for {mountPoint}");
+        var devicePath = $@"\\.\{mountPoint[0]}:";
+        var handle = Win32.CreateFileW(devicePath, Win32.GenericRead, Win32.FileShareAll, 0,
+            Win32.OpenExisting, Win32.FileFlagOverlapped, 0);
+        if (handle.IsInvalid)
+            throw Win32.Error($"open raw volume {devicePath}");
+        return new RawVolume(handle, mountPoint, volumeName.ToString(), checked((int)bytesPerSector), locked: false,
+            overlapped: true);
+    }
+
+    internal SafeFileHandle OpenReadOnlyHandle()
+    {
+        var handle = Win32.CreateFileW(_devicePath, Win32.GenericRead, Win32.FileShareAll, 0,
+            Win32.OpenExisting, Win32.FileFlagOverlapped, 0);
+        if (handle.IsInvalid)
+            throw Win32.Error($"open raw read handle {_devicePath}");
+        return handle;
+    }
+
+    internal static void ReadAt(SafeFileHandle handle, long offset, Span<byte> buffer)
+    {
+        var total = 0;
+        while (total < buffer.Length)
+        {
+            var read = RandomAccess.Read(handle, buffer[total..], offset + total);
+            if (read <= 0)
+                throw new EndOfStreamException($"unexpected end of raw volume at {offset + total}.");
+            total += read;
         }
     }
 
@@ -113,6 +173,11 @@ internal sealed class RawVolume : IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        if (!_locked)
+        {
+            _handle.Dispose();
+            return;
+        }
         try
         {
             Win32.FlushFileBuffers(_handle);

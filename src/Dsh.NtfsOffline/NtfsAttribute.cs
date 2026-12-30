@@ -16,6 +16,7 @@ internal sealed class NtfsAttribute
     private const int NameLengthField = 0x09;
     private const int NameOffsetField = 0x0A;
     private const int ValueLengthField = 0x10;
+    private const int LowestVcnField = 0x10;
     private const int ValueOffsetField = 0x14;
     private const int RunlistOffsetField = 0x20;
     private const int AllocatedSizeField = 0x28;
@@ -25,6 +26,7 @@ internal sealed class NtfsAttribute
     public uint Type { get; init; }
     public string Name { get; init; } = string.Empty;
     public bool NonResident { get; init; }
+    public long LowestVcn { get; init; }
     public int Offset { get; init; }
     public int Length { get; init; }
     public int ValueOffset { get; init; }
@@ -71,6 +73,7 @@ internal sealed class NtfsAttribute
                     Type = type,
                     Name = name,
                     NonResident = true,
+                    LowestVcn = BinaryPrimitives.ReadInt64LittleEndian(logicalRecord[(offset + LowestVcnField)..]),
                     Offset = offset,
                     Length = length,
                     RunlistOffset = runlistRelative,
