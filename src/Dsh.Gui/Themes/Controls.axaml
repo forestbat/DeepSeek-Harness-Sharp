@@ -349,4 +349,17 @@
     <Setter Property="VerticalAlignment" Value="Center" />
   </Style>
 
+  <Style Selector="TextBlock.GradientText">
+    <Setter Property="Foreground" Value="{DynamicResource Brush.Accent.Gradient}" />
+    <Setter Property="FontWeight" Value="Bold" />
+  </Style>
+
+  <Style Selector="Button.Primary">
+    <Setter Property="Effect"><DropShadowEffect OffsetY="6" BlurRadius="18" Color="#4D6BFE" Opacity="0.55" /></Setter>
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+
+  <Style Selector="Button.Send">
+    <Setter Property="Effect"><DropShadowEffect OffsetY="4" BlurRadius="16" Color="#8B5CF6" Opacity="0.6" /></Setter>
+  </Style>
 </Styles>

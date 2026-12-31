@@ -10,13 +10,13 @@
   <ResourceDictionary.ThemeDictionaries>
     <ResourceDictionary x:Key="Dark">
       <SolidColorBrush x:Key="Brush.Bg.Window" Color="#0B0E1A" />
-      <SolidColorBrush x:Key="Brush.Bg.Sidebar" Color="#0E1224" />
+      <SolidColorBrush x:Key="Brush.Bg.Sidebar" Color="#D90E1224" />
       <SolidColorBrush x:Key="Brush.Bg.Chat" Color="#0B0E1A" />
-      <SolidColorBrush x:Key="Brush.Bg.Card" Color="#151A30" />
+      <SolidColorBrush x:Key="Brush.Bg.Card" Color="#E0171E38" />
       <SolidColorBrush x:Key="Brush.Bg.Inset" Color="#1A2038" />
       <SolidColorBrush x:Key="Brush.Bg.Hover" Color="#1F2745" />
       <SolidColorBrush x:Key="Brush.Bg.Selected" Color="#28325C" />
-      <SolidColorBrush x:Key="Brush.Border.Subtle" Color="#232B4D" />
+      <SolidColorBrush x:Key="Brush.Border.Subtle" Color="#2C3766" />
       <SolidColorBrush x:Key="Brush.Text.Primary" Color="#EDF0FF" />
       <SolidColorBrush x:Key="Brush.Text.Secondary" Color="#A6AED6" />
       <SolidColorBrush x:Key="Brush.Text.Tertiary" Color="#6E78A6" />
@@ -33,10 +33,26 @@
         <GradientStop Offset="1" Color="#0E7490" />
       </LinearGradientBrush>
       <LinearGradientBrush x:Key="Brush.Bg.Aurora" StartPoint="0%,0%" EndPoint="100%,100%">
-        <GradientStop Offset="0" Color="#101736" />
-        <GradientStop Offset="0.45" Color="#0B0E1A" />
-        <GradientStop Offset="1" Color="#0A1428" />
+        <GradientStop Offset="0" Color="#141B42" />
+        <GradientStop Offset="0.4" Color="#0B0E1A" />
+        <GradientStop Offset="0.75" Color="#0D1230" />
+        <GradientStop Offset="1" Color="#081826" />
       </LinearGradientBrush>
+      <RadialGradientBrush x:Key="Brush.Glow.Violet" Center="50%,50%" RadiusX="50%" RadiusY="50%">
+        <GradientStop Offset="0" Color="#668B5CF6" />
+        <GradientStop Offset="0.55" Color="#2E8B5CF6" />
+        <GradientStop Offset="1" Color="#008B5CF6" />
+      </RadialGradientBrush>
+      <RadialGradientBrush x:Key="Brush.Glow.Cyan" Center="50%,50%" RadiusX="50%" RadiusY="50%">
+        <GradientStop Offset="0" Color="#5522D3EE" />
+        <GradientStop Offset="0.55" Color="#2622D3EE" />
+        <GradientStop Offset="1" Color="#0022D3EE" />
+      </RadialGradientBrush>
+      <RadialGradientBrush x:Key="Brush.Glow.Blue" Center="50%,50%" RadiusX="50%" RadiusY="50%">
+        <GradientStop Offset="0" Color="#554D6BFE" />
+        <GradientStop Offset="0.55" Color="#264D6BFE" />
+        <GradientStop Offset="1" Color="#004D6BFE" />
+      </RadialGradientBrush>
     </ResourceDictionary>
     <ResourceDictionary x:Key="Light">
       <SolidColorBrush x:Key="Brush.Bg.Window" Color="#F4F6FD" />
@@ -63,10 +79,22 @@
         <GradientStop Offset="1" Color="#0891B2" />
       </LinearGradientBrush>
       <LinearGradientBrush x:Key="Brush.Bg.Aurora" StartPoint="0%,0%" EndPoint="100%,100%">
-        <GradientStop Offset="0" Color="#E8EDFC" />
+        <GradientStop Offset="0" Color="#E2E9FC" />
         <GradientStop Offset="0.45" Color="#F4F6FD" />
-        <GradientStop Offset="1" Color="#EAF4FB" />
+        <GradientStop Offset="1" Color="#E2F2FA" />
       </LinearGradientBrush>
+      <RadialGradientBrush x:Key="Brush.Glow.Violet" Center="50%,50%" RadiusX="50%" RadiusY="50%">
+        <GradientStop Offset="0" Color="#448B5CF6" />
+        <GradientStop Offset="1" Color="#008B5CF6" />
+      </RadialGradientBrush>
+      <RadialGradientBrush x:Key="Brush.Glow.Cyan" Center="50%,50%" RadiusX="50%" RadiusY="50%">
+        <GradientStop Offset="0" Color="#3822D3EE" />
+        <GradientStop Offset="1" Color="#0022D3EE" />
+      </RadialGradientBrush>
+      <RadialGradientBrush x:Key="Brush.Glow.Blue" Center="50%,50%" RadiusX="50%" RadiusY="50%">
+        <GradientStop Offset="0" Color="#384D6BFE" />
+        <GradientStop Offset="1" Color="#004D6BFE" />
+      </RadialGradientBrush>
     </ResourceDictionary>
   </ResourceDictionary.ThemeDictionaries>
 
