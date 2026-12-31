@@ -376,9 +376,14 @@ public sealed partial class MainWindow : Window
             _ => [WindowTransparencyLevel.None],
         };
         if (settings.Backdrop == GuiSettings.BackdropNone && settings.WallpaperPath is null)
-            this.SetResourceReference(BackgroundProperty, "Brush.Bg.Window");
+        {
+            if (this.TryFindResource("Brush.Bg.Window", ActualThemeVariant, out var brush) && brush is IBrush windowBrush)
+                Background = windowBrush;
+        }
         else
+        {
             Background = Brushes.Transparent;
+        }
         if (settings.WallpaperPath is { } path && File.Exists(path))
         {
             WallpaperLayer.Source = new Avalonia.Media.Imaging.Bitmap(path);
