@@ -16,7 +16,7 @@ namespace Dsh.Plugins.Sandbox;
 internal sealed class PluginHostServiceBridge(
     Context context,
     PluginExecutionEnvironment environment,
-    Func<string, PluginPermission, bool> require)
+    Func<string, PluginPermission, bool> require) : IDisposable
 {
     public const string SettingsPrefix = "settings.";
     public const string AgentsPrefix = "agents.";
@@ -28,17 +28,25 @@ internal sealed class PluginHostServiceBridge(
     private readonly List<NamespaceRegistration> _namespaces = [];
     private readonly Dictionary<int, Lease> _leases = [];
     private int _nextHandle;
+    private PluginHostServiceFacades? _facades;
+    private FileSystemWatcher? _settingsWatcher;
+
+    private PluginHostServiceFacades Facades
+        => _facades ??= new PluginHostServiceFacades(context, environment, require, AddLease, Home);
 
     public static bool Handles(string operation)
         => operation.StartsWith(SettingsPrefix, StringComparison.Ordinal)
             || operation.StartsWith(AgentsPrefix, StringComparison.Ordinal)
             || operation.StartsWith(SessionsPrefix, StringComparison.Ordinal)
             || operation is HostReleasePackageOperation or HostReleaseOperation or "runtime.capabilities"
-                or "host.systemPrompt.section";
+                or "host.systemPrompt.section"
+            || PluginHostServiceFacades.Handles(operation);
 
     public async Task<JsonElement> ExecuteAsync(string package, string operation, JsonElement arguments,
         CancellationToken cancellationToken)
     {
+        if (PluginHostServiceFacades.Handles(operation))
+            return await Facades.ExecuteAsync(package, operation, arguments, cancellationToken).ConfigureAwait(false);
         var result = operation switch
         {
             "runtime.capabilities" => Ok(new JsonObject
@@ -116,7 +124,8 @@ internal sealed class PluginHostServiceBridge(
 
     private JsonElement DescribeSettings(JsonElement arguments)
     {
-        _ = arguments;
+        var redactSecrets = arguments.TryGetProperty("redactSecrets", out var redactProperty)
+            && redactProperty.ValueKind == JsonValueKind.True;
         List<NamespaceRegistration> registrations;
         lock (_gate)
             registrations = [.. _namespaces];
@@ -126,14 +135,15 @@ internal sealed class PluginHostServiceBridge(
             var user = ReadNamespace(registration.Ns);
             var revision = Revision(user);
             var value = ResolveSchema(registration.Schema, ToNode(user), registration.Base);
+            var (redacted, secrets) = RedactSettings(registration.Schema, value, []);
             var row = new JsonObject
             {
                 ["ns"] = registration.Ns,
                 ["schema"] = JsonNode.Parse(registration.Schema.GetRawText()),
-                ["value"] = value,
+                ["value"] = redactSecrets ? redacted : value,
                 ["revision"] = revision,
                 ["applies"] = registration.Applies,
-                ["secrets"] = new JsonArray(),
+                ["secrets"] = secrets,
             };
             if (registration.Base is { } baseValue)
                 row["base"] = baseValue.DeepClone();
@@ -148,6 +158,67 @@ internal sealed class PluginHostServiceBridge(
             ["documentPath"] = Home().SettingsFile,
             ["namespaces"] = rows,
         });
+    }
+
+    private static (JsonNode? Value, JsonArray Secrets) RedactSettings(JsonElement schema, JsonNode? value,
+        List<string> path)
+    {
+        var secrets = new JsonArray();
+        if (schema.ValueKind == JsonValueKind.Object
+            && schema.TryGetProperty("role", out var role)
+            && string.Equals(role.GetString(), "secret", StringComparison.Ordinal))
+        {
+            secrets.Add(new JsonObject
+            {
+                ["path"] = new JsonArray(path.Select(part => (JsonNode?)JsonValue.Create(part)).ToArray()),
+                ["set"] = value is not null && value.GetValueKind() != JsonValueKind.Null,
+            });
+            return (null, secrets);
+        }
+        var kind = schema.ValueKind == JsonValueKind.Object
+            && schema.TryGetProperty("kind", out var kindProperty)
+                ? kindProperty.GetString()
+                : null;
+        if (kind is "object" or "dict"
+            && schema.TryGetProperty("fields", out var fields)
+            && fields.ValueKind == JsonValueKind.Object)
+        {
+            var source = value as JsonObject;
+            var result = new JsonObject();
+            if (source is not null)
+            {
+                foreach (var pair in source)
+                    if (!fields.TryGetProperty(pair.Key, out _))
+                        result[pair.Key] = pair.Value?.DeepClone();
+            }
+            foreach (var field in fields.EnumerateObject())
+            {
+                var childPath = new List<string>(path) { field.Name };
+                var (child, childSecrets) = RedactSettings(field.Value,
+                    source is not null && source.TryGetPropertyValue(field.Name, out var sourceValue) ? sourceValue : null,
+                    childPath);
+                foreach (var secret in childSecrets)
+                    secrets.Add(secret?.DeepClone());
+                if (child is not null)
+                    result[field.Name] = child;
+            }
+            return (result, secrets);
+        }
+        if (kind == "array" && value is JsonArray array
+            && schema.TryGetProperty("items", out var items))
+        {
+            var result = new JsonArray();
+            for (var index = 0; index < array.Count; index++)
+            {
+                var childPath = new List<string>(path) { index.ToString(System.Globalization.CultureInfo.InvariantCulture) };
+                var (child, childSecrets) = RedactSettings(items, array[index], childPath);
+                foreach (var secret in childSecrets)
+                    secrets.Add(secret?.DeepClone());
+                result.Add(child);
+            }
+            return (result, secrets);
+        }
+        return (value?.DeepClone(), secrets);
     }
 
     private JsonElement SettingsStatus()
@@ -203,8 +274,55 @@ internal sealed class PluginHostServiceBridge(
                 throw new InvalidOperationException($"settings namespace \"{ns}\" is already registered");
             _namespaces.Add(new NamespaceRegistration(package, ns, schema, baseValue, applies));
         }
+        EnsureSettingsWatcher();
         var user = ReadNamespace(ns);
         return SectionBody(ns, ResolveSchema(schema, ToNode(user), baseValue), Revision(user));
+    }
+
+    private void EnsureSettingsWatcher()
+    {
+        if (_settingsWatcher is not null)
+            return;
+        var file = Home().SettingsFile;
+        var directory = Path.GetDirectoryName(file)!;
+        Directory.CreateDirectory(directory);
+        var watcher = new FileSystemWatcher(directory, Path.GetFileName(file))
+        {
+            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName | NotifyFilters.CreationTime,
+            IncludeSubdirectories = false,
+        };
+        FileSystemEventHandler handler = (_, _) => NotifySettingsChanged();
+        RenamedEventHandler renamed = (_, _) => NotifySettingsChanged();
+        watcher.Changed += handler;
+        watcher.Created += handler;
+        watcher.Renamed += renamed;
+        watcher.EnableRaisingEvents = true;
+        _settingsWatcher = watcher;
+    }
+
+    private void NotifySettingsChanged()
+    {
+        List<NamespaceRegistration> registrations;
+        lock (_gate)
+            registrations = [.. _namespaces];
+        foreach (var registration in registrations)
+        {
+            try
+            {
+                var user = ReadNamespace(registration.Ns);
+                var value = ResolveSchema(registration.Schema, ToNode(user), registration.Base);
+                context.Emit(new PluginHostSettingsChangedNotification(
+                    registration.Package,
+                    registration.Ns,
+                    Revision(user).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    value?.ToJsonString() ?? "null"));
+            }
+            catch (Exception error)
+            {
+                context.LoggerFor("plugin-ts").Warn("%s",
+                    $"settings watcher could not read namespace \"{registration.Ns}\": {error.Message}");
+            }
+        }
     }
 
     private JsonElement UnregisterNamespace(string package, JsonElement arguments)
@@ -1031,6 +1149,25 @@ internal sealed class PluginHostServiceBridge(
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
                 dispose();
+        }
+    }
+
+    public void Dispose()
+    {
+        List<IDisposable> leases;
+        lock (_gate)
+        {
+            _namespaces.Clear();
+            leases = [.. _leases.Values.Select(item => item.Disposable)];
+            _leases.Clear();
+        }
+        foreach (var lease in leases)
+            lease.Dispose();
+        if (_settingsWatcher is not null)
+        {
+            _settingsWatcher.EnableRaisingEvents = false;
+            _settingsWatcher.Dispose();
+            _settingsWatcher = null;
         }
     }
 }

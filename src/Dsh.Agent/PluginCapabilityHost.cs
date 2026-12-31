@@ -62,6 +62,16 @@ namespace Dsh.Safety;
             Parameters = JsonNode.Parse(schema)?.AsObject() ?? throw new ArgumentException("Plugin parameters must be an object schema."),
             Output = CreateOutput(definition),
             TimeoutMs = definition.TimeoutMs,
+            IsConcurrencySafe = definition.IsConcurrencySafe,
+            FinalizeContent = definition.FinalizeContent is null
+                ? null
+                : async (execution, result) =>
+                {
+                    var json = definition.FinalizeContent(SerializeExecution(execution), SerializeResult(result));
+                    return json is { Length: > 0 }
+                        ? DshJson.Deserialize<IReadOnlyList<ContentBlock>>(json)
+                        : null;
+                },
             Execute = async (arguments, execution) => await execute(arguments, execution, execution.Signal).ConfigureAwait(false),
         };
 
@@ -81,7 +91,55 @@ namespace Dsh.Safety;
                 }
                 return [new TextBlock(value.ValueKind == JsonValueKind.String
                     ? value.GetString() ?? "" : value.GetRawText())];
-            });
+            }, definition.PresentationMeta);
+        }
+
+        private static JsonElement SerializeExecution(ToolExecution execution)
+        {
+            var payload = new JsonObject
+            {
+                ["callId"] = execution.CallId.Value,
+                ["name"] = execution.Name,
+                ["arguments"] = execution.Arguments.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null
+                    ? null
+                    : JsonNode.Parse(execution.Arguments.GetRawText()),
+            };
+            if (execution.RootCallId is { } rootCallId)
+                payload["rootCallId"] = rootCallId.Value;
+            if (execution.Agent is { } agent)
+            {
+                payload["agent"] = new JsonObject
+                {
+                    ["id"] = agent.Id.Value,
+                    ["agentId"] = agent.AgentId.Value,
+                    ["status"] = agent.Status == AgentStatus.Running ? "running" : "idle",
+                    ["sessionId"] = agent.Session.Id.Value,
+                };
+                payload["session"] = new JsonObject
+                {
+                    ["id"] = agent.Session.Id.Value,
+                    ["cwd"] = agent.Session.Header.Cwd,
+                };
+            }
+            return JsonSerializer.SerializeToElement(payload);
+        }
+
+        private static JsonElement SerializeResult(ToolExecutionResult result)
+        {
+            var payload = new JsonObject
+            {
+                ["isError"] = result.IsError,
+                ["content"] = DshJson.ToNode(result.Content),
+            };
+            if (result is ToolExecutionResult.Success success)
+                payload["value"] = JsonNode.Parse(success.Value.GetRawText());
+            if (result is ToolExecutionResult.Failure failure)
+                payload["error"] = new JsonObject
+                {
+                    ["message"] = failure.Error.Message,
+                    ["code"] = failure.Error.Info?.Code,
+                };
+            return JsonSerializer.SerializeToElement(payload);
         }
 
         private async ValueTask<JsonElement> InvokeDefinitionAsync(PluginToolDefinition definition, JsonElement arguments,
@@ -98,7 +156,9 @@ namespace Dsh.Safety;
             try
             {
                 invocation.Cancellation.Token.ThrowIfCancellationRequested();
-                var result = await definition.Execute(arguments, invocation.Cancellation.Token).ConfigureAwait(false);
+                var result = definition.ExecuteWithContext is { } withContext
+                    ? await withContext(arguments, SerializeExecution(run), invocation.Cancellation.Token).ConfigureAwait(false)
+                    : await definition.Execute(arguments, invocation.Cancellation.Token).ConfigureAwait(false);
                 invocation.Cancellation.Token.ThrowIfCancellationRequested();
                 return result;
             }

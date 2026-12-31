@@ -6,6 +6,7 @@ function makeSchema(kind?: string, fields?: any): any {
   state.hasDefault = false;
   state.defaultValue = undefined;
   state.descriptionValue = undefined;
+  state.role = undefined;
   state.items = null;
   const schema = JSON.parse("{}");
   schema.kind = state.kind;
@@ -23,6 +24,10 @@ function makeSchema(kind?: string, fields?: any): any {
     state.descriptionValue = String(text);
     return schema;
   };
+  schema.role = (name: any): any => {
+    state.role = String(name);
+    return schema;
+  };
   schema.array = (items?: any): any => {
     if (items !== undefined) {
       state.items = items;
@@ -32,7 +37,7 @@ function makeSchema(kind?: string, fields?: any): any {
   };
   const chain = (): any => schema;
   const methods = [
-    "role", "pattern", "min", "max", "step", "alias",
+    "pattern", "min", "max", "step", "alias",
     "hidden", "disabled", "deprecated", "extra", "meta", "object", "dict", "union",
     "intersect", "transform", "computed", "validate", "toJSON", "toString", "comment", "example",
   ];

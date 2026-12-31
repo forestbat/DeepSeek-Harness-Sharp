@@ -30,6 +30,18 @@ public sealed record PluginToolDefinition(
 
     /** Returns a JSON array of content blocks for published tool output, or null to use the default text render. */
     public Func<JsonElement, JsonElement, string?>? Render { get; init; }
+
+    /** Returns the JSON presentation metadata for one completed call, or null when the tool declares none. */
+    public Func<JsonElement, JsonElement, JsonElement?>? PresentationMeta { get; init; }
+
+    /** Returns whether concurrent calls with these arguments are safe; null leaves the host default. */
+    public Func<JsonElement, bool>? IsConcurrencySafe { get; init; }
+
+    /** Returns a JSON array of content blocks replacing the finalized result content, or null to keep it. */
+    public Func<JsonElement, JsonElement, string?>? FinalizeContent { get; init; }
+
+    /** Executes with the host-provided JSON execution context; null falls back to Execute. */
+    public Func<JsonElement, JsonElement, CancellationToken, ValueTask<JsonElement>>? ExecuteWithContext { get; init; }
 }
 
 public static class PluginHostOperations

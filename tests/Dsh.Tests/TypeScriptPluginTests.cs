@@ -44,6 +44,8 @@ public sealed class TypeScriptPluginTests
                 .Assemble(new AssembleContext());
             Assert.Contains(prompt.Sections, section => section.Name == "test:typescript-minimal"
                 && section.Text == "TypeScript plugin prompt: custom");
+            Assert.Contains(prompt.Sections, section => section.Name == "test:assembly-ts"
+                && section.Text == "from-ts-assembly");
             var tools = app.Ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)!;
             Assert.NotNull(tools.Get("ts_echo"));
 
@@ -145,6 +147,11 @@ public sealed class TypeScriptPluginTests
                 TestContext.Current.CancellationToken);
             Assert.Equal("ok",
                 Assert.IsType<CommandResult.Success>(llmExecution!.Result).Text);
+            var requestErrorDecision = await app.Ctx.Waterfall(
+                new AgentRequestErrorNotification(new AgentRequestErrorPayload(agent, 1, 1, "p",
+                    new LlmFailure("retry me", "TS_RETRY"), null, TestContext.Current.CancellationToken)),
+                () => ValueTask.FromResult<object?>(null));
+            Assert.IsType<RequestErrorAction.Retry>(requestErrorDecision);
 
             var sessionStore = app.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
             using var sessionEntry = sessionStore.Enter(session);
@@ -222,6 +229,8 @@ public sealed class TypeScriptPluginTests
             Assert.Equal($"0|1|true|{id.Value}", await RunCommand($"/ts-agent-inject {id.Value}"));
             Assert.Contains(agent.Inbox.NextStep,
                 message => MessageText.Flatten(message.Content).Contains("from-ts", StringComparison.Ordinal));
+            Assert.Equal("b1,a1|1|2|serial:5|bail:2|w:inner|undefined|child|ok|disposed|ok",
+                await RunCommand("/ts-cordis"));
             Assert.Equal("base|replaced|changed>replaced|yes|replaced|none|ok",
                 await RunCommand("/ts-settings"));
             var namespaceSection = Assert.IsAssignableFrom<IDictionary<string, object?>>(
@@ -250,6 +259,129 @@ public sealed class TypeScriptPluginTests
             Assert.Equal(createdAgentParts[0], createdAgentParts[2]);
             Assert.Equal("disposed", await RunCommand("/ts-agent-dispose"));
             Assert.Null(agentRegistry.Get(SessionId.Create(createdAgentParts[0])));
+            Assert.Equal("secret-value:file|yes|no|read|listed|yes|no|mod",
+                await RunCommand("/ts-credentials"));
+            Assert.Equal("2|1|1|0|2|7|a",
+                await RunCommand("/ts-storage ts-test-domain"));
+            var fsPath = Path.Combine(root, "fs-service.txt");
+            Assert.Equal("create|hello|file|5|world|world|file|yes|path",
+                await RunCommand($"/ts-fs {fsPath}"));
+            Assert.Equal("world", await File.ReadAllTextAsync(fsPath, TestContext.Current.CancellationToken));
+            Assert.Equal("0|out|stderr|pid", await RunCommand("/ts-subprocess"));
+            Assert.Equal("registered|local|listed|names", await RunCommand("/ts-skills"));
+            Assert.Equal("compaction|web", await RunCommand("/ts-compaction-webserver"));
+            Assert.Equal("provider|ts-model|4096", await RunCommand("/ts-llm-adapter"));
+            var llmRuntime = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
+            var prepared = await llmRuntime.PrepareCall(
+                new LlmCallConfig("ts-test-provider", "ts-model"),
+                TestContext.Current.CancellationToken);
+            var chunks = new List<StreamChunk>();
+            await foreach (var chunk in prepared.Stream(new GenerateOptions
+            {
+                Provider = prepared.Config.Provider,
+                Model = prepared.Config.Model,
+                ReasoningEffort = prepared.Config.ReasoningEffort,
+                Temperature = prepared.Config.Temperature,
+                MaxTokens = prepared.Config.MaxTokens,
+                Stop = prepared.Config.Stop,
+                Messages = [],
+            }, TestContext.Current.CancellationToken))
+                chunks.Add(chunk);
+            Assert.Contains(chunks, chunk => chunk is StreamChunk.TextDelta delta && delta.Text == "adapter:ts-model");
+            Assert.Contains(chunks, chunk => chunk is StreamChunk.Finish { Reason: FinishReason.Stop });
+            Assert.Equal("disposed", await RunCommand("/ts-llm-adapter-dispose"));
+            Assert.DoesNotContain(llmRuntime.ListProviders(), provider => provider.Id == "ts-test-provider");
+            Assert.Equal("plain|redacted|token|set", await RunCommand("/ts-settings-secrets"));
+            Assert.Equal("watching", await RunCommand("/ts-settings-watch"));
+            HarnessSettings.MutatePath(home, ["plugin_namespaces", "ts-watch"], current =>
+            {
+                var updated = current is IDictionary<string, object?> map
+                    ? new Dictionary<string, object?>(map)
+                    : new Dictionary<string, object?>();
+                updated["flag"] = "external";
+                return (updated, "mutated");
+            });
+            var watched = "none";
+            for (var attempt = 0; attempt < 100 && watched != "external"; attempt++)
+            {
+                await Task.Delay(50, TestContext.Current.CancellationToken);
+                watched = await RunCommand("/ts-settings-watch-state");
+            }
+            Assert.Equal("external", watched);
+            var execSuccess = Assert.IsType<ToolExecutionResult.Success>(result);
+            Assert.Equal(id.Value, execSuccess.Value.GetProperty("agentId").GetString());
+            Assert.Equal(id.Value, execSuccess.Value.GetProperty("sessionId").GetString());
+            Assert.True(execSuccess.Value.GetProperty("hasSignal").GetBoolean());
+            var present = await tools.Execute(new ToolExecutionInput
+            {
+                Name = "ts_echo",
+                Arguments = JsonSerializer.SerializeToElement(new { text = "present" }),
+                Agent = agent,
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = TestContext.Current.CancellationToken,
+            });
+            var presentSuccess = Assert.IsType<ToolExecutionResult.Success>(present);
+            Assert.NotNull(presentSuccess.Meta);
+            Assert.Equal("present", presentSuccess.Meta.Value.GetProperty("kind").GetString());
+            Assert.Equal("custom:present", presentSuccess.Meta.Value.GetProperty("valueText").GetString());
+            var callView = await tools.Execute(new ToolExecutionInput
+            {
+                Name = "ts_echo",
+                Arguments = JsonSerializer.SerializeToElement(new { text = "callview" }),
+                Agent = agent,
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = TestContext.Current.CancellationToken,
+            });
+            var callViewSuccess = Assert.IsType<ToolExecutionResult.Success>(callView);
+            Assert.NotNull(callViewSuccess.Meta);
+            Assert.Equal("call", callViewSuccess.Meta.Value.GetProperty("kind").GetString());
+            Assert.Equal("callview", callViewSuccess.Meta.Value.GetProperty("text").GetString());
+            var finalized = await tools.Execute(new ToolExecutionInput
+            {
+                Name = "ts_echo",
+                Arguments = JsonSerializer.SerializeToElement(new { text = "finalize" }),
+                Agent = agent,
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = TestContext.Current.CancellationToken,
+            });
+            Assert.False(finalized.IsError);
+            Assert.Equal("finalized:custom:finalize",
+                string.Concat(finalized.Content.OfType<TextBlock>().Select(block => block.Text)));
+            var toolDefinition = tools.Get("ts_echo")!;
+            Assert.NotNull(toolDefinition.IsConcurrencySafe);
+            Assert.True(toolDefinition.IsConcurrencySafe(JsonSerializer.SerializeToElement(new { text = "safe" })));
+            Assert.False(toolDefinition.IsConcurrencySafe(JsonSerializer.SerializeToElement(new { text = "unsafe" })));
+            using var waitSignal = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            var waitTask = tools.Execute(new ToolExecutionInput
+            {
+                Name = "ts_wait",
+                Arguments = JsonSerializer.SerializeToElement(new { }),
+                Agent = agent,
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = waitSignal.Token,
+            });
+            var waitState = "none";
+            for (var attempt = 0; attempt < 100 && waitState != "waiting"; attempt++)
+            {
+                await Task.Delay(20, TestContext.Current.CancellationToken);
+                waitState = await RunCommand("/ts-abort-state");
+            }
+            Assert.Equal("waiting", waitState);
+            waitSignal.Cancel();
+            try
+            {
+                await waitTask;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            var abortState = "waiting";
+            for (var attempt = 0; attempt < 100 && abortState != "aborted"; attempt++)
+            {
+                await Task.Delay(20, TestContext.Current.CancellationToken);
+                abortState = await RunCommand("/ts-abort-state");
+            }
+            Assert.Equal("aborted", abortState);
             var capabilityFile = Path.Combine(root, "capability.txt");
             Assert.Equal("5|5|true|data", await RunCommand($"/ts-file {capabilityFile}"));
             Assert.Equal("hello", await File.ReadAllTextAsync(capabilityFile, TestContext.Current.CancellationToken));

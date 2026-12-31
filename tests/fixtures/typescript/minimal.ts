@@ -3,6 +3,10 @@ import { defineTool } from "../../../sdk/typescript/compat/dsh-tools.ts";
 import { createUserMessage } from "../../../sdk/typescript/compat/dsh-llm.ts";
 import Schema from "../../../sdk/typescript/compat/schemastery.ts";
 
+function textError(error: any): string {
+  return error && error.message ? String(error.message) : String(error);
+}
+
 export default definePlugin({
   name: "test/typescript-minimal",
   inject: [],
@@ -17,6 +21,9 @@ export default definePlugin({
   let scopedGuard: any = null;
   let scopedTool: any = null;
   let createdAgent: any = null;
+  let llmAdapterDispose: any = null;
+  let lastAssembly = "none";
+  let abortState = "none";
   ctx.on("tools/change", () => {
     eventCount++;
   });
@@ -25,6 +32,27 @@ export default definePlugin({
     lastAgentCreated = agent
       ? String(agent.id) + ":" + (agent.ctx && agent.ctx.tools ? "ctx" : "noctx")
       : "missing";
+  });
+  ctx.on("system-prompt/assemble", (assembly: any, _context: any, next: any) => {
+    const current = next();
+    if (!current) {
+      return current;
+    }
+    const sections = current.sections ? current.sections.slice() : [];
+    lastAssembly = String(sections.length);
+    sections.push({ name: "test:assembly-ts", text: "from-ts-assembly", dynamic: false });
+    return {
+      sections: sections,
+      contexts: current.contexts || [],
+      tools: current.tools || [],
+      variables: current.variables || {},
+    };
+  });
+  ctx.on("agent/request-error", (payload: any, next: any) => {
+    if (payload && payload.failure && payload.failure.code === "TS_RETRY") {
+      return { kind: "retry" };
+    }
+    return next();
   });
   ctx.on("session/event", (session: any, event: any) => {
     lastSessionEvent = String(session && session.id ? session.id : "")
@@ -101,13 +129,68 @@ export default definePlugin({
           text: { type: "string" },
           count: { type: "number" },
           events: { type: "number" },
+          agentId: { type: "string" },
+          sessionId: { type: "string" },
+          hasSignal: { type: "boolean" },
         },
       },
       render: (_args: any, value: any) => [{ type: "text", text: value.text }],
     },
-    execute: (args: any) => {
-      return { text: prefix + ":" + args.text, count: args.text.length, events: eventCount };
+    isConcurrencySafe: (args: any) => args && args.text === "safe",
+    presentResult: (args: any, result: any) => {
+      if (args && args.text === "present") {
+        return {
+          kind: "present",
+          valueText: result && result.value ? String(result.value.text) : "",
+        };
+      }
+      return undefined;
     },
+    presentCall: (args: any) => ({
+      kind: "call",
+      text: args && args.text !== undefined ? String(args.text) : "",
+    }),
+    finalizeContent: (_exec: any, result: any) => {
+      if (result && result.value && result.value.text === prefix + ":finalize") {
+        return [{ type: "text", text: "finalized:" + String(result.value.text) }];
+      }
+      return undefined;
+    },
+    execute: (args: any, exec: any) => {
+      return {
+        text: prefix + ":" + args.text,
+        count: args.text.length,
+        events: eventCount,
+        agentId: exec && exec.agent ? String(exec.agent.id || "") : "",
+        sessionId: exec && exec.session ? String(exec.session.id || "") : "",
+        hasSignal: Boolean(exec && exec.signal),
+      };
+    },
+  }));
+  ctx.tools.register(defineTool({
+    name: "ts_wait",
+    description: "Wait until the tool execution signal aborts",
+    parameters: {},
+    output: {
+      schema: {
+        type: "object",
+        additionalProperties: false,
+        properties: { done: { type: "boolean" } },
+      },
+      render: (_args: any, value: any) => [{ type: "text", text: String(value.done) }],
+    },
+    execute: (_args: any, exec: any) => new Promise((resolve: any) => {
+      if (exec.signal && exec.signal.aborted) {
+        abortState = "early";
+        resolve({ done: false });
+        return;
+      }
+      abortState = "waiting";
+      exec.signal.addEventListener("abort", () => {
+        abortState = "aborted";
+        resolve({ done: false });
+      });
+    }),
   }));
   ctx.commands.register({
     name: "ts-echo",
@@ -447,6 +530,382 @@ export default definePlugin({
       } catch (error) {
         return { kind: "error", text: error && (error as any).message ? String((error as any).message) : String(error) };
       }
+    },
+  });
+  ctx.commands.register({
+    name: "ts-cordis",
+    description: "Exercise Cordis-compatible context events, isolation, plugin and inject",
+    async handler() {
+      const order: string[] = [];
+      let onceCount = 0;
+      let parallelCount = 0;
+      ctx.on("ts-local", (value: any) => { order.push("a" + String(value)); });
+      ctx.on("ts-local", (value: any) => { order.push("b" + String(value)); }, { prepend: true });
+      ctx.once("ts-local-once", () => { onceCount++; });
+      ctx.emit("ts-local-once");
+      ctx.emit("ts-local-once");
+      ctx.emit("ts-local", 1);
+      ctx.on("ts-parallel", (value: any) => { parallelCount += Number(value); });
+      await ctx.parallel("ts-parallel", 2);
+      ctx.on("ts-serial", (value: any) => value === 1 ? undefined : "serial:" + String(value));
+      const serialValue = await ctx.serial("ts-serial", 5);
+      ctx.on("ts-bail", (value: any) => value === 2 ? "bail:" + String(value) : undefined);
+      const bailValue = ctx.bail("ts-bail", 2);
+      ctx.on("ts-waterfall", (value: any, next: any) => "w:" + String(next()));
+      const waterfallValue = ctx.waterfall("ts-waterfall", 3, () => "inner");
+      const isolated = ctx.isolate("ts-isolated");
+      isolated.provide("ts-isolated", "child");
+      const parentIsolated = ctx.get("ts-isolated");
+      const childIsolated = isolated.get("ts-isolated");
+      let nestedDisposed = "active";
+      const fiber = ctx.plugin({
+        apply: (child: any, config: any) => {
+          child.provide("ts-nested", config.value);
+          return () => { nestedDisposed = "disposed"; };
+        },
+      }, { value: "ok" });
+      const nestedValue = ctx.get("ts-nested");
+      fiber.dispose();
+      let injected = "missing";
+      ctx.inject(["credentials", "storage", "storageDomain", "fs", "subprocess", "skills",
+        "compaction", "webServer", "llm"], (scoped: any) => {
+        injected = scoped.credentials && scoped.storageDomain && scoped.fs && scoped.subprocess
+          && scoped.skills && scoped.compaction && scoped.webServer && scoped.llm ? "ok" : "missing";
+        return undefined;
+      });
+      return {
+        kind: "success",
+        text: [
+          order.join(","),
+          String(onceCount),
+          String(parallelCount),
+          String(serialValue),
+          String(bailValue),
+          String(waterfallValue),
+          String(parentIsolated),
+          String(childIsolated),
+          String(nestedValue),
+          nestedDisposed,
+          injected,
+        ].join("|"),
+      };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-assembly",
+    description: "Return the last system prompt assembly section count observed by the plugin",
+    handler: () => ({ kind: "success", text: lastAssembly }),
+  });
+  ctx.commands.register({
+    name: "ts-abort-state",
+    description: "Return whether the waiting tool observed an abort signal",
+    handler: () => ({ kind: "success", text: abortState }),
+  });
+  ctx.commands.register({
+    name: "ts-credentials",
+    description: "Exercise the credentials service facade",
+    async handler() {
+      const ref = "TS_PLUGIN_CREDENTIAL_TEST";
+      await ctx.credentials.set(ref, "secret-value");
+      const resolved = await ctx.credentials.resolve(ref);
+      const described = await ctx.credentials.describe(ref);
+      await ctx.credentials.unset(ref);
+      const after = await ctx.credentials.describe(ref);
+      const key = "test-record/one";
+      const modified = await ctx.credentials.modifyRecord(key, (current: any) => ({
+        kind: "api-key",
+        key: "abc",
+        previous: current ? "yes" : "no",
+      }));
+      const read = await ctx.credentials.readRecord(key);
+      const list = await ctx.credentials.listRecords();
+      const recordDescription = await ctx.credentials.describeRecord(key);
+      await ctx.credentials.deleteRecord(key);
+      const afterDelete = await ctx.credentials.describeRecord(key);
+      return {
+        kind: "success",
+        text: [
+          resolved ? String(resolved.value) + ":" + String(resolved.source) : "missing",
+          described.configured === true ? "yes" : "no",
+          after.configured === true ? "yes" : "no",
+          read && read.key === "abc" ? "read" : "bad",
+          list.length > 0 ? "listed" : "empty",
+          recordDescription.configured === true ? "yes" : "no",
+          afterDelete.configured === true ? "yes" : "no",
+          modified && modified.previous === "no" ? "mod" : "plain",
+        ].join("|"),
+      };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-storage",
+    description: "Exercise the storage domain service facade",
+    input: { hint: "<domain>" },
+    async handler(invocation: any) {
+      const name = String(invocation && invocation.rawInput ? invocation.rawInput : "").trim();
+      const domain = await ctx.storageDomain.open({
+        name: name,
+        tables: { items: {} },
+        global: { initial: { count: 0 } },
+      });
+      const table = domain.table("items");
+      await table.put("a", { v: 1 });
+      await table.update("a", (current: any) => ({ v: current.v + 1 }));
+      const stored = table.get("a");
+      const entries = table.entries();
+      const size = table.size;
+      const before = domain.global.get();
+      await domain.global.set({ count: 7 });
+      await domain.close();
+      const reopened = await ctx.storageDomain.open({
+        name: name,
+        tables: { items: {} },
+        global: { initial: { count: 0 } },
+      });
+      const persisted = reopened.table("items").get("a");
+      const globalAfter = reopened.global.get();
+      const keys = reopened.table("items").keys();
+      await reopened.close();
+      return {
+        kind: "success",
+        text: [
+          String(stored.v),
+          String(entries.length),
+          String(size),
+          String(before.count),
+          String(persisted && persisted.v !== undefined ? persisted.v : "missing"),
+          String(globalAfter && globalAfter.count !== undefined ? globalAfter.count : "missing"),
+          keys.length === 1 ? keys[0] : "keys",
+        ].join("|"),
+      };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-fs",
+    description: "Exercise the filesystem service facade",
+    input: { hint: "<path>" },
+    async handler(invocation: any) {
+      const path = String(invocation && invocation.rawInput ? invocation.rawInput : "").trim();
+      const target = await ctx.fs.resolve(path);
+      const written = await ctx.fs.writeText(target, "hello");
+      const read = await ctx.fs.readText(target);
+      const info = await ctx.fs.stat(target);
+      const edit = await ctx.fs.editText(target, { oldString: "hello", newString: "world", replaceAll: false });
+      const afterEdit = await ctx.fs.readText(target);
+      const url = await ctx.fs.fileUrl(target);
+      const contains = await ctx.fs.contains(target, target);
+      const processPath = await ctx.fs.processPath(target);
+      return {
+        kind: "success",
+        text: [
+          written.operation,
+          read,
+          info ? info.type : "none",
+          info && info.size !== undefined ? String(info.size) : "size",
+          edit.after,
+          afterEdit,
+          String(url).indexOf("file:") === 0 ? "file" : "bad",
+          contains === true ? "yes" : "no",
+          processPath && String(processPath).length > 0 ? "path" : "bad",
+        ].join("|"),
+      };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-subprocess",
+    description: "Exercise the subprocess service facade",
+    async handler() {
+      const executable = await ctx.subprocess.resolveExecutable("dotnet");
+      const handle = ctx.subprocess.spawn({ argv: [executable, "--version"] });
+      const outcome = await handle.done;
+      const collected = handle.collected.stdout.readFrom(0);
+      const stderr = handle.collected.stderr.readFrom(0);
+      await handle.dispose();
+      return {
+        kind: "success",
+        text: [
+          String(outcome ? outcome.exitCode : "none"),
+          collected && String(collected.text).length > 0 ? "out" : "empty",
+          stderr && stderr.nextOffset >= 0 ? "stderr" : "bad",
+          handle.pid > 0 ? "pid" : "bad",
+        ].join("|"),
+      };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-skills",
+    description: "Exercise the skills service facade",
+    async handler() {
+      ctx.skills.register({
+        name: "ts-skill-def",
+        description: "TypeScript test skill",
+        content: "body-content",
+        source: "bundle:ts",
+      });
+      const registered = await ctx.skills.get("ts-skill-def");
+      const provider = ctx.skills.registerProvider((_control: any) => ({
+        name: "ts-local-provider",
+        list: (_options: any) => Promise.resolve({
+          candidates: [{
+            name: "ts-local-skill",
+            description: "local",
+            source: "custom",
+            provider: "ts-local-provider",
+          }],
+          complete: true,
+        }),
+        get: (_candidate: any, _options: any) => Promise.resolve({
+          name: "ts-local-skill",
+          description: "local",
+          content: "local-content",
+          source: "custom",
+          provider: "ts-local-provider",
+          invocation: { modelInvocable: true, userInvocable: true },
+        }),
+      }));
+      const listed = await ctx.skills.list();
+      const local = await ctx.skills.get("ts-local-skill");
+      const names = await ctx.skills.listNames();
+      provider();
+      return {
+        kind: "success",
+        text: [
+          registered && registered.content === "body-content" ? "registered" : "bad",
+          local && local.content === "local-content" ? "local" : "bad",
+          listed.length >= 2 ? "listed" : "short",
+          names.indexOf("ts-local-skill") >= 0 ? "names" : "noname",
+        ].join("|"),
+      };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-compaction-webserver",
+    description: "Check compaction and webserver facades",
+    handler() {
+      const compaction = ctx.compaction && typeof ctx.compaction.compactNow === "function"
+        ? "compaction" : "missing";
+      let web = "no";
+      try {
+        const dispose = ctx.webServer.register({ kind: "exact", path: "/ts-test" });
+        dispose();
+        web = ctx.webServer.host === "127.0.0.1" ? "web" : "host";
+      } catch (error) {
+        web = "err:" + textError(error);
+      }
+      return { kind: "success", text: compaction + "|" + web };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-llm-adapter",
+    description: "Register a TypeScript LLM adapter and inspect it",
+    handler() {
+      const adapter = {
+        providerInfo: (provider: string) => ({ id: provider, name: "TS Test Adapter" }),
+        listModels: (provider: string) => [{ provider: provider, id: "ts-model", name: "TS Model" }],
+        resolveModel: (provider: string, model: string) => ({
+          provider: provider,
+          id: model,
+          name: "TS Model",
+          contextWindow: 4096,
+          defaultMaxTokens: 512,
+        }),
+        stream: (options: any) => [{
+          type: "text-delta",
+          index: 0,
+          text: "adapter:" + String(options.model),
+        }, {
+          type: "finish",
+          reason: { kind: "stop" },
+        }],
+      };
+      llmAdapterDispose = ctx.llm.registerAdapter(["ts-test-provider"], adapter);
+      const providers = ctx.llm.listProviders();
+      let found = false;
+      for (let index = 0; index < providers.length; index++) {
+        if (String(providers[index].id) === "ts-test-provider") {
+          found = true;
+        }
+      }
+      const models = ctx.llm.listModels("ts-test-provider");
+      const info = ctx.llm.resolveModelInfo("ts-test-provider", "ts-model");
+      return {
+        kind: "success",
+        text: [
+          found ? "provider" : "missing",
+          models.length > 0 ? String(models[0].id) : "none",
+          info ? String(info.contextWindow) : "none",
+        ].join("|"),
+      };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-llm-adapter-dispose",
+    description: "Dispose the TypeScript LLM adapter",
+    handler() {
+      if (llmAdapterDispose) {
+        llmAdapterDispose();
+        llmAdapterDispose = null;
+      }
+      return { kind: "success", text: "disposed" };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-settings-secrets",
+    description: "Exercise settings secret redaction",
+    handler() {
+      const schema = Schema.object({
+        name: Schema.string().default("plain"),
+        token: Schema.string().role("secret").default("top-secret"),
+      });
+      ctx.settings.register("ts-secrets", schema, {});
+      const rows = ctx.settings.describe({ redactSecrets: true });
+      let row: any = null;
+      for (let index = 0; index < rows.length; index++) {
+        if (rows[index].ns === "ts-secrets") {
+          row = rows[index];
+        }
+      }
+      if (!row) {
+        return { kind: "error", text: "namespace missing" };
+      }
+      let secretPath = "none";
+      let secretSet = false;
+      for (let index = 0; index < row.secrets.length; index++) {
+        if (row.secrets[index].path && row.secrets[index].path.length === 1
+          && row.secrets[index].path[0] === "token") {
+          secretPath = "token";
+          secretSet = row.secrets[index].set === true;
+        }
+      }
+      return {
+        kind: "success",
+        text: [
+          row.value && row.value.name === "plain" ? "plain" : "bad",
+          row.value && row.value.token !== undefined ? "leaked" : "redacted",
+          secretPath,
+          secretSet ? "set" : "unset",
+        ].join("|"),
+      };
+    },
+  });
+  let settingsWatchValue = "none";
+  ctx.commands.register({
+    name: "ts-settings-watch",
+    description: "Register a watched settings namespace",
+    handler() {
+      const schema = Schema.object({ flag: Schema.string().default("initial") });
+      const scope = ctx.settings.register("ts-watch", schema, {});
+      scope.watch((next: any, _previous: any) => {
+        settingsWatchValue = next && next.flag !== undefined ? String(next.flag) : "missing";
+      });
+      return { kind: "success", text: "watching" };
+    },
+  });
+  ctx.commands.register({
+    name: "ts-settings-watch-state",
+    description: "Return the last watched settings value",
+    handler() {
+      return { kind: "success", text: settingsWatchValue };
     },
   });
 });

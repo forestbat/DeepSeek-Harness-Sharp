@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using Dsh.Llm;
 using Dsh.Plugins.TypeScript.Contracts;
 using Dsh.Runtime;
 using Dsh.Runtime.Events;
@@ -23,6 +24,11 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private const string ToolsListOperation = "tools.list";
     private const string ToolExecuteOperation = "tool.execute";
     private const string ToolRenderOperation = "tool.render";
+    private const string ToolPresentationMetaOperation = "tool.presentationMeta";
+    private const string ToolFinalizeOperation = "tool.finalize";
+    private const string ToolConcurrencySafeOperation = "tool.isConcurrencySafe";
+    private const string ToolCancelOperation = "tool.cancel";
+    private const string SettingsChangedOperation = "settings.changed";
     private const string SystemPromptSectionOperation = "systemPrompt.section";
     private const string CommandsRegisterOperation = "commands.register";
     private const string CommandExecuteOperation = "command.execute";
@@ -31,23 +37,21 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private const string LlmProvidersOperation = "llm.providers";
     private const string LlmModelsOperation = "llm.models";
     private const string LlmResolveOperation = "llm.resolve";
+    private const string LlmRegisterAdapterOperation = "llm.registerAdapter";
+    private const string LlmAdapterListModelsOperation = "llm.adapter.listModels";
+    private const string LlmAdapterResolveModelOperation = "llm.adapter.resolveModel";
+    private const string LlmAdapterStreamOperation = "llm.adapter.stream";
     private const string ServicesReleaseOperation = "services.release";
     /** System.Text.Json 的默认最大序列化深度为 64; 超过时停止投影, 避免事件载荷里的深链拖垮桥。 */
     private const int MaximumEventProjectionDepth = 64;
     private static readonly ConcurrentDictionary<string, Type?> EventTypes = new(StringComparer.Ordinal);
-    private static readonly HashSet<string> WaterfallEventNames = new(StringComparer.Ordinal)
-    {
-        "agent/pre-step",
-        "agent/request",
-        "tools/pre-execute",
-        "tools/post-execute",
-    };
     private static readonly HashSet<string> ProjectedObjectProperties = new(StringComparer.OrdinalIgnoreCase)
     {
         "CallId", "RootCallId", "Agent", "Session", "Run", "Result", "Event", "Payload", "Error", "Content",
         "Value", "Arguments", "Message", "Messages", "Source", "Header", "Data", "Parent", "Options", "Status",
         "Reason", "Origin", "Request", "Response", "Failure", "RetryPolicy", "Usage", "Selection", "ModelSelection",
         "Tool", "Tools", "Entries", "Items", "Files", "Attachments", "Text", "Decision",
+        "Sections", "Contexts", "Variables", "Assembly", "Context", "Scope",
     };
 
     private readonly string _package;
@@ -64,6 +68,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private readonly Dictionary<int, IDisposable> _services = [];
     private readonly List<SharpTSHostedError> _errors = [];
     private IDisposable? _settingsSchema;
+    private Func<bool>? _settingsChangedSubscription;
     private ISharpTSHostedRuntime? _runtime;
     private Func<string, string>? _dispatch;
     private int _nextCall;
@@ -109,6 +114,8 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
                 throw new RuntimeException("PLUGIN_TS_BRIDGE_MISSING",
                     $"TypeScript plugin {_package} did not call HostBridge.initialize; the bundle is not a DSH TypeScript plugin.");
             ThrowIfErrors("initialize");
+            _settingsChangedSubscription = _context.OnAsync<PluginHostSettingsChangedNotification>(
+                HandleHostSettingsChangedAsync);
             var configJson = SerializeConfig(config);
             var response = await SendRequestAsync("start", configJson, cancellationToken).ConfigureAwait(false);
             ThrowIfFailedResponse(response, "activation");
@@ -321,6 +328,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
                 LlmProvidersOperation => ListLlmProviders(),
                 LlmModelsOperation => ListLlmModels(payloadJson),
                 LlmResolveOperation => ResolveLlmModel(payloadJson),
+                LlmRegisterAdapterOperation => RegisterLlmAdapter(payloadJson),
                 ServicesReleaseOperation => ReleaseService(payloadJson),
                 _ when IsHostServiceOperation(operation) => ForwardHostCall(operation, payloadJson),
                 _ => ErrorJson($"unsupported bridge operation: {operation}"),
@@ -336,6 +344,14 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         => operation.StartsWith("settings.", StringComparison.Ordinal)
             || operation.StartsWith("agents.", StringComparison.Ordinal)
             || operation.StartsWith("sessions.", StringComparison.Ordinal)
+            || operation.StartsWith("credentials.", StringComparison.Ordinal)
+            || operation.StartsWith("storage.", StringComparison.Ordinal)
+            || operation.StartsWith("storageDomain.", StringComparison.Ordinal)
+            || operation.StartsWith("fs.", StringComparison.Ordinal)
+            || operation.StartsWith("subprocess.", StringComparison.Ordinal)
+            || operation.StartsWith("skills.", StringComparison.Ordinal)
+            || operation.StartsWith("compaction.", StringComparison.Ordinal)
+            || operation.StartsWith("webServer.", StringComparison.Ordinal)
             || operation is "host.release" or "host.releasePackage" or "runtime.capabilities"
                 or "host.systemPrompt.section"
                 or PluginHostOperations.ReadFile or PluginHostOperations.WriteFile or PluginHostOperations.SendHttp;
@@ -371,22 +387,38 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             timeoutMs = milliseconds;
         var hasRender = root.TryGetProperty("hasRender", out var renderProperty)
             && renderProperty.ValueKind == JsonValueKind.True;
+        var hasPresentation = root.TryGetProperty("hasPresentation", out var presentationProperty)
+            && presentationProperty.ValueKind == JsonValueKind.True;
+        var hasConcurrency = root.TryGetProperty("hasIsConcurrencySafe", out var concurrencyProperty)
+            && concurrencyProperty.ValueKind == JsonValueKind.True;
+        var hasFinalize = root.TryGetProperty("hasFinalizeContent", out var finalizeProperty)
+            && finalizeProperty.ValueKind == JsonValueKind.True;
         var agentId = root.TryGetProperty("agentId", out var agentProperty)
             && agentProperty.ValueKind == JsonValueKind.String
                 ? agentProperty.GetString()
                 : null;
         var handle = Interlocked.Increment(ref _nextTool);
-        var lease = _host.RegisterTool(new PluginToolDefinition(
+        var definition = new PluginToolDefinition(
             name,
             description,
             parameters,
-            (arguments, cancellationToken) => ExecuteToolAsync(name, arguments, cancellationToken))
+            (arguments, cancellationToken) => ExecuteToolAsync(name, arguments, null, cancellationToken))
         {
             OutputSchema = outputSchema,
             TimeoutMs = timeoutMs,
             AgentId = agentId,
             Render = hasRender ? (arguments, value) => RenderTool(name, arguments, value) : null,
-        });
+            PresentationMeta = hasPresentation
+                ? (arguments, value) => PresentationMeta(name, arguments, value)
+                : null,
+            IsConcurrencySafe = hasConcurrency ? arguments => IsConcurrencySafe(name, arguments) : null,
+            FinalizeContent = hasFinalize
+                ? (execution, result) => FinalizeContent(name, execution, result)
+                : null,
+            ExecuteWithContext = (arguments, execution, cancellationToken) =>
+                ExecuteToolAsync(name, arguments, execution, cancellationToken),
+        };
+        var lease = _host.RegisterTool(definition);
         lock (_sync)
             _tools[handle] = lease;
         return new JsonObject { ["ok"] = true, ["handle"] = handle }.ToJsonString();
@@ -536,6 +568,212 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             ["ok"] = true,
             ["info"] = EventValue(info, [], 0),
         }.ToJsonString();
+    }
+
+    private string RegisterLlmAdapter(string payloadJson)
+    {
+        using var document = JsonDocument.Parse(payloadJson);
+        var root = document.RootElement;
+        if (!root.TryGetProperty("providers", out var providersProperty)
+            || providersProperty.ValueKind != JsonValueKind.Array)
+            return ErrorJson("llm.registerAdapter requires providers");
+        var providers = providersProperty.EnumerateArray()
+            .Where(item => item.ValueKind == JsonValueKind.String)
+            .Select(item => item.GetString() ?? "")
+            .Where(item => item.Length > 0)
+            .ToList();
+        if (providers.Count == 0)
+            return ErrorJson("llm.registerAdapter requires at least one provider");
+        var adapterId = root.TryGetProperty("adapterId", out var idProperty) ? idProperty.GetString() : null;
+        if (string.IsNullOrWhiteSpace(adapterId))
+            return ErrorJson("llm.registerAdapter requires an adapterId");
+        var providerId = providers[0];
+        var providerName = providerId;
+        if (root.TryGetProperty("providerInfo", out var info) && info.ValueKind == JsonValueKind.Object)
+        {
+            providerId = StringProperty(info, "id") ?? providerId;
+            providerName = StringProperty(info, "name") ?? providerName;
+        }
+        var service = _context.Get<LlmRuntime>(LlmRuntime.ServiceName, false)
+            ?? throw MissingService("llm");
+        var adapter = new TypeScriptLlmAdapter(this, adapterId, providerId,
+            new LlmProviderInfo(providerId, providerName));
+        var registration = service.RegisterAdapter(providers, adapter);
+        var handle = Interlocked.Increment(ref _nextService);
+        lock (_sync)
+            _services[handle] = registration;
+        return new JsonObject { ["ok"] = true, ["handle"] = handle }.ToJsonString();
+    }
+
+    private static string? StringProperty(JsonElement element, string name)
+        => element.ValueKind == JsonValueKind.Object
+            && element.TryGetProperty(name, out var property)
+            && property.ValueKind == JsonValueKind.String
+                ? property.GetString()
+                : null;
+
+    private async Task<JsonElement> SendGuestOperationAsync(string operation, JsonObject payload,
+        CancellationToken cancellationToken)
+    {
+        var response = await SendRequestAsync(operation, payload.ToJsonString(), cancellationToken)
+            .ConfigureAwait(false);
+        using var document = JsonDocument.Parse(response);
+        var root = document.RootElement;
+        if (!root.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+            throw new InvalidOperationException(root.TryGetProperty("error", out var error)
+                ? error.GetString() ?? $"TypeScript {operation} failed"
+                : $"TypeScript {operation} failed");
+        return root.TryGetProperty("result", out var result)
+            && result.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
+                ? result.Clone()
+                : default;
+    }
+
+    private sealed class TypeScriptLlmAdapter(
+        TypeScriptPluginRuntime runtime,
+        string adapterId,
+        string provider,
+        LlmProviderInfo providerInfo) : LlmAdapter
+    {
+        public override LlmProviderInfo ProviderInfo => providerInfo;
+
+        public override ResolvedRetryPolicy ProviderRetryPolicy
+            => ResolvedRetryPolicy.Resolve(null, "plugin llm adapter");
+
+        public override IReadOnlyList<LlmModelInfo> ListModels()
+        {
+            var result = runtime.CallGuestOperation(LlmAdapterListModelsOperation, new JsonObject
+            {
+                ["adapterId"] = adapterId,
+                ["provider"] = provider,
+            });
+            var models = new List<LlmModelInfo>();
+            if (result.ValueKind != JsonValueKind.Array)
+                return models;
+            foreach (var item in result.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                    continue;
+                var id = StringProperty(item, "id") ?? "";
+                models.Add(new LlmModelInfo(
+                    StringProperty(item, "provider") ?? provider,
+                    id,
+                    StringProperty(item, "name") ?? id,
+                    StringProperty(item, "description"),
+                    StringArray(item, "inputModalities")));
+            }
+            return models;
+        }
+
+        public override LlmResolvedModelInfo? ResolveModel(string model)
+        {
+            var result = runtime.CallGuestOperation(LlmAdapterResolveModelOperation, new JsonObject
+            {
+                ["adapterId"] = adapterId,
+                ["provider"] = provider,
+                ["model"] = model,
+            });
+            if (result.ValueKind != JsonValueKind.Object)
+                return null;
+            var id = StringProperty(result, "id") ?? model;
+            var name = StringProperty(result, "name") ?? id;
+            return new LlmResolvedModelInfo(
+                StringProperty(result, "provider") ?? provider,
+                id,
+                name,
+                StringProperty(result, "description"),
+                StringArray(result, "inputModalities"),
+                IntProperty(result, "contextWindow"),
+                IntProperty(result, "defaultMaxTokens"),
+                Reasoning(result),
+                StringProperty(result, "systemPromptUpdate"),
+                StringProperty(result, "toolUpdate"));
+        }
+
+        public override async IAsyncEnumerable<StreamChunk> Stream(GenerateOptions options,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            var payload = SerializeOptions(options);
+            payload["adapterId"] = adapterId;
+            var result = await runtime.SendGuestOperationAsync(LlmAdapterStreamOperation, payload, cancellationToken)
+                .ConfigureAwait(false);
+            if (result.ValueKind != JsonValueKind.Array)
+                yield break;
+            foreach (var item in result.EnumerateArray())
+            {
+                var chunk = DshJson.Deserialize<StreamChunk>(item);
+                if (chunk is not null)
+                    yield return chunk;
+            }
+        }
+
+        private static JsonObject SerializeOptions(GenerateOptions options)
+        {
+            var payload = new JsonObject
+            {
+                ["provider"] = options.Provider,
+                ["model"] = options.Model,
+                ["messages"] = DshJson.ToNode(options.Messages),
+            };
+            if (options.ReasoningEffort is { } effort)
+                payload["reasoningEffort"] = effort.Value;
+            if (options.System is { } system)
+                payload["system"] = system;
+            if (options.Tools is { } tools)
+                payload["tools"] = DshJson.ToNode(tools);
+            if (options.Temperature is { } temperature)
+                payload["temperature"] = temperature;
+            if (options.MaxTokens is { } maxTokens)
+                payload["maxTokens"] = maxTokens;
+            if (options.Stop is { } stop)
+                payload["stop"] = new JsonArray(stop.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray());
+            if (options.SessionId is { } sessionId)
+                payload["sessionId"] = sessionId.Value;
+            if (options.Purpose is { } purpose)
+                payload["purpose"] = purpose.ToString();
+            return payload;
+        }
+
+        private static IReadOnlyList<string>? StringArray(JsonElement element, string name)
+        {
+            if (!element.TryGetProperty(name, out var property) || property.ValueKind != JsonValueKind.Array)
+                return null;
+            return [.. property.EnumerateArray()
+                .Where(item => item.ValueKind == JsonValueKind.String)
+                .Select(item => item.GetString() ?? "")];
+        }
+
+        private static int? IntProperty(JsonElement element, string name)
+            => element.TryGetProperty(name, out var property)
+                && property.ValueKind == JsonValueKind.Number
+                && property.TryGetInt32(out var value)
+                    ? value
+                    : null;
+
+        private static LlmModelReasoningInfo? Reasoning(JsonElement element)
+        {
+            if (!element.TryGetProperty("reasoning", out var reasoning) || reasoning.ValueKind != JsonValueKind.Object)
+                return null;
+            var efforts = new List<LlmReasoningEffortInfo>();
+            if (reasoning.TryGetProperty("efforts", out var list) && list.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var effort in list.EnumerateArray())
+                {
+                    var id = StringProperty(effort, "id");
+                    if (id is null)
+                        continue;
+                    efforts.Add(new LlmReasoningEffortInfo(
+                        ReasoningEffortId.Create(id),
+                        StringProperty(effort, "name") ?? id,
+                        StringProperty(effort, "description")));
+                }
+            }
+            if (efforts.Count == 0)
+                return null;
+            var defaultEffort = StringProperty(reasoning, "defaultEffort");
+            return new LlmModelReasoningInfo(efforts,
+                defaultEffort is null ? null : ReasoningEffortId.Create(defaultEffort));
+        }
     }
 
     private string RegisterCommand(string payloadJson)
@@ -789,18 +1027,19 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         var notificationType = EventTypes.GetOrAdd(eventName, ResolveEventType);
         if (notificationType is null)
             return ErrorJson($"event type is not available in this host: {eventName}");
-        Func<bool> unsubscribe = WaterfallEventNames.Contains(eventName)
-            ? RegisterWaterfallSubscription(eventName, notificationType)
-            : _context.On(notificationType,
-                notification => new ValueTask(DeliverEventAsync(eventName, notificationType, notification)),
-                new EventOptions { Global = true });
+        var global = !(document.RootElement.TryGetProperty("global", out var globalProperty)
+            && globalProperty.ValueKind == JsonValueKind.False);
+        var prepend = document.RootElement.TryGetProperty("prepend", out var prependProperty)
+            && prependProperty.ValueKind == JsonValueKind.True;
+        var unsubscribe = RegisterWaterfallSubscription(eventName, notificationType,
+            new EventOptions { Global = global, Prepend = prepend });
         var handle = Interlocked.Increment(ref _nextService);
         lock (_sync)
             _services[handle] = new DelegateDisposable(() => unsubscribe());
         return new JsonObject { ["ok"] = true, ["handle"] = handle }.ToJsonString();
     }
 
-    private Func<bool> RegisterWaterfallSubscription(string eventName, Type notificationType)
+    private Func<bool> RegisterWaterfallSubscription(string eventName, Type notificationType, EventOptions options)
     {
         var nextType = typeof(Func<ValueTask<object?>>);
         var delegateType = typeof(Func<,,>).MakeGenericType(notificationType, nextType, typeof(ValueTask<object?>));
@@ -815,7 +1054,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             .GetMethods(BindingFlags.Public | BindingFlags.Static)
             .Single(method => method.Name == "OnWaterfall" && method.GetParameters().Length == 3)
             .MakeGenericMethod(notificationType);
-        return (Func<bool>)onWaterfall.Invoke(null, [_context, handler, new EventOptions { Global = true }])!;
+        return (Func<bool>)onWaterfall.Invoke(null, [_context, handler, options])!;
     }
 
     private async ValueTask<object?> HandleWaterfallEventAsync(string eventName, object notification,
@@ -976,10 +1215,36 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         {
             "agent/pre-step" => ConvertPreStepDecision(result, notification),
             "agent/request" => ConvertLlmCallConfig(result, slot),
+            "agent/request-error" => ConvertRequestErrorAction(result),
+            "system-prompt/assemble" => ConvertPromptAssembly(result, notification),
             "tools/pre-execute" => ConvertPreToolDecision(result),
             "tools/post-execute" => ConvertPostToolDecision(result),
             _ => slot.NextResult,
         };
+    }
+
+    private static object? ConvertRequestErrorAction(JsonElement result)
+    {
+        if (result.ValueKind == JsonValueKind.Object
+            && result.TryGetProperty("kind", out var kindProperty)
+            && string.Equals(kindProperty.GetString(), "retry", StringComparison.Ordinal))
+        {
+            var retryType = FindLoadedType("Dsh.Agent.RequestErrorAction+Retry")
+                ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "RequestErrorAction.Retry type was not found.");
+            return Activator.CreateInstance(retryType);
+        }
+        return null;
+    }
+
+    private static object? ConvertPromptAssembly(JsonElement result, object notification)
+    {
+        if (result.ValueKind is not JsonValueKind.Object)
+            return null;
+        var assemblyType = FindLoadedType("Dsh.Agent.PromptAssembly")
+            ?? (notification.GetType().GetProperty("Assembly")?.PropertyType)
+            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "PromptAssembly type was not found.");
+        var method = FindDshJsonDeserialize(assemblyType);
+        return method.Invoke(null, [result]);
     }
 
     private static object? ConvertLlmCallConfig(JsonElement result, WaterfallSlot slot)
@@ -1189,37 +1454,6 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         return null;
     }
 
-    private async Task DeliverEventAsync(string eventName, Type notificationType, object notification)
-    {
-        try
-        {
-            var args = EventArguments(eventName, notificationType, notification);
-            var payload = new JsonObject
-            {
-                ["event"] = eventName,
-                ["args"] = args,
-            }.ToJsonString();
-            var message = new JsonObject
-            {
-                ["id"] = NextId("event"),
-                ["op"] = "event",
-                ["payload"] = payload,
-            }.ToJsonString();
-            await _dispatcher.InvokeAsync(() =>
-            {
-                if (_runtime is { State: SharpTSHostedRuntimeState.Running } runtime
-                    && Volatile.Read(ref _dispatch) is { } dispatch)
-                    runtime.Invoke(() => dispatch(message));
-                return true;
-            }, CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (Exception error)
-        {
-            _context.LoggerFor("plugin-ts").Warn("%s",
-                $"TypeScript plugin {_package} event {eventName} delivery failed: {error.Message}");
-        }
-    }
-
     private static JsonArray EventArguments(string eventName, Type notificationType, object notification)
     {
         var args = new JsonArray();
@@ -1374,23 +1608,122 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     }
 
     private async ValueTask<JsonElement> ExecuteToolAsync(string name, JsonElement arguments,
-        CancellationToken cancellationToken)
+        JsonElement? execution, CancellationToken cancellationToken)
     {
+        var callId = execution is { } context
+            && context.TryGetProperty("callId", out var callProperty)
+            && callProperty.ValueKind == JsonValueKind.String
+                ? callProperty.GetString() ?? NextId("tool")
+                : NextId("tool");
         var payload = new JsonObject
         {
+            ["callId"] = callId,
             ["name"] = name,
             ["arguments"] = JsonNode.Parse(arguments.GetRawText()),
-        }.ToJsonString();
-        var response = await SendRequestAsync(ToolExecuteOperation, payload, cancellationToken).ConfigureAwait(false);
-        using var document = JsonDocument.Parse(response);
-        var root = document.RootElement;
-        if (!root.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
-            throw new InvalidOperationException(root.TryGetProperty("error", out var error)
-                ? error.GetString() ?? "TypeScript tool failed"
-                : "TypeScript tool failed");
-        return root.TryGetProperty("result", out var result)
-            ? result.Clone()
-            : JsonSerializer.SerializeToElement<object?>(null);
+        };
+        if (execution is { } hostContext)
+            payload["execution"] = JsonNode.Parse(hostContext.GetRawText());
+        using var watcherCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _ = WatchToolCancellationAsync(callId, watcherCts.Token, cancellationToken);
+        try
+        {
+            var response = await SendRequestAsync(ToolExecuteOperation, payload.ToJsonString(), cancellationToken)
+                .ConfigureAwait(false);
+            using var document = JsonDocument.Parse(response);
+            var root = document.RootElement;
+            if (!root.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+                throw new InvalidOperationException(root.TryGetProperty("error", out var error)
+                    ? error.GetString() ?? "TypeScript tool failed"
+                    : "TypeScript tool failed");
+            return root.TryGetProperty("result", out var result)
+                ? result.Clone()
+                : JsonSerializer.SerializeToElement<object?>(null);
+        }
+        finally
+        {
+            watcherCts.Cancel();
+        }
+    }
+
+    private async Task WatchToolCancellationAsync(string callId, CancellationToken watcherToken,
+        CancellationToken executionToken)
+    {
+        try
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, watcherToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            if (executionToken.IsCancellationRequested)
+                CancelGuestTool(callId);
+        }
+    }
+
+    private void CancelGuestTool(string callId)
+    {
+        try
+        {
+            var payload = new JsonObject { ["callId"] = callId }.ToJsonString();
+            SendRequestAsync(ToolCancelOperation, payload, CancellationToken.None)
+                .ContinueWith(static task => _ = task.Exception,
+                    CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private JsonElement CallGuestOperation(string operation, JsonObject payload)
+        => SendGuestOperationAsync(operation, payload, CancellationToken.None).GetAwaiter().GetResult();
+
+    private JsonElement? PresentationMeta(string name, JsonElement arguments, JsonElement value)
+    {
+        try
+        {
+            var result = CallGuestOperation(ToolPresentationMetaOperation, new JsonObject
+            {
+                ["name"] = name,
+                ["arguments"] = JsonNode.Parse(arguments.GetRawText()),
+                ["value"] = JsonNode.Parse(value.GetRawText()),
+            });
+            return result.ValueKind == JsonValueKind.Undefined ? null : result.Clone();
+        }
+        catch (Exception error)
+        {
+            _context.LoggerFor("plugin-ts").Warn("%s",
+                $"TypeScript plugin {_package} tool presentation meta failed for {name}: {error.Message}");
+            return null;
+        }
+    }
+
+    private bool IsConcurrencySafe(string name, JsonElement arguments)
+    {
+        try
+        {
+            var result = CallGuestOperation(ToolConcurrencySafeOperation, new JsonObject
+            {
+                ["name"] = name,
+                ["arguments"] = JsonNode.Parse(arguments.GetRawText()),
+            });
+            return result.ValueKind == JsonValueKind.True;
+        }
+        catch (Exception error)
+        {
+            _context.LoggerFor("plugin-ts").Warn("%s",
+                $"TypeScript plugin {_package} tool concurrency check failed for {name}: {error.Message}");
+            return false;
+        }
+    }
+
+    private string? FinalizeContent(string name, JsonElement execution, JsonElement result)
+    {
+        var value = CallGuestOperation(ToolFinalizeOperation, new JsonObject
+        {
+            ["name"] = name,
+            ["execution"] = JsonNode.Parse(execution.GetRawText()),
+            ["result"] = JsonNode.Parse(result.GetRawText()),
+        });
+        return value.ValueKind == JsonValueKind.Undefined ? null : value.GetRawText();
     }
 
     private string? RenderTool(string name, JsonElement arguments, JsonElement value)
@@ -1480,6 +1813,8 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
                 service.Dispose();
             _settingsSchema?.Dispose();
             _settingsSchema = null;
+            _settingsChangedSubscription?.Invoke();
+            _settingsChangedSubscription = null;
             _dispatcher.Dispose();
             _runtime = null;
             Volatile.Write(ref _dispatch, null);
@@ -1520,6 +1855,29 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
 
     private string NextId(string prefix)
         => $"{prefix}:{Interlocked.Increment(ref _nextCall)}";
+
+    private async ValueTask HandleHostSettingsChangedAsync(PluginHostSettingsChangedNotification notification)
+    {
+        if (!string.Equals(notification.Package, _package, StringComparison.Ordinal))
+            return;
+        if (_runtime is not { State: SharpTSHostedRuntimeState.Running } || Volatile.Read(ref _dispatch) is null)
+            return;
+        try
+        {
+            var payload = new JsonObject
+            {
+                ["ns"] = notification.Namespace,
+                ["revision"] = notification.Revision,
+                ["valueJson"] = notification.ValueJson,
+            }.ToJsonString();
+            await SendRequestAsync(SettingsChangedOperation, payload, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            _context.LoggerFor("plugin-ts").Warn("%s",
+                $"TypeScript plugin {_package} settings change notification failed: {error.Message}");
+        }
+    }
 
     private static string ErrorJson(string message, string? code = null)
     {

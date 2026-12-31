@@ -237,7 +237,11 @@ public sealed class PluginCapabilityFactory(Context context, PluginExecutionEnvi
         return Convert.FromBase64String(encoded);
     }
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        _services?.Dispose();
+        _http.Dispose();
+    }
 
 
 }
