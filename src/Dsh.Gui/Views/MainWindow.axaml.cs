@@ -42,9 +42,9 @@ public sealed partial class MainWindow : Window
     private bool _closePrepared;
     private ClosePromptDialog? _closePrompt;
 
-    /** XAML 编译器要求存在无参构造, 实际启动路径走下面的带参构造。 */
     private string? _wallpaperPath;
 
+    /** XAML 编译器要求存在无参构造, 实际启动路径走下面的带参构造。 */
     public MainWindow() => InitializeComponent();
 
     public MainWindow(HarnessApp app, HostChatSession chat) : this()
