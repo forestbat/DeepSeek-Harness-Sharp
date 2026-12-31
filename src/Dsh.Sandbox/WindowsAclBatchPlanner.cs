@@ -23,6 +23,7 @@ internal sealed record WindowsAclBatchResult(string RootPath, FileIdentity RootF
 [SupportedOSPlatform("windows")]
 internal static class WindowsAclBatchPlanner
 {
+    private static readonly TimeSpan CacheCheckpointInterval = TimeSpan.FromSeconds(1);
     private readonly record struct AclTarget(FileIdentity FileId, bool IsDirectory, string Relative);
 
     public static WindowsAclBatchResult ApplyDirectory(string rootPath, SecurityIdentifier sid, int accessMask,
@@ -93,9 +94,19 @@ internal static class WindowsAclBatchPlanner
             if (task.IsFaulted || task.IsCanceled)
                 ((CancellationTokenSource)state!).Cancel();
         }, operation, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        CancellationTokenSource? checkpointCancellation = null;
+        Task? checkpointTask = null;
+        if (isRefs && indexCompletion is not null)
+        {
+            checkpointCancellation = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
+            checkpointTask = RunReFsCacheCheckpointAsync(rootPath, indexCompletion, checkpointCancellation.Token);
+        }
         try
         {
             await Task.WhenAll(producer, consumer).ConfigureAwait(false);
+            await StopCheckpointAsync(checkpointCancellation, checkpointTask).ConfigureAwait(false);
+            if (isRefs)
+                TryCheckpointReFsCache(rootPath);
         }
         catch
         {
@@ -104,6 +115,7 @@ internal static class WindowsAclBatchPlanner
             catch (Exception)
             {
             }
+            await StopCheckpointAsync(checkpointCancellation, checkpointTask).ConfigureAwait(false);
             RestoreChanges(rootPath, changes.ToArray(), isRefs);
             throw;
         }
@@ -171,6 +183,75 @@ internal static class WindowsAclBatchPlanner
         }
     }
 
+    private static async Task RunReFsCacheCheckpointAsync(string rootPath, Task indexCompletion,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await indexCompletion.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            return;
+        }
+        using var timer = new PeriodicTimer(CacheCheckpointInterval);
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            if (!TryCheckpointReFsCache(rootPath))
+                return;
+            try
+            {
+                if (!await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+                    return;
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+        }
+    }
+
+    private static async Task StopCheckpointAsync(CancellationTokenSource? cancellation, Task? task)
+    {
+        if (cancellation is null)
+            return;
+        cancellation.Cancel();
+        if (task is not null)
+        {
+            try { await task.ConfigureAwait(false); }
+            catch (Exception)
+            {
+            }
+        }
+        cancellation.Dispose();
+    }
+
+    private static bool TryCheckpointReFsCache(string rootPath)
+    {
+        try
+        {
+            rootPath = Path.GetFullPath(rootPath);
+            var mountPoint = Path.GetPathRoot(rootPath)!;
+            var cachePath = DirectoryIndexCache.GetCachePath(rootPath);
+            if (!DirectoryIndexCache.TryGetCursor(cachePath, out var journalId, out var nextUsn))
+                return false;
+            if (RefsUsnJournal.TryQuery(mountPoint) is not { } cursor)
+                return false;
+            if (journalId != cursor.JournalId || nextUsn > cursor.NextUsn || nextUsn < cursor.LowestValidUsn)
+                return false;
+            if (nextUsn == cursor.NextUsn)
+                return true;
+            var changes = RefsUsnJournal.ReadChanges(mountPoint,
+                new RefsUsnJournal.Cursor(journalId, nextUsn, cursor.LowestValidUsn), cursor.NextUsn);
+            return changes is not null && changes.Count == 0
+                && DirectoryIndexCache.TryAdvanceCursor(cachePath, journalId, cursor.NextUsn);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return false;
+        }
+    }
+
     public static void Restore(WindowsAclBatchResult result)
         => RestoreCoreAsync(result, CancellationToken.None, Environment.ProcessorCount).GetAwaiter().GetResult();
 
@@ -232,14 +313,34 @@ internal static class WindowsAclBatchPlanner
     {
         if (!Directory.Exists(result.RootPath) && !File.Exists(result.RootPath))
             return;
-        await RestoreChangesAsync(result.RootPath, result.Changes, result.IsRefs, maxDegree, cancellationToken)
-            .ConfigureAwait(false);
-        if (!result.LabelModified)
-            return;
-        cancellationToken.ThrowIfCancellationRequested();
-        using var hint = OpenVolumeHint(result.RootPath);
-        using var handle = OpenById(hint, result.RootFileId, true, result.IsRefs);
-        RestoreLowLabel(handle, result.OldRootLabel);
+        CancellationTokenSource? checkpointCancellation = null;
+        Task? checkpointTask = null;
+        if (result.IsRefs)
+        {
+            checkpointCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            checkpointTask = RunReFsCacheCheckpointAsync(result.RootPath, Task.CompletedTask,
+                checkpointCancellation.Token);
+        }
+        try
+        {
+            await RestoreChangesAsync(result.RootPath, result.Changes, result.IsRefs, maxDegree, cancellationToken)
+                .ConfigureAwait(false);
+            if (result.LabelModified)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                using var hint = OpenVolumeHint(result.RootPath);
+                using var handle = OpenById(hint, result.RootFileId, true, result.IsRefs);
+                RestoreLowLabel(handle, result.OldRootLabel);
+            }
+            await StopCheckpointAsync(checkpointCancellation, checkpointTask).ConfigureAwait(false);
+            if (result.IsRefs)
+                TryCheckpointReFsCache(result.RootPath);
+        }
+        catch
+        {
+            await StopCheckpointAsync(checkpointCancellation, checkpointTask).ConfigureAwait(false);
+            throw;
+        }
     }
 
     private static void RestoreChanges(string rootPath, IReadOnlyList<WindowsAclBatchChange> changes, bool isRefs)

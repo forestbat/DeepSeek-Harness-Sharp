@@ -10,12 +10,95 @@ internal static class DirectoryIndexCache
 {
     private const int Magic = 0x5246534B;
     private const int Version = 1;
+    private const int CursorMagic = 0x43555253;
 
     internal static string GetCachePath(string rootPath)
     {
         var normalized = Path.GetFullPath(rootPath).TrimEnd('\\').ToUpperInvariant();
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized)))[..24];
         return Path.Combine(Path.GetTempPath(), "dsh-directory-index-cache", hash + ".idx");
+    }
+
+    private static string GetCursorPath(string cachePath) => cachePath + ".cursor";
+
+    internal static bool TryGetCursor(string cachePath, out long journalId, out long nextUsn)
+    {
+        journalId = 0;
+        nextUsn = 0;
+        try
+        {
+            if (!File.Exists(cachePath))
+                return false;
+            using var stream = new FileStream(cachePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096);
+            using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
+            if (reader.ReadInt32() != Magic || reader.ReadInt32() != Version)
+                return false;
+            _ = reader.ReadString();
+            journalId = reader.ReadInt64();
+            nextUsn = reader.ReadInt64();
+            if (TryReadCursor(cachePath, journalId, out var advanced) && advanced > nextUsn)
+                nextUsn = advanced;
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or EndOfStreamException)
+        {
+            return false;
+        }
+    }
+
+    internal static bool TryAdvanceCursor(string cachePath, long journalId, long nextUsn)
+    {
+        if (!TryGetCursor(cachePath, out var cachedJournal, out var cachedNext))
+            return false;
+        if (cachedJournal != journalId)
+            return false;
+        if (nextUsn <= cachedNext)
+            return true;
+        var cursorPath = GetCursorPath(cachePath);
+        var temporary = cursorPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 32))
+            using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: false))
+            {
+                writer.Write(CursorMagic);
+                writer.Write(journalId);
+                writer.Write(nextUsn);
+            }
+            File.Move(temporary, cursorPath, overwrite: true);
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            try { File.Delete(temporary); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return false;
+        }
+    }
+
+    private static bool TryReadCursor(string cachePath, long expectedJournalId, out long nextUsn)
+    {
+        nextUsn = 0;
+        try
+        {
+            var cursorPath = GetCursorPath(cachePath);
+            if (!File.Exists(cursorPath))
+                return false;
+            using var stream = new FileStream(cursorPath, FileMode.Open, FileAccess.Read, FileShare.Read, 32);
+            using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
+            if (reader.ReadInt32() != CursorMagic)
+                return false;
+            var journalId = reader.ReadInt64();
+            if (journalId != expectedJournalId)
+                return false;
+            nextUsn = reader.ReadInt64();
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or EndOfStreamException)
+        {
+            return false;
+        }
     }
 
     internal static CachedDirectoryIndex? TryLoad(string cachePath, string rootPath, RefsUsnJournal.Cursor cursor,
@@ -32,9 +115,12 @@ internal static class DirectoryIndexCache
                 return null;
             if (!string.Equals(reader.ReadString(), Path.GetFullPath(rootPath), StringComparison.OrdinalIgnoreCase))
                 return null;
-            if (reader.ReadInt64() != cursor.JournalId)
+            var journalId = reader.ReadInt64();
+            if (journalId != cursor.JournalId)
                 return null;
             var cachedNextUsn = reader.ReadInt64();
+            if (TryReadCursor(cachePath, journalId, out var advancedCursor) && advancedCursor > cachedNextUsn)
+                cachedNextUsn = advancedCursor;
             if (!allowCursorAdvance && cachedNextUsn != cursor.NextUsn)
                 return null;
             if (allowCursorAdvance && cachedNextUsn < cursor.LowestValidUsn)
@@ -119,6 +205,11 @@ internal static class DirectoryIndexCache
                 }
             }
             File.Move(temporary, cachePath, overwrite: true);
+            var cursorPath = GetCursorPath(cachePath);
+            try { File.Delete(cursorPath); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+            }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
