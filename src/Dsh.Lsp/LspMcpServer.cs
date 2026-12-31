@@ -171,8 +171,14 @@ public static class LspMcpServer
         private const int ErrorSharingViolation = 32;
         private const int ErrorAlreadyExists = 183;
 
-        /** Unix 上托管 HttpListener 的前缀冲突错误码: 同一前缀已被注册时抛 400, 与 Windows 的 32/183 是同一类暂占。 */
-        private const int ErrorPrefixConflictUnix = 400;
+        /**
+         * Unix 托管 HttpListener 的端口冲突错误码: 同前缀已被注册时抛 400(实测 Linux),
+         * 端口被普通 socket 占住时抛 errno EADDRINUSE(Linux 98、macOS 48)。
+         * 只认 Windows 错误码会让 Linux/macOS 上端口被旧进程暂占时直接抛错、永不重试接管。
+         */
+        private const int UnixPrefixConflict = 400;
+        private const int LinuxAddressInUse = 98;
+        private const int MacOsAddressInUse = 48;
 
         private readonly LspToolSurface _surface;
         private readonly string _host;
@@ -298,7 +304,8 @@ public static class LspMcpServer
                 switch (current)
                 {
                     case HttpListenerException { ErrorCode: ErrorSharingViolation or ErrorAlreadyExists }:
-                    case HttpListenerException { ErrorCode: ErrorPrefixConflictUnix } when !OperatingSystem.IsWindows():
+                    case HttpListenerException { ErrorCode: UnixPrefixConflict or LinuxAddressInUse or MacOsAddressInUse }
+                        when !OperatingSystem.IsWindows():
                     case System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.AddressAlreadyInUse }:
                         return true;
                 }
