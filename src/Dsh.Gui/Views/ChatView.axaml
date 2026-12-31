@@ -370,11 +370,13 @@
       </ListBox.ItemTemplate>
     </ListBox>
 
-    <Border Grid.Row="3" Margin="20,10,20,6" Padding="12,10"
+    <!-- 悬浮输入框: 大圆角卡片 + 投影, 与消息流拉开层级。 -->
+    <Border Grid.Row="3" Margin="24,12,24,18" Padding="18,14"
             Background="{DynamicResource Brush.Bg.Card}"
             BorderBrush="{DynamicResource Brush.Border.Subtle}"
             BorderThickness="1"
-            CornerRadius="{DynamicResource CornerRadius.Card}">
+            CornerRadius="24"
+            BoxShadow="0 14 40 0 #33000000">
       <Grid RowDefinitions="Auto,Auto,Auto,Auto">
         <Border Grid.Row="0" Margin="0,0,0,6" MaxHeight="240" IsVisible="{Binding IsSuggestionOpen}"
                 Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="8">
