@@ -672,6 +672,7 @@ public sealed class ScriptPermissionBoundaryTests
         {
             if (cachedView is not null)
                 Dsh.Sandbox.WindowsProjFsWorkspace.PurgeCachedView(cachedView);
+            Dsh.Sandbox.WindowsAclLease.RemovePersistentGrants();
         }
     }
 

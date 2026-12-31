@@ -103,18 +103,19 @@ internal sealed class WindowsProjFsWorkspace : IDisposable
 
     private readonly record struct BackingState(long LastWriteTicks, long Length, bool IsDirectory, bool Missing = false);
 
-    private void BuildBackgroundIndex()
+    private async Task BuildBackgroundIndexAsync()
     {
         try
         {
             var root = Path.GetPathRoot(_realRoot)!;
-            IDirectoryIndex index = new DriveInfo(root).DriveFormat.ToUpperInvariant() switch
+            var directories = new DriveInfo(root).DriveFormat.ToUpperInvariant() switch
             {
-                "NTFS" => NtfsDirectoryIndex.Build(_realRoot, PublishIndexDirectory, _disposeSignal.Token),
-                "REFS" => RefsDirectoryIndex.Build(_realRoot, PublishIndexDirectory, _disposeSignal.Token),
+                "NTFS" => NtfsDirectoryIndex.StreamAsync(_realRoot, _disposeSignal.Token),
+                "REFS" => RefsDirectoryIndex.StreamAsync(_realRoot, _disposeSignal.Token),
                 _ => throw new NotSupportedException("workspace filesystem is not NTFS or ReFS."),
             };
-            _ = index;
+            await foreach (var directory in directories.ConfigureAwait(false))
+                PublishIndexDirectory(directory.RelativePath, directory.Entries);
         }
         catch (OperationCanceledException)
         {
@@ -442,8 +443,7 @@ internal sealed class WindowsProjFsWorkspace : IDisposable
         _started = true;
         StartWatcher();
         PrepareDeniedPlaceholders();
-        BackgroundIndex = Task.Factory.StartNew(BuildBackgroundIndex, CancellationToken.None,
-            TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        BackgroundIndex = BuildBackgroundIndexAsync();
     }
 
     private void PrepareDeniedPlaceholders()

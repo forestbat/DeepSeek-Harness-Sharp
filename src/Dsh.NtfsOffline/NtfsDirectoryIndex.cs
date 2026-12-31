@@ -8,6 +8,9 @@ public readonly record struct DirectoryIndexEntry(
     public long SecurityId { get; init; }
 }
 
+public readonly record struct IndexedDirectory(
+    string RelativePath, IReadOnlyList<DirectoryIndexEntry> Entries);
+
 public readonly record struct FileIdentity(ulong Low, ulong High)
 {
     public bool IsEmpty => Low == 0 && High == 0;
@@ -129,6 +132,17 @@ public sealed class NtfsDirectoryIndex : IDirectoryIndex
                 checked((long)rootRecord), entryCount);
         return new NtfsDirectoryIndex(directories, rootRecord, entryCount);
     }
+
+    public static IAsyncEnumerable<IndexedDirectory> StreamAsync(string rootPath,
+        CancellationToken cancellationToken = default)
+        => DirectoryIndexStreaming.Run((directoryReady, token) => Build(rootPath, directoryReady, token),
+            cancellationToken);
+
+    internal static IAsyncEnumerable<IndexedDirectory> StreamPlannerAsync(string rootPath,
+        CancellationToken cancellationToken = default)
+        => DirectoryIndexStreaming.Run((directoryReady, token) =>
+                TryLoadCache(rootPath, directoryReady, token) ?? BuildScoped(rootPath, directoryReady, token),
+            cancellationToken);
 
     internal static NtfsDirectoryIndex? TryLoadCache(string rootPath,
         Action<string, IReadOnlyList<DirectoryIndexEntry>>? directoryReady = null,

@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Threading.Channels;
 using Dsh.NtfsOffline;
 using Dsh.Runtime;
 using Microsoft.Win32.SafeHandles;
@@ -22,8 +23,14 @@ internal sealed record WindowsAclBatchResult(string RootPath, FileIdentity RootF
 [SupportedOSPlatform("windows")]
 internal static class WindowsAclBatchPlanner
 {
+    private readonly record struct AclTarget(FileIdentity FileId, bool IsDirectory, string Relative);
+
     public static WindowsAclBatchResult ApplyDirectory(string rootPath, SecurityIdentifier sid, int accessMask,
         bool lowIntegrityLabel, CancellationToken cancellationToken)
+        => ApplyDirectoryAsync(rootPath, sid, accessMask, lowIntegrityLabel, cancellationToken).GetAwaiter().GetResult();
+
+    private static async Task<WindowsAclBatchResult> ApplyDirectoryAsync(string rootPath, SecurityIdentifier sid,
+        int accessMask, bool lowIntegrityLabel, CancellationToken cancellationToken)
     {
         rootPath = Path.GetFullPath(rootPath);
         if (!Directory.Exists(rootPath))
@@ -34,43 +41,36 @@ internal static class WindowsAclBatchPlanner
         var isRefs = string.Equals(format, "ReFS", StringComparison.OrdinalIgnoreCase);
         if (!isRefs && !string.Equals(format, "NTFS", StringComparison.OrdinalIgnoreCase))
             throw new NotSupportedException($"online batch ACL planning is not supported on {format}.");
-        IDirectoryIndex index = isRefs
-            ? RefsDirectoryIndex.Build(rootPath, cancellationToken: cancellationToken)
-            : NtfsDirectoryIndex.TryLoadCache(rootPath, cancellationToken: cancellationToken)
-                ?? NtfsDirectoryIndex.BuildScoped(rootPath, cancellationToken: cancellationToken);
-        var rootFileId = isRefs
-            ? FileIdentity.FromRefs(checked((ulong)((RefsDirectoryIndex)index).RootOid))
-            : FileIdentity.FromNtfs(AclTemplate.GetFileId(rootPath));
-        var targets = new List<(FileIdentity FileId, bool IsDirectory, string Relative)>
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        IAsyncEnumerable<IndexedDirectory> directories;
+        Task<IDirectoryIndex>? indexCompletion = null;
+        FileIdentity? knownRootFileId = null;
+        if (isRefs)
+            (directories, indexCompletion) = RefsDirectoryIndex.StreamWithResultAsync(rootPath, operation.Token);
+        else
         {
-            (rootFileId, true, "."),
-        };
-        var seen = new HashSet<FileIdentity> { rootFileId };
-        foreach (var (relative, entries) in index.Directories)
-        {
-            foreach (var entry in entries)
-            {
-                if (entry.FileId.IsEmpty)
-                    continue;
-                if ((entry.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0)
-                    continue;
-                if (!seen.Add(entry.FileId))
-                    continue;
-                var path = relative == "." ? entry.Name : relative + "\\" + entry.Name;
-                targets.Add((entry.FileId, entry.IsDirectory, path));
-            }
+            directories = NtfsDirectoryIndex.StreamPlannerAsync(rootPath, operation.Token);
+            knownRootFileId = FileIdentity.FromNtfs(AclTemplate.GetFileId(rootPath));
         }
         using var hint = OpenVolumeHint(rootPath);
         var changes = new ConcurrentBag<WindowsAclBatchChange>();
-        try
+        var channel = Channel.CreateUnbounded<IReadOnlyList<AclTarget>>(new UnboundedChannelOptions
         {
-            Parallel.ForEach(targets, new ParallelOptions
+            SingleReader = false,
+            SingleWriter = true,
+        });
+        var seen = new HashSet<FileIdentity>();
+        var producer = ProduceTargetsAsync(directories, isRefs, knownRootFileId, indexCompletion, seen,
+            channel.Writer, operation.Token);
+        var consumer = Parallel.ForEachAsync(channel.Reader.ReadAllAsync(operation.Token), new ParallelOptions
+        {
+            CancellationToken = operation.Token,
+            MaxDegreeOfParallelism = Environment.ProcessorCount,
+        }, (batch, token) =>
+        {
+            foreach (var target in batch)
             {
-                CancellationToken = cancellationToken,
-                MaxDegreeOfParallelism = Environment.ProcessorCount,
-            }, target =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
+                token.ThrowIfCancellationRequested();
                 try
                 {
                     using var handle = OpenById(hint, target.FileId, target.IsDirectory, isRefs);
@@ -84,13 +84,30 @@ internal static class WindowsAclBatchPlanner
                         $"{target.Relative} dir={target.IsDirectory} id=0x{target.FileId.High:x}:0x{target.FileId.Low:x}: {error.Message}",
                         error);
                 }
-            });
+            }
+            return ValueTask.CompletedTask;
+        });
+        using var cancelOnConsumerFailure = consumer.ContinueWith(static (task, state) =>
+        {
+            if (task.IsFaulted || task.IsCanceled)
+                ((CancellationTokenSource)state!).Cancel();
+        }, operation, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        try
+        {
+            await Task.WhenAll(producer, consumer).ConfigureAwait(false);
         }
         catch
         {
+            operation.Cancel();
+            try { await Task.WhenAll(producer, consumer).ConfigureAwait(false); }
+            catch (Exception)
+            {
+            }
             RestoreChanges(rootPath, changes.ToArray(), isRefs);
             throw;
         }
+        var rootFileId = knownRootFileId
+            ?? FileIdentity.FromRefs(checked((ulong)((RefsDirectoryIndex)await indexCompletion!.ConfigureAwait(false)).RootOid));
         byte[]? oldRootLabel = null;
         if (lowIntegrityLabel)
         {
@@ -108,6 +125,49 @@ internal static class WindowsAclBatchPlanner
             changes.OrderBy(change => change.RelativePath, StringComparer.OrdinalIgnoreCase).ToArray(), oldRootLabel,
             lowIntegrityLabel);
         return result;
+    }
+
+    private static async Task ProduceTargetsAsync(IAsyncEnumerable<IndexedDirectory> directories, bool isRefs,
+        FileIdentity? knownRootFileId, Task<IDirectoryIndex>? indexCompletion, HashSet<FileIdentity> seen,
+        ChannelWriter<IReadOnlyList<AclTarget>> writer, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (knownRootFileId is { } root)
+            {
+                seen.Add(root);
+                await writer.WriteAsync([new AclTarget(root, true, ".")], cancellationToken).ConfigureAwait(false);
+            }
+            await foreach (var directory in directories.WithCancellation(cancellationToken).ConfigureAwait(false))
+            {
+                List<AclTarget>? batch = null;
+                foreach (var entry in directory.Entries)
+                {
+                    if (entry.FileId.IsEmpty || (entry.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0)
+                        continue;
+                    if (!seen.Add(entry.FileId))
+                        continue;
+                    var path = directory.RelativePath == "." ? entry.Name
+                        : directory.RelativePath + "\\" + entry.Name;
+                    (batch ??= []).Add(new AclTarget(entry.FileId, entry.IsDirectory, path));
+                }
+                if (batch is not null)
+                    await writer.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
+            }
+            if (isRefs)
+            {
+                var index = await indexCompletion!.ConfigureAwait(false);
+                var refsRoot = FileIdentity.FromRefs(checked((ulong)((RefsDirectoryIndex)index).RootOid));
+                if (seen.Add(refsRoot))
+                    await writer.WriteAsync([new AclTarget(refsRoot, true, ".")], cancellationToken).ConfigureAwait(false);
+            }
+            writer.TryComplete();
+        }
+        catch (Exception error)
+        {
+            writer.TryComplete(error);
+            throw;
+        }
     }
 
     public static void Restore(WindowsAclBatchResult result)

@@ -199,6 +199,16 @@ public sealed class RefsDirectoryIndex : IDirectoryIndex
         return result;
     }
 
+    public static IAsyncEnumerable<IndexedDirectory> StreamAsync(string rootPath,
+        CancellationToken cancellationToken = default)
+        => DirectoryIndexStreaming.Run((directoryReady, token) => Build(rootPath, directoryReady, token),
+            cancellationToken);
+
+    internal static (IAsyncEnumerable<IndexedDirectory> Directories, Task<IDirectoryIndex> Completion) StreamWithResultAsync(
+        string rootPath, CancellationToken cancellationToken = default)
+        => DirectoryIndexStreaming.RunWithResult((directoryReady, token) => Build(rootPath, directoryReady, token),
+            cancellationToken);
+
     private static unsafe void ParseLeafPage(long oid, RefsPage page, string relative, List<DirectoryIndexEntry> entries,
         List<(List<DirectoryIndexEntry> Entries, int Index, long ChildOid)> pendingSecurity,
         List<(long Oid, string Relative)> next, ref long securityId, ref int entryCount)
