@@ -267,6 +267,43 @@ public sealed class ChatWindowPaneTests : IDisposable
     }
 
     [Fact]
+    public async Task CtrlX_H_Splits_TopBottom_And_CtrlX_V_Splits_LeftRight()
+    {
+        var layout = LayoutEngine.Calculate(120, 40);
+        using (var chat = await CreateChatWithOneAgent())
+        {
+            _ = DrawFrameReturningGrid(chat, layout);
+            PressCtrl(chat, ConsoleKey.X);
+            Press(chat, ConsoleKey.H);
+            for (var attempt = 0; attempt < 500 && chat.PaneCount < 2; attempt++)
+            {
+                chat.DrainUi();
+                await Task.Delay(5, TestContext.Current.CancellationToken);
+            }
+
+            Assert.Equal(2, chat.PaneCount);
+            Assert.True(HasHorizontalPaneDivider(DrawFrameReturningGrid(chat, layout), layout), "Ctrl+X H 应产生上下分屏");
+        }
+
+        using (var chat = await CreateChatWithOneAgent())
+        {
+            _ = DrawFrameReturningGrid(chat, layout);
+            PressCtrl(chat, ConsoleKey.X);
+            Press(chat, ConsoleKey.V);
+            for (var attempt = 0; attempt < 500 && chat.PaneCount < 2; attempt++)
+            {
+                chat.DrainUi();
+                await Task.Delay(5, TestContext.Current.CancellationToken);
+            }
+
+            Assert.Equal(2, chat.PaneCount);
+            var grid = DrawFrameReturningGrid(chat, layout);
+            Assert.False(HasHorizontalPaneDivider(grid, layout), "Ctrl+X V 应产生左右分屏, 正文区不放横分隔线");
+            Assert.Contains(Enumerable.Range(1, layout.Main.Width - 1), x => grid[x, 0].Character == '│');
+        }
+    }
+
+    [Fact]
     public async Task CtrlX_Comma_Period_Cycles_Sessions_In_Same_Pty()
     {
         var (chat, _, _, _, _) = await CreateChatWithTwoAgents();
@@ -402,7 +439,7 @@ public sealed class ChatWindowPaneTests : IDisposable
         }
 
         Assert.True(chat.InPtyLayer);
-        Assert.False(chat.DetachRequested);
+        Assert.False(chat.ExitRequested);
         // 别人的 pty 也不订阅镜像(它是 DSH, 不是 shell): 这一层的内容由 DSH 托的终端提供。
         Assert.Null(access.Entered);
         // 横幅把该 pty 的会话列表画出来(两个会话)。
@@ -467,7 +504,7 @@ public sealed class ChatWindowPaneTests : IDisposable
         }
 
         // 关键: 不是 detach, 而是整屏换到"这一层"(内容由 DSH 托的本地 shell 提供), 且不与会话并排。
-        Assert.False(chat.DetachRequested);
+        Assert.False(chat.ExitRequested);
         Assert.Null(access.Entered);
         Assert.True(chat.InPtyLayer);
         Assert.Equal(3, chat.PaneCount);
@@ -521,7 +558,7 @@ public sealed class ChatWindowPaneTests : IDisposable
             await Task.Delay(5, TestContext.Current.CancellationToken);
         }
 
-        Assert.False(chat.DetachRequested);
+        Assert.False(chat.ExitRequested);
         Assert.True(chat.InPtyLayer);
         Assert.Contains("[pty pty-broken] 层", DrawFrame(chat));
 
@@ -878,6 +915,21 @@ public sealed class ChatWindowPaneTests : IDisposable
         chat.AddPane(second, SplitOrientation.Vertical);
         return (chat, ctx, agents, first, second);
     }
+
+    private async Task<ChatWindow> CreateChatWithOneAgent()
+    {
+        var ctx = new Context();
+        _ = new SessionStore(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        CommandsService.Register(ctx);
+        var first = await CreateAgent(agents);
+        return new ChatWindow(ctx, first, HarnessHome.Resolve(_homeDir));
+    }
+
+    private static bool HasHorizontalPaneDivider(CellGrid grid, UiLayout layout)
+        => Enumerable.Range(0, layout.Main.Height).Any(y =>
+            Enumerable.Range(0, layout.Main.Width).All(x => grid[x, y].Character == '─'));
 
     /** settings.yaml 的 tui 配色参数要真的生效(settings → TuiTheme → 渲染): 写 highlightColor/arrowColor 后标题与箭头用它。 */
     [Fact]

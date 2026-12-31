@@ -15,11 +15,13 @@ public static class SubagentControlTools
     public const string ListAgentsToolName = "list_agents";
 
     private const string SendMessageDescription =
-        "Send a message to a live direct child subagent; the target treats it as a user message injected at the "
-        + "next step boundary. Also usable toward the direct parent of this session while running as a subagent.";
+        "Send a message to a direct child subagent; a running target treats it as a user message injected at the "
+        + "next step boundary, and a stopped target is resumed from its saved session to handle it. "
+        + "Also usable toward the direct parent of this session while running as a subagent.";
 
     private const string InterruptDescription =
-        "Interrupt a live direct child subagent (cancels its current work). Unknown or already-finished ids are accepted as a no-op.";
+        "Interrupt a live direct child subagent (cancels its current work). The child stays resumable with send_message. "
+        + "Unknown or already-finished ids are accepted as a no-op.";
 
     private const string ListAgentsDescription =
         "List the durable subagent identity of every session-backed subagent of this session (continuable and one-shot). "

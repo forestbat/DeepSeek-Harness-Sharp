@@ -15,11 +15,28 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
     private readonly Dictionary<string, ISubagentProvider> _providers = [];
     private readonly List<string> _providerNames = [];
     private readonly Dictionary<SessionId, ISubagentRun> _liveRuns = [];
+    private readonly HashSet<SessionId> _closedChildren = [];
+    private readonly Dictionary<SessionId, ChildRecord> _children = [];
+    private readonly Dictionary<SessionId, ChildLane> _childGates = [];
     private readonly HashSet<ScopeKey> _childScopes = [];
     private readonly Lock _sync = new();
 
     public SubagentRuntime(Context ctx) : base(ctx, ServiceName)
     {
+        ctx.On<SessionDisposedNotification>(notification =>
+        {
+            lock (_sync)
+            {
+                _children.Remove(notification.Session.Id);
+                foreach (var childId in _children
+                             .Where(pair => pair.Value.ParentId == notification.Session.Id)
+                             .Select(pair => pair.Key)
+                             .ToList())
+                {
+                    _children.Remove(childId);
+                }
+            }
+        });
         ctx.Get<SystemPrompt>(SystemPrompt.ServiceName, false)?.Context(new PromptContext(
             DelegationContextName,
             context => context.Scope is { } scope && IsChildScope(scope)
@@ -94,47 +111,14 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         return true;
     }
 
-    private async Task<bool> InjectChildAsync(SessionId parentId, SessionId childId, IReadOnlyList<ContentBlock> content)
-    {
-        var (run, child) = ResolveLiveChildTarget(parentId, childId);
-        var unwrapped = run is ObservedRun observed ? observed.Inner : run;
-        if (unwrapped is RemoteSubagentRun remote && remote.ParentId == parentId)
-        {
-            if (remote.Result.IsCompleted)
-                return false;
-            try
-            {
-                return await remote.SendSteerAsync(PlainText(content)).ConfigureAwait(false);
-            }
-            catch (Exception error) when (error is not NotSupportedException and not OperationCanceledException)
-            {
-                throw new SubagentException(
-                    $"child subagent \"{childId.Value}\" failed before receiving message: {error.Message}",
-                    SubagentErrorCodes.ContinuationUnavailable);
-            }
-        }
-        return InjectLocalChild(parentId, childId, run, child, content);
-    }
-
-    private (ISubagentRun? Run, IAgent? Child) ResolveLiveChildTarget(SessionId parentId, SessionId childId)
-    {
-        lock (_sync)
-        {
-            var run = _liveRuns.GetValueOrDefault(childId);
-            return (run, run?.LocalAgent);
-        }
-    }
-
     private bool InjectLocalChild(
         SessionId parentId,
         SessionId childId,
-        ISubagentRun? run,
+        ISubagentRun run,
         IAgent? child,
         IReadOnlyList<ContentBlock> content)
     {
         if (child is null || child.Session.Header.ParentSession != parentId)
-            return false;
-        if (run!.Result.IsCompleted)
             return false;
         // 换挡规则：注入是写操作，无头子代先升档（入 SessionStore，从此持久化与 UI 可见）；中断不算写操作，不升档。
         AttachChild(parentId, childId);
@@ -155,13 +139,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         {
             if (string.IsNullOrWhiteSpace(childId))
                 throw new SubagentException("send_message with target \"child\" requires childId", SubagentErrorCodes.NoProvider);
-            if (!await InjectChildAsync(sender.Id, SessionId.Create(childId), content).ConfigureAwait(false))
-            {
-                throw new SubagentException(
-                    $"child subagent \"{childId}\" is not live (already finished or unknown)",
-                    SubagentErrorCodes.ContinuationUnavailable);
-            }
-            return true;
+            return await SendToChildAsync(sender, SessionId.Create(childId), content, cancellationToken).ConfigureAwait(false);
         }
 
         if (string.Equals(target, "parent", StringComparison.Ordinal))
@@ -170,6 +148,268 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         throw new SubagentException(
             $"send_message supports only \"child\" or \"parent\" targets (got \"{target}\"; use agent_message for persistent agents)",
             SubagentErrorCodes.NoProvider);
+    }
+
+    /**
+     * 给直系子代理投递消息：存活就直接注入，已停止/已结束就用它的会话续跑。
+     * 整个判断与投递按子 id 串行化，避免续跑唤醒与结算处置撞在一起。
+     */
+    private async Task<bool> SendToChildAsync(
+        IAgent sender,
+        SessionId childId,
+        IReadOnlyList<ContentBlock> content,
+        CancellationToken cancellationToken)
+    {
+        using var gate = await EnterChildGateAsync(childId, cancellationToken).ConfigureAwait(false);
+        ISubagentRun? run;
+        lock (_sync)
+            run = _liveRuns.GetValueOrDefault(childId);
+        if (run is not null && (IsClosed(childId) || run.Result.IsCompleted))
+        {
+            await run.DisposeAsync().ConfigureAwait(false);
+            Untrack(childId);
+            run = null;
+        }
+        if (run is not null)
+        {
+            if (!await InjectIntoLiveRunAsync(sender.Id, childId, run, content).ConfigureAwait(false))
+            {
+                throw new SubagentException(
+                    $"child subagent \"{childId.Value}\" is not live (already finished or unknown)",
+                    SubagentErrorCodes.ContinuationUnavailable);
+            }
+            return true;
+        }
+        return await ResumeStoppedChildAsync(sender, childId, content, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<bool> InjectIntoLiveRunAsync(
+        SessionId parentId,
+        SessionId childId,
+        ISubagentRun run,
+        IReadOnlyList<ContentBlock> content)
+    {
+        var unwrapped = run is ObservedRun observed ? observed.Inner : run;
+        if (unwrapped is RemoteSubagentRun remote && remote.ParentId == parentId)
+        {
+            if (remote.Result.IsCompleted)
+                return false;
+            try
+            {
+                return await remote.SendSteerAsync(PlainText(content)).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is not NotSupportedException and not OperationCanceledException)
+            {
+                throw new SubagentException(
+                    $"child subagent \"{childId.Value}\" failed before receiving message: {error.Message}",
+                    SubagentErrorCodes.ContinuationUnavailable);
+            }
+        }
+        return InjectLocalChild(parentId, childId, run, run.LocalAgent, content);
+    }
+
+    private async Task<bool> ResumeStoppedChildAsync(
+        IAgent parent,
+        SessionId childId,
+        IReadOnlyList<ContentBlock> content,
+        CancellationToken cancellationToken)
+    {
+        var target = await ResolveStoppedChildAsync(parent.Id, childId, cancellationToken).ConfigureAwait(false);
+        if (target is not { } resolved)
+        {
+            throw new SubagentException(
+                $"child subagent \"{childId.Value}\" is not live (already finished or unknown)",
+                SubagentErrorCodes.ContinuationUnavailable);
+        }
+        var (session, descriptor) = resolved;
+        var run = InProcessDriver.Resume(
+            parent,
+            session,
+            descriptor,
+            CompositionOf(descriptor),
+            ResumedAgentOptions(parent, session, descriptor),
+            child => ConfirmResumedQuietAsync(childId, child));
+        var observed = ObserveRun(descriptor.Provider, parent, run, descriptor);
+        try
+        {
+            run.ResumeWith(MessageFactory.CreateUserMessage(content));
+        }
+        catch
+        {
+            await observed.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+        _ = CompleteResumedRunAsync(observed);
+        return true;
+    }
+
+    private async Task<(Session Session, SubagentDescriptorPayload Descriptor)?> ResolveStoppedChildAsync(
+        SessionId parentId,
+        SessionId childId,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ChildRecord? record;
+        lock (_sync)
+            _children.TryGetValue(childId, out record);
+        if (record is not null && record.ParentId != parentId)
+            return null;
+        var detached = record?.Detached;
+        var sessions = Ctx.Get<SessionStore>(SessionStore.ServiceName, false);
+        var session = sessions?.Get(childId) ?? detached;
+        if (session is null)
+            session = await RestorePersistedChildAsync(parentId, childId, cancellationToken).ConfigureAwait(false);
+        if (session is null || session.Header.ParentSession != parentId || !session.Header.IsSubagent)
+            return null;
+        if (sessions is not null && detached is not null && ReferenceEquals(session, detached))
+            _ = sessions.TryEnter(session);
+        var descriptor = record?.Descriptor
+                         ?? SubagentDescriptorPayload.IdentityOf(session)
+                         ?? DescriptorFromHeader(session.Header);
+        lock (_sync)
+        {
+            _children[childId] = new ChildRecord
+            {
+                ParentId = parentId,
+                Descriptor = descriptor,
+                Detached = sessions?.Get(childId) is null ? detached : null,
+            };
+        }
+        return (session, descriptor);
+    }
+
+    private async Task<Session?> RestorePersistedChildAsync(
+        SessionId parentId,
+        SessionId childId,
+        CancellationToken cancellationToken)
+    {
+        var persistence = Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
+        if (persistence is null)
+            return null;
+        try
+        {
+            if (persistence.Stat(childId) is not { } stat
+                || stat.Header.ParentSession != parentId
+                || !stat.Header.IsSubagent)
+            {
+                return null;
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            using var handle = persistence.Open(childId, SessionAccess.Read);
+            var session = SessionRestore.Restore(childId, persistence, handle);
+            var sessions = Ctx.Get<SessionStore>(SessionStore.ServiceName, false);
+            if (sessions is not null)
+                sessions.Enter(session);
+            return session;
+        }
+        catch (Exception error)
+        {
+            Ctx.LoggerFor("subagent").Info($"subagent resume: cannot restore {childId.Value}: {error.Message}");
+            return null;
+        }
+    }
+
+    private async Task<bool> ConfirmResumedQuietAsync(SessionId childId, IAgent child)
+    {
+        using var gate = await EnterChildGateAsync(childId, CancellationToken.None).ConfigureAwait(false);
+        if (child.Status == AgentStatus.Running || child is AgentLoopAgent { Inbox.HasPending: true })
+            return false;
+        lock (_sync)
+            _closedChildren.Add(childId);
+        return true;
+    }
+
+    private async Task CompleteResumedRunAsync(ISubagentRun observed)
+    {
+        try
+        {
+            await observed.Result.ConfigureAwait(false);
+        }
+        catch
+        {
+            // 失败已经由 subagent/end 通知报告；这里只负责把这次激活释放干净。
+        }
+        try
+        {
+            using var gate = await EnterChildGateAsync(observed.Id, CancellationToken.None).ConfigureAwait(false);
+            await observed.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            Ctx.LoggerFor("subagent").Warn($"resumed subagent \"{observed.Id.Value}\" could not be released: {error.Message}");
+        }
+    }
+
+    private static ChildComposition CompositionOf(SubagentDescriptorPayload descriptor)
+    {
+        var filter = descriptor.ToolFilterAllow is not null || descriptor.ToolFilterDeny is not null
+            ? new ToolRestriction(descriptor.ToolFilterAllow, descriptor.ToolFilterDeny)
+            : null;
+        return new ChildComposition(descriptor.Persona, filter, OutputSchema: null);
+    }
+
+    private static AgentOptions ResumedAgentOptions(
+        IAgent parent,
+        Session session,
+        SubagentDescriptorPayload descriptor)
+    {
+        var fallback = ChildCompositionSupport.ParentAgentOptionsForDelegation(parent);
+        var persisted = session.RequestHeader()?.Config;
+        return new AgentOptions(
+            descriptor.AgentProvider ?? persisted?.Provider ?? fallback.Provider,
+            descriptor.AgentModel ?? persisted?.Model ?? fallback.Model,
+            descriptor.AgentReasoningEffort is { Length: > 0 } effort
+                ? ReasoningEffortId.Create(effort)
+                : persisted?.ReasoningEffort ?? fallback.ReasoningEffort,
+            persisted?.MaxTokens ?? fallback.MaxTokens);
+    }
+
+    private static SubagentDescriptorPayload DescriptorFromHeader(SessionHeader header)
+        => new(
+            SubagentDescriptorPayload.CurrentVersion,
+            header.SubagentMode ?? SubagentDescriptorPayload.OneShotMode,
+            header.SubagentProvider ?? "",
+            header.SubagentLabel);
+
+    private async Task<IDisposable> EnterChildGateAsync(SessionId childId, CancellationToken cancellationToken)
+    {
+        ChildLane lane;
+        lock (_sync)
+        {
+            if (!_childGates.TryGetValue(childId, out lane!))
+                _childGates[childId] = lane = new ChildLane();
+            lane.Users++;
+        }
+        try
+        {
+            await lane.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            lock (_sync)
+            {
+                if (--lane.Users == 0)
+                    _childGates.Remove(childId);
+            }
+            throw;
+        }
+        return new GateRelease(this, childId, lane);
+    }
+
+    private void ExitChildGate(SessionId childId, ChildLane lane)
+    {
+        lane.Gate.Release();
+        lock (_sync)
+        {
+            if (--lane.Users == 0)
+                _childGates.Remove(childId);
+        }
+    }
+
+    private bool IsClosed(SessionId childId)
+    {
+        lock (_sync)
+            return _closedChildren.Contains(childId);
     }
 
     /** 升档：把纯内存的无头子会话接入 SessionStore（Announce 触发持久化全量回填）。已在店内的子代为 no-op。 */
@@ -191,9 +431,19 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         DelegationDepth.AssertSubagentMaxDepth(request.MaxDepth);
         if (request.OutputSchema is { } schema)
             AssertObjectSchema(schema);
+        var childOptions = ChildCompositionSupport.ResolveChildAgentOptions(request.Parent, request.AgentOptions);
+        var descriptor = SubagentDescriptorPayload.OneShot(
+            name,
+            request.Label,
+            agentProvider: childOptions.Provider,
+            agentModel: childOptions.Model,
+            agentReasoningEffort: childOptions.ReasoningEffort?.Value,
+            persona: request.Persona,
+            toolFilterAllow: request.ToolFilter?.Allow?.ToArray(),
+            toolFilterDeny: request.ToolFilter?.Deny?.ToArray());
         var resolved = new ResolvedSubagentStartRequest(
-            request, SubagentDescriptorPayload.OneShot(name, request.Label));
-        return ObserveRun(name, request.Parent, await provider.StartAsync(resolved).ConfigureAwait(false));
+            request, descriptor);
+        return ObserveRun(name, request.Parent, await provider.StartAsync(resolved).ConfigureAwait(false), descriptor);
     }
 
     public Task<ISubagentRun> StartAsync(
@@ -358,8 +608,21 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         }
     }
 
-    private ISubagentRun ObserveRun(string providerName, IAgent parent, ISubagentRun run)
+    private ISubagentRun ObserveRun(
+        string providerName,
+        IAgent parent,
+        ISubagentRun run,
+        SubagentDescriptorPayload? descriptor = null)
     {
+        if (descriptor is not null)
+        {
+            lock (_sync)
+            {
+                _children[run.Id] = _children.TryGetValue(run.Id, out var existing)
+                    ? new ChildRecord { ParentId = existing.ParentId, Descriptor = descriptor, Detached = existing.Detached }
+                    : new ChildRecord { ParentId = parent.Id, Descriptor = descriptor };
+            }
+        }
         var info = new SubagentRunInfo(Guid.NewGuid().ToString(), providerName, run.Id, run.LocalAgent is not null);
         var observed = new ObservedRun(run, this, parent.Id);
         Track(run.Id, observed);
@@ -402,13 +665,30 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
     private void Track(SessionId id, ISubagentRun run)
     {
         lock (_sync)
+        {
             _liveRuns[id] = run;
+            _closedChildren.Remove(id);
+        }
     }
 
     private void Untrack(SessionId id)
     {
         lock (_sync)
+        {
             _liveRuns.Remove(id);
+            _closedChildren.Remove(id);
+        }
+    }
+
+    private void RetainDetachedSession(SessionId childId, Session session)
+    {
+        var sessions = Ctx.Get<SessionStore>(SessionStore.ServiceName, false);
+        lock (_sync)
+        {
+            if (!_children.TryGetValue(childId, out var record))
+                return;
+            record.Detached = sessions?.Get(session.Id) is null ? session : null;
+        }
     }
 
     // 驱动器在子 agent 构造后、首个 prompt 装配前调用；子 agent 存续期间 scope 一直属于子会话，run 处置时移除。
@@ -519,30 +799,78 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         }
     }
 
-    private sealed class ObservedRun(ISubagentRun inner, SubagentRuntime owner, SessionId parentId) : ISubagentRun
+    private sealed class ChildRecord
     {
-        internal ISubagentRun Inner => inner;
+        public required SessionId ParentId { get; init; }
+        public required SubagentDescriptorPayload Descriptor { get; set; }
+        public Session? Detached { get; set; }
+    }
 
-        public SessionId Id => inner.Id;
+    private sealed class ChildLane
+    {
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+        public int Users { get; set; }
+    }
 
-        public IAgent? LocalAgent => inner.LocalAgent;
+    private sealed class GateRelease(SubagentRuntime owner, SessionId childId, ChildLane lane) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+                owner.ExitChildGate(childId, lane);
+        }
+    }
+
+    private sealed class ObservedRun : ISubagentRun
+    {
+        private readonly ISubagentRun _inner;
+        private readonly SubagentRuntime _owner;
+        private readonly SessionId _parentId;
+        private readonly Lock _disposeGate = new();
+        private Task? _disposal;
+
+        public ObservedRun(ISubagentRun inner, SubagentRuntime owner, SessionId parentId)
+        {
+            _inner = inner;
+            _owner = owner;
+            _parentId = parentId;
+            Result = inner.Result;
+        }
+
+        internal ISubagentRun Inner => _inner;
+
+        public SessionId Id => _inner.Id;
+
+        public IAgent? LocalAgent => _inner.LocalAgent;
 
         /** Completes after the run's end notification has been emitted (set by ObserveRun). */
-        public Task<SubagentResult> Result { get; set; } = inner.Result;
+        public Task<SubagentResult> Result { get; set; }
 
-        public async Task DisposeAsync()
+        public Task DisposeAsync()
         {
+            lock (_disposeGate)
+                return _disposal ??= DisposeCoreAsync();
+        }
+
+        private async Task DisposeCoreAsync()
+        {
+            var agent = _inner.LocalAgent as AgentLoopAgent;
             try
             {
-                await inner.DisposeAsync().ConfigureAwait(false);
+                await _inner.DisposeAsync().ConfigureAwait(false);
             }
             finally
             {
-                owner.Untrack(inner.Id);
-                if (inner.LocalAgent is { } agent)
-                    owner.ForgetChildScope(agent.ScopeKey);
+                _owner.Untrack(_inner.Id);
+                if (agent is not null)
+                {
+                    _owner.ForgetChildScope(agent.ScopeKey);
+                    _owner.RetainDetachedSession(_inner.Id, agent.Session);
+                }
                 // 收尾也要广播: 不推的话界面上的绿点要等到下一次轮询才会灭。
-                owner.Ctx.Events.Emit(new SubagentTreeChangedNotification(parentId, inner.Id, Live: false));
+                _owner.Ctx.Events.Emit(new SubagentTreeChangedNotification(_parentId, _inner.Id, Live: false));
             }
         }
     }

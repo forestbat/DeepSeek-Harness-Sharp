@@ -259,7 +259,7 @@ public sealed class Session
             {
                 return null;
             }
-            var (nodes, foldedThrough, generation) = _surfaceManager.TakeFoldSnapshot();
+            var (nodes, foldedThrough, generation, offloadedImages) = _surfaceManager.TakeFoldSnapshot();
             var folded = foldedThrough + 1;
             if (folded <= 0 || folded < total)
                 return null;
@@ -272,7 +272,8 @@ public sealed class Session
                 Volatile.Read(ref _headerFold),
                 Volatile.Read(ref _contextFold),
                 canSaveToolHistory ? _toolHistoryFold.Snapshot() : null,
-                canSaveToolHistory ? _toolHistoryFold.LastEventSeq : null)
+                canSaveToolHistory ? _toolHistoryFold.LastEventSeq : null,
+                offloadedImages)
             {
                 MetaCache = new(_metaCache),
             };
@@ -589,12 +590,22 @@ public sealed class Session
         var sources = source.SourceEventSeqs is { } raw
             ? raw.Select(seq => seq >= firstUnsaved ? seq + delta : seq).ToList()
             : null;
+        var data = source.Data is ImageOffloadPayload offload
+            ? offload with
+            {
+                Targets =
+                [
+                    .. offload.Targets.Select(target =>
+                        target.Seq >= firstUnsaved ? target with { Seq = target.Seq + delta } : target),
+                ],
+            }
+            : source.Data;
         return new SessionEvent
         {
             Type = source.Type,
             Seq = source.Seq + delta,
             Time = source.Time,
-            Data = source.Data,
+            Data = data,
             Ignorable = source.Ignorable,
             SurfaceOp = source.SurfaceOp,
             SourceEventSeqs = sources,
@@ -828,6 +839,9 @@ public sealed class Session
         return (collected, false);
     }
 
+    public Message? DeriveEventMessage(SessionEvent sessionEvent)
+        => Surface.DeriveEventMessage(sessionEvent, _surfaceManager.OffloadedIndexesFor(sessionEvent.Seq));
+
     public IReadOnlyList<Message> DeriveMessages()
     {
         var nodes = _surfaceManager.Nodes;
@@ -844,7 +858,7 @@ public sealed class Session
             // 节点落在前缀里且取不回来(缺页)时跳过这一条: 少一条消息比凭空造一条好。
             if (snapshot.EventAt(nodes[index]) is not { } sessionEvent)
                 continue;
-            var message = Surface.DeriveEventMessage(sessionEvent);
+            var message = DeriveEventMessage(sessionEvent);
             if (message is not null)
                 _derived.Add(message);
         }

@@ -68,24 +68,22 @@ public static class LspMcpServer
         string host,
         int port,
         string workingDirectory,
-        LspLimits? limits = null)
+        LspLimits? limits = null,
+        Logger? logger = null)
     {
         var surface = new LspToolSurface(providers, limits);
-        var listener = new HttpListener();
+        Endpoint endpoint;
         try
         {
-            listener.Prefixes.Add($"http://{Address(host, port)}{EndpointPath}/");
-            listener.Start();
+            endpoint = new Endpoint(surface, host, port, workingDirectory, logger);
         }
         catch
         {
-            listener.Close();
             surface.Dispose();
             throw;
         }
-
         surface.StartWarmup(workingDirectory);
-        return new Endpoint(listener, surface, workingDirectory);
+        return endpoint;
     }
 
     /** 工具清单与调用: 形状都在这里定, 与传输层无关。 */
@@ -159,25 +157,44 @@ public static class LspMcpServer
     private static string? StringOf(object? config, string key)
         => ValueOf(config, key) as string;
 
-    /** 一个监听中的端点: 收请求、喂给 MCP 的 streamable-http 传输、写回响应。 */
+    /**
+     * 一个监听中的端点: 收请求、喂给 MCP 的 streamable-http 传输、写回响应。
+     *
+     * 端口被旧进程暂占(启动竞态)或监听意外中断时自动重建监听, 端点不用等人重启。
+     */
     private sealed class Endpoint : IDisposable
     {
-        private readonly HttpListener _listener;
+        /** 绑定失败后每秒重试一次: 旧进程让出端口后一秒内即可接管, 长期冲突时也不会刷屏(不可用与恢复各记一条)。 */
+        private static readonly TimeSpan BindRetryInterval = TimeSpan.FromSeconds(1);
+
+        /** Windows http.sys 的端口占用与重复注册错误码: ERROR_SHARING_VIOLATION(32)、ERROR_ALREADY_EXISTS(183)。 */
+        private const int ErrorSharingViolation = 32;
+        private const int ErrorAlreadyExists = 183;
+
         private readonly LspToolSurface _surface;
+        private readonly string _host;
+        private readonly int _port;
+        private readonly Logger? _logger;
         private readonly StreamableHttpServerTransport _transport;
         private readonly McpServer _server;
         private readonly CancellationTokenSource _stop = new();
         private readonly Task _accepting;
         private readonly Task _running;
+        private volatile HttpListener? _listener;
+        private readonly Exception? _startupFailure;
 
-        public Endpoint(HttpListener listener, LspToolSurface surface, string workingDirectory)
+        public Endpoint(LspToolSurface surface, string host, int port, string workingDirectory, Logger? logger)
         {
-            _listener = listener;
             _surface = surface;
+            _host = host;
+            _port = port;
+            _logger = logger;
+            _listener = TryListen(out var failure);
+            _startupFailure = failure;
             _transport = new StreamableHttpServerTransport(NullLoggerFactory.Instance) { Stateless = true };
             _server = McpServer.Create(_transport, OptionsFor(surface, workingDirectory));
             _running = _server.RunAsync(_stop.Token);
-            _accepting = Task.Run(() => AcceptAsync(_stop.Token));
+            _accepting = Task.Run(() => SuperviseAsync(_stop.Token));
         }
 
         /** 停止监听并释放工具面; 收尾走后台, 免得在 UI 线程上同步等异步(task)造成退出卡死。 */
@@ -186,7 +203,7 @@ public static class LspMcpServer
             _stop.Cancel();
             try
             {
-                _listener.Close();
+                _listener?.Close();
             }
             catch (ObjectDisposedException)
             {
@@ -204,6 +221,100 @@ public static class LspMcpServer
             _surface.Dispose();
         }
 
+        /** 让端点一直有监听: 绑不上就隔一会再试, 接受循环停了就重建监听。 */
+        private async Task SuperviseAsync(CancellationToken stop)
+        {
+            var failure = _startupFailure;
+            var reported = false;
+            while (!stop.IsCancellationRequested)
+            {
+                var listener = _listener;
+                if (listener is null)
+                {
+                    if (!reported && failure is not null)
+                    {
+                        _logger?.Warn($"LSP MCP endpoint {LspMcpServer.Url(_host, _port)} is unavailable: {failure.Message}; retrying in the background");
+                        reported = true;
+                    }
+                    if (!await DelayAsync(BindRetryInterval, stop).ConfigureAwait(false))
+                        break;
+                    try
+                    {
+                        listener = TryListen(out failure);
+                    }
+                    catch (Exception error) when (error is HttpListenerException or System.Net.Sockets.SocketException)
+                    {
+                        failure = error;
+                        continue;
+                    }
+                    if (listener is null)
+                        continue;
+                    _listener = listener;
+                    reported = false;
+                    _logger?.Info($"LSP MCP endpoint {LspMcpServer.Url(_host, _port)} is listening");
+                }
+
+                await AcceptAsync(listener, stop).ConfigureAwait(false);
+                if (stop.IsCancellationRequested)
+                    break;
+                // 接受循环意外结束(监听被系统关闭等): 关掉旧监听后重建一份。
+                listener.Close();
+                _listener = null;
+                failure = new IOException("the listener stopped while the endpoint was still running");
+            }
+        }
+
+        /**
+         * 绑一次端口: 只有"端口被别的进程暂占"这类冲突返回 null 交给调用方重试,
+         * 其余绑定错误(前缀非法、权限不足)立刻抛出, 不把配置问题藏进无限重试。
+         */
+        private HttpListener? TryListen(out Exception? failure)
+        {
+            var listener = new HttpListener();
+            try
+            {
+                listener.Prefixes.Add($"http://{Address(_host, _port)}{EndpointPath}/");
+                listener.Start();
+                failure = null;
+                return listener;
+            }
+            catch (Exception error) when (error is HttpListenerException or System.Net.Sockets.SocketException)
+            {
+                listener.Close();
+                if (!IsRetryableBindFailure(error))
+                    throw;
+                failure = error;
+                return null;
+            }
+        }
+
+        private static bool IsRetryableBindFailure(Exception error)
+        {
+            for (var current = error; current is not null; current = current.InnerException)
+            {
+                switch (current)
+                {
+                    case HttpListenerException { ErrorCode: ErrorSharingViolation or ErrorAlreadyExists }:
+                    case System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.AddressAlreadyInUse }:
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private static async Task<bool> DelayAsync(TimeSpan delay, CancellationToken stop)
+        {
+            try
+            {
+                await Task.Delay(delay, stop).ConfigureAwait(false);
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+        }
+
         private static async Task IgnoreAsync(Task task)
         {
             try
@@ -215,14 +326,14 @@ public static class LspMcpServer
             }
         }
 
-        private async Task AcceptAsync(CancellationToken stop)
+        private async Task AcceptAsync(HttpListener listener, CancellationToken stop)
         {
             while (!stop.IsCancellationRequested)
             {
                 HttpListenerContext context;
                 try
                 {
-                    context = await _listener.GetContextAsync().ConfigureAwait(false);
+                    context = await listener.GetContextAsync().ConfigureAwait(false);
                 }
                 catch (Exception error) when (error is HttpListenerException or ObjectDisposedException or InvalidOperationException)
                 {

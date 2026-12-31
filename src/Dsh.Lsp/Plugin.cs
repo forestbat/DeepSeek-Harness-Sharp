@@ -23,21 +23,19 @@ public sealed class Plugin : IDshPlugin
         if (!LspMcpServer.EnabledOf(config))
             return capability;
 
+        // 端点跟着会话归属进程(宿主)常驻: UI 进程组合插件但不跑会话, 抢到端口后一关闭就把还在跑的宿主断掉(连接被拒)。
+        if (!SessionOwnership.Owns(ctx))
+        {
+            ctx.LoggerFor().Info("LSP MCP endpoint stays on the host: this process composes without owning sessions");
+            return capability;
+        }
+
         // 端点建在装配给出的注册表上: 各 adapter 插件稍后注册的也是这一个实例。
         var host = LspMcpServer.HostOf(config);
         var port = LspMcpServer.PortOf(config);
-        try
-        {
-            return new Registration(
-                capability,
-                LspMcpServer.Start(capability.Providers, host, port, Environment.CurrentDirectory, LspLimits.From(config)));
-        }
-        catch (Exception error) when (error is System.Net.HttpListenerException or System.Net.Sockets.SocketException)
-        {
-            // 端口已被占用通常是"本机已有一个 harness 在提供服务": 能力照常装配, 只是本进程不再监听。
-            ctx.LoggerFor().Warn($"LSP MCP endpoint {LspMcpServer.Url(host, port)} is unavailable: {error.Message}");
-            return capability;
-        }
+        return new Registration(
+            capability,
+            LspMcpServer.Start(capability.Providers, host, port, Environment.CurrentDirectory, LspLimits.From(config), ctx.LoggerFor()));
     }
 
     private sealed class Registration(IDisposable capability, IDisposable endpoint) : IDisposable

@@ -64,7 +64,12 @@ internal static class SurfaceFoldCodec
     {
         if (fold.MetaCache.Value is { } cache)
             return cache.Encode(fold);
-        var meta = new SurfaceFoldMeta(fold.RequestHeader, fold.RequestContext, fold.ToolHistory, fold.ToolHistoryLastSeq);
+        var meta = new SurfaceFoldMeta(
+            fold.RequestHeader,
+            fold.RequestContext,
+            fold.ToolHistory,
+            fold.ToolHistoryLastSeq,
+            fold.OffloadedImages);
         return JsonSerializer.SerializeToUtf8Bytes(meta, DshCoreJsonContext.Default.SurfaceFoldMeta);
     }
 

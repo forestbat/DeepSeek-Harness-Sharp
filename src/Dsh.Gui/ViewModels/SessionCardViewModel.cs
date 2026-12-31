@@ -80,6 +80,26 @@ public sealed partial class SessionCardViewModel(string machine, RemoteSessionSu
     private bool _isCurrent;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasUnreadCompletion))]
+    [NotifyPropertyChangedFor(nameof(IsUnreadFailure))]
+    [NotifyPropertyChangedFor(nameof(HasUnreadSuccess))]
+    [NotifyPropertyChangedFor(nameof(CanMarkRead))]
+    [NotifyPropertyChangedFor(nameof(CanMarkUnread))]
+    private bool _isFocusedView;
+
+    public bool HasUnreadCompletion => Session.IsUnread(IsFocusedView);
+
+    public bool LastCompletionFailed => Session.LastCompletionFailed;
+
+    public bool IsUnreadFailure => Session.IsUnreadFailure(IsFocusedView);
+
+    public bool HasUnreadSuccess => HasUnreadCompletion && !LastCompletionFailed;
+
+    public bool CanMarkRead => HasUnreadCompletion;
+
+    public bool CanMarkUnread => !HasUnreadCompletion;
+
+    [ObservableProperty]
     private bool _isRenaming;
 
     [ObservableProperty]

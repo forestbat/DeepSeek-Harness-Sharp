@@ -63,6 +63,17 @@ public sealed class SessionActions(FleetWorkspace fleet, HarnessHome home, Func<
         return (await lease.Client.ResumeSessionAsync(session.SessionId, cancellationToken, model.Route, model.Provider)).Id;
     }
 
+    public async Task<RemoteSessionSummary?> SetReadStateAsync(
+        SessionRef session,
+        int? acknowledgeThroughTurn,
+        bool? manualUnread,
+        CancellationToken cancellationToken)
+    {
+        var lease = await LeaseAsync(session.Machine, cancellationToken);
+        return await lease.Client.SessionEditing.SetSessionReadStateAsync(
+            session.SessionId, acknowledgeThroughTurn, manualUnread, cancellationToken);
+    }
+
     public bool IsCurrent(SessionRef session)
         => current?.Invoke() is { } active
             && active.Machine == session.Machine

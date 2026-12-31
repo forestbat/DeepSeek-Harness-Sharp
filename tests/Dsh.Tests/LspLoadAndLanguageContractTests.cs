@@ -2,8 +2,11 @@ using System.Text.Json;
 using Dsh.Boot;
 using Dsh.Lsp;
 using Dsh.Lsp.Analysis;
+using Dsh.Lsp.Catalog;
 using Dsh.Lsp.Client;
+using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Tools;
+using Dsh.Lsp.Workspace;
 
 namespace Dsh.Tests;
 
@@ -80,6 +83,59 @@ public sealed class LspLoadAndLanguageContractTests
                 TempTree.Delete(root);
         }
     }
+
+    /** 只有一个工作区时容量上限不会把它淘汰掉, 哪怕上限配成 1。 */
+    [Fact]
+    public void WorkspaceCache_KeepsTheOnlyWorkspaceEvenAtCapacityOne()
+    {
+        var root = TempTree.CreateDirectory("lsp-workspace-single");
+        try
+        {
+            using var session = new LspToolSession(null, new LspLimits(MaxLiveWorkspaces: 1, MaxLiveSessions: 1));
+            var only = session.WorkspaceFor(root);
+            Assert.Same(only, session.WorkspaceFor(root));
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
+
+    /** 服务器进程退出后连接已关闭: 下一次请求自动换一份新会话拉起新进程, 单会话也不被容量淘汰掉。 */
+    [Fact]
+    public async Task Workspace_RelaunchesAClosedSessionAndKeepsTheOnlyLiveOne()
+    {
+        var root = TempTree.CreateDirectory("lsp-workspace-relaunch");
+        try
+        {
+            var profile = LanguageCatalog.FindByLanguageId("csharp")
+                ?? throw new InvalidOperationException("the csharp profile is missing");
+            await using var workspace = new LspWorkspace(
+                root,
+                limits: new LspLimits(MaxLiveWorkspaces: 1, MaxLiveSessions: 1),
+                sessionStarter: (_, _) => Task.FromResult(FakeSession(root)));
+
+            var first = await workspace.GetSessionAsync(profile, TestContext.Current.CancellationToken);
+            Assert.Same(first, await workspace.GetSessionAsync(profile, TestContext.Current.CancellationToken));
+
+            // 模拟服务器进程被杀: 连接关闭, 缓存里的会话不再是活的。
+            await first.DisposeAsync();
+            Assert.False(first.IsAlive);
+
+            var second = await workspace.GetSessionAsync(profile, TestContext.Current.CancellationToken);
+            Assert.NotSame(first, second);
+            Assert.True(second.IsAlive);
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
+
+    private static LspClientSession FakeSession(string root)
+        => new(
+            new LspMessageConnection(new MemoryStream(), new MemoryStream(), ownsStreams: true),
+            new LspClientOptions(root));
 
     [Fact]
     public async Task ProgressTracker_WaitsUntilTheLastTokenEnds()

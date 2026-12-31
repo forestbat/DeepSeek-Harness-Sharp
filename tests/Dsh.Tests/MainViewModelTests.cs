@@ -55,6 +55,11 @@ public sealed class MainViewModelTests
         Assert.False(viewModel.IsSidebarVisible);
         viewModel.ToggleSidebarCommand.Execute(null);
         Assert.True(viewModel.IsSidebarVisible);
+        Assert.False(viewModel.IsSidebarNavigationCollapsed);
+        viewModel.ToggleSidebarNavigationCommand.Execute(null);
+        Assert.True(viewModel.IsSidebarNavigationCollapsed);
+        viewModel.ToggleSidebarNavigationCommand.Execute(null);
+        Assert.False(viewModel.IsSidebarNavigationCollapsed);
     });
 
     [Fact]

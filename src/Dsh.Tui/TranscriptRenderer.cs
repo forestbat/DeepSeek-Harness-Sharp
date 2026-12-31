@@ -255,20 +255,6 @@ public sealed class TranscriptRenderer
     }
 
     /**
-     * 已排上队(在 inbox 里等着)的用户消息。
-     * 它还不是 user/message 事件, 所以既不能当历史画, 也不能不画 —— 不画的话切走会话再切回来就"消失"了。
-     */
-    public void AppendQueuedUserMessage(UserMessage message)
-    {
-        var text = UserFacingText.StripSystemReminders(string.Concat(message.Content.OfType<TextBlock>().Select(block => block.Text)));
-        if (text.Length == 0)
-            return;
-        var imageNames = message.Content.OfType<ImageBlock>().Select(block => ImageName(block.Attachment)).ToList();
-        var suffix = imageNames.Count == 0 ? "" : $" [图片: {string.Join(", ", imageNames)}]";
-        Append(CurrentLength > 0 ? $"\n⏸ 已排队: {text}{suffix}\n" : $"⏸ 已排队: {text}{suffix}\n");
-    }
-
-    /**
      * 用户消息在全文里的起始偏移, 供 `/timestamp jump` 按消息(而不是按文本内容)定位:
      * 按文本找首个命中会跳到更早引用过同一句话的地方, 首行被折行时也找不到。
      */
@@ -986,10 +972,47 @@ public sealed class TranscriptRenderer
         return $"  {oldNo} {newNo} {marker} {line.Text}\n";
     }
 
-    private static string Preview(string text, int limit)
+    /**
+     * 单行预览: 换行与回车压成空格, 超过 limit 截断并以 `~` 收尾。折叠头与排队消息共用同一口径。
+     *
+     * 只把前 limit 个字符收进缓冲区, 之后只扫有没有非空白来决定截不截断: 排队消息可能带着几十万字符的
+     * 报告, 每帧重折都把整段摊平成两份新字符串, 而那些字符一份也不会进画面(GUI 的 BuildPreview 同样只取开头一小段)。
+     */
+    internal static string Preview(string text, int limit)
     {
-        var flat = text.Replace("\r\n", " ").Replace('\n', ' ').Trim();
-        return flat.Length <= limit ? flat : $"{flat[..limit]}~";
+        ArgumentOutOfRangeException.ThrowIfNegative(limit);
+        // 256 是 BCL ValueStringBuilder 的默认起始容量: 小于它的预览放栈上, 不产生堆分配。
+        Span<char> buffer = limit < 256 ? stackalloc char[256] : new char[limit];
+        var count = 0;
+        // 尾部空白不进预览(等价于对整个摊平结果 Trim 掉结尾), 只记最后一个非空白字符的位置。
+        var written = 0;
+        for (var index = 0; index < text.Length; index += 1)
+        {
+            var character = text[index];
+            if (character == '\r' && index + 1 < text.Length && text[index + 1] == '\n')
+            {
+                index += 1;
+                character = ' ';
+            }
+            else if (character == '\n')
+            {
+                character = ' ';
+            }
+            // 开头空白也等价于 Trim 掉: 计数还是 0 时跳过, 与旧实现"先摊平再 Trim"同一结果。
+            if (count == 0 && char.IsWhiteSpace(character))
+                continue;
+            if (count >= limit)
+            {
+                if (!char.IsWhiteSpace(character))
+                    return string.Concat(buffer[..count], "~".AsSpan());
+                continue;
+            }
+            buffer[count] = character;
+            count += 1;
+            if (!char.IsWhiteSpace(character))
+                written = count;
+        }
+        return written == 0 ? "" : new string(buffer[..written]);
     }
 
     private void AppendIndented(string text)

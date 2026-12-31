@@ -1,0 +1,300 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Dsh.Runtime;
+
+namespace Dsh.Llm;
+
+public sealed record ProviderUploadRecord(
+    string Scope,
+    string AttachmentId,
+    string VariantId,
+    string FileId,
+    long Bytes,
+    long CreatedAtMs,
+    long ExpiresAtMs);
+
+public sealed record UploadIndexCommit(ProviderUploadRecord Record, bool Accepted);
+
+/** Durable v3 attachment-to-file-id index shared across processes under a private file lock, plus optional in-memory mode. */
+public sealed class ProviderUploadIndex
+{
+    public const int FormatVersion = 3;
+    private readonly SemaphoreSlim _memoryGate = new(1, 1);
+    private readonly List<ProviderUploadRecord> _memoryRecords = [];
+
+    public string? IndexPath { get; }
+
+    private ProviderUploadIndex(string? path)
+    {
+        IndexPath = path is null ? null : System.IO.Path.GetFullPath(path);
+    }
+
+    public static ProviderUploadIndex ForFile(string path) => new(path);
+
+    public static ProviderUploadIndex CreateInMemory() => new(null);
+
+    public static string ComputeScope(string rootUrl, LlmCredential credential)
+    {
+        var (name, value) = credential.Header();
+        var builder = new StringBuilder();
+        builder.Append(rootUrl.TrimEnd('/'));
+        builder.Append('\0');
+        builder.Append(name.ToLowerInvariant());
+        builder.Append('=');
+        builder.Append(value);
+        if (credential.ExtraHeaders is { Count: > 0 } extra)
+        {
+            foreach (var (headerName, headerValue) in extra.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                builder.Append('\0');
+                builder.Append(headerName.ToLowerInvariant());
+                builder.Append('=');
+                builder.Append(headerValue);
+            }
+        }
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(builder.ToString())));
+    }
+
+    public static string ComputeVariantId(FilesApiSpec spec, ImageAttachmentRef attachment)
+    {
+        var normalizedAttachmentId = NormalizeAttachmentDigest(attachment.AttachmentId);
+        var identity = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{spec}\0{normalizedAttachmentId}\0{attachment.MediaType}\0{attachment.Bytes}\0{attachment.Width}\0{attachment.Height}");
+        return $"sha256:{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity)))}";
+    }
+
+    public static string NormalizeAttachmentDigest(string attachmentId)
+        => attachmentId.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
+            ? $"sha256:{attachmentId["sha256:".Length..].ToLowerInvariant()}"
+            : $"sha256:{attachmentId.ToLowerInvariant()}";
+
+    public async Task<ProviderUploadRecord?> GetAsync(
+        string scope,
+        string variantId,
+        long nowMs,
+        long refreshMarginMs,
+        CancellationToken cancellationToken = default)
+    {
+        var records = await LoadAsync(cancellationToken).ConfigureAwait(false);
+        var match = records.FirstOrDefault(candidate =>
+            string.Equals(candidate.Scope, scope, StringComparison.Ordinal)
+            && string.Equals(candidate.VariantId, variantId, StringComparison.Ordinal));
+        return match is not null && IsReusable(match, nowMs, refreshMarginMs) ? match : null;
+    }
+
+    public async Task<UploadIndexCommit> CommitAsync(
+        ProviderUploadRecord candidate,
+        long nowMs,
+        long refreshMarginMs,
+        CancellationToken cancellationToken = default)
+    {
+        return await WithLockAsync(records =>
+        {
+            var existing = records.FirstOrDefault(record =>
+                string.Equals(record.Scope, candidate.Scope, StringComparison.Ordinal)
+                && string.Equals(record.VariantId, candidate.VariantId, StringComparison.Ordinal)
+                && IsReusable(record, nowMs, refreshMarginMs));
+            if (existing is not null)
+                return (new UploadIndexCommit(existing, false), false, records);
+
+            var next = records.Where(record =>
+                IsReusable(record, nowMs, refreshMarginMs)
+                && !(string.Equals(record.Scope, candidate.Scope, StringComparison.Ordinal)
+                    && string.Equals(record.VariantId, candidate.VariantId, StringComparison.Ordinal)))
+                .ToList();
+            next.Add(candidate);
+            return (new UploadIndexCommit(candidate, true), true, next);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task RemoveAsync(
+        string scope,
+        IReadOnlyList<(string VariantId, string FileId)> generations,
+        CancellationToken cancellationToken = default)
+    {
+        var invalidated = generations
+            .Select(generation => $"{generation.VariantId}\0{generation.FileId}")
+            .ToHashSet(StringComparer.Ordinal);
+        await WithLockAsync(records =>
+        {
+            var next = records.Where(record =>
+                !(string.Equals(record.Scope, scope, StringComparison.Ordinal)
+                    && invalidated.Contains($"{record.VariantId}\0{record.FileId}")))
+                .ToList();
+            return (true, next.Count != records.Count, next);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task ClearAsync(string scope, CancellationToken cancellationToken = default)
+    {
+        await WithLockAsync(records =>
+        {
+            var next = records.Where(record => !string.Equals(record.Scope, scope, StringComparison.Ordinal)).ToList();
+            return (true, next.Count != records.Count, next);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool IsReusable(ProviderUploadRecord record, long nowMs, long refreshMarginMs)
+        => record.ExpiresAtMs - nowMs > refreshMarginMs;
+
+    private async Task<List<ProviderUploadRecord>> LoadAsync(CancellationToken cancellationToken)
+    {
+        if (IndexPath is null)
+        {
+            await _memoryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return [.. _memoryRecords];
+            }
+            finally
+            {
+                _memoryGate.Release();
+            }
+        }
+
+        if (!File.Exists(IndexPath))
+            return [];
+        var text = await File.ReadAllTextAsync(IndexPath, cancellationToken).ConfigureAwait(false);
+        return ParseIndex(text);
+    }
+
+    private async Task<TResult> WithLockAsync<TResult>(
+        Func<List<ProviderUploadRecord>, (TResult Result, bool Changed, List<ProviderUploadRecord> Updated)> update,
+        CancellationToken cancellationToken)
+    {
+        if (IndexPath is null)
+        {
+            await _memoryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var (result, changed, updated) = update([.. _memoryRecords]);
+                if (changed)
+                {
+                    _memoryRecords.Clear();
+                    _memoryRecords.AddRange(updated);
+                }
+                return result;
+            }
+            finally
+            {
+                _memoryGate.Release();
+            }
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        using var lockStream = OwnerOnlyStorage.AcquireLock(IndexPath)
+            ?? throw new IOException($"could not acquire upload index lock: {IndexPath}");
+        var existing = File.Exists(IndexPath)
+            ? ParseIndex(await File.ReadAllTextAsync(IndexPath, cancellationToken).ConfigureAwait(false))
+            : [];
+        var (commitResult, didCommit, records) = update(existing);
+        if (didCommit)
+            OwnerOnlyStorage.WriteAtomic(IndexPath, SerializeIndex(records));
+        return commitResult;
+    }
+
+    private static byte[] SerializeIndex(IReadOnlyList<ProviderUploadRecord> records)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true }))
+        {
+            writer.WriteStartObject();
+            writer.WriteNumber("formatVersion", FormatVersion);
+            writer.WriteStartArray("records");
+            foreach (var record in records)
+            {
+                writer.WriteStartObject();
+                writer.WriteString("scope", record.Scope);
+                writer.WriteString("attachmentId", record.AttachmentId);
+                writer.WriteString("variantId", record.VariantId);
+                writer.WriteString("fileId", record.FileId);
+                writer.WriteNumber("bytes", record.Bytes);
+                writer.WriteNumber("createdAt", record.CreatedAtMs);
+                writer.WriteNumber("expiresAt", record.ExpiresAtMs);
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+        stream.WriteByte((byte)'\n');
+        return stream.ToArray();
+    }
+
+    private static List<ProviderUploadRecord> ParseIndex(string text)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("formatVersion", out var versionProp)
+                || versionProp.ValueKind != JsonValueKind.Number
+                || !versionProp.TryGetInt32(out var version)
+                || version != FormatVersion
+                || !root.TryGetProperty("records", out var recordsProp)
+                || recordsProp.ValueKind != JsonValueKind.Array)
+            {
+                return [];
+            }
+
+            var records = new List<ProviderUploadRecord>(recordsProp.GetArrayLength());
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in recordsProp.EnumerateArray())
+            {
+                var record = ParseRecord(item);
+                if (record is null || !keys.Add($"{record.Scope}\0{record.VariantId}"))
+                    return [];
+                records.Add(record);
+            }
+            return records;
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+
+    private static ProviderUploadRecord? ParseRecord(JsonElement item)
+    {
+        if (item.ValueKind != JsonValueKind.Object)
+            return null;
+        if (!TryGetString(item, "scope", out var scope) || !IsHex64(scope)
+            || !TryGetString(item, "attachmentId", out var attachmentId) || !IsPrefixedHex64(attachmentId)
+            || !TryGetString(item, "variantId", out var variantId) || !IsPrefixedHex64(variantId)
+            || !TryGetString(item, "fileId", out var fileId) || fileId.Length == 0
+            || !TryGetNonNegativeLong(item, "bytes", out var bytes)
+            || !TryGetNonNegativeLong(item, "createdAt", out var createdAt)
+            || !TryGetNonNegativeLong(item, "expiresAt", out var expiresAt))
+        {
+            return null;
+        }
+        return new ProviderUploadRecord(scope, attachmentId, variantId, fileId, bytes, createdAt, expiresAt);
+    }
+
+    private static bool TryGetString(JsonElement element, string name, out string value)
+    {
+        value = "";
+        if (!element.TryGetProperty(name, out var prop) || prop.ValueKind != JsonValueKind.String)
+            return false;
+        value = prop.GetString() ?? "";
+        return true;
+    }
+
+    private static bool TryGetNonNegativeLong(JsonElement element, string name, out long value)
+    {
+        value = 0;
+        return element.TryGetProperty(name, out var prop)
+            && prop.ValueKind == JsonValueKind.Number
+            && prop.TryGetInt64(out value)
+            && value >= 0;
+    }
+
+    private static bool IsHex64(string value)
+        => value.Length == 64 && value.All(static ch => (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'));
+
+    private static bool IsPrefixedHex64(string value)
+        => value.StartsWith("sha256:", StringComparison.Ordinal) && IsHex64(value["sha256:".Length..]);
+}

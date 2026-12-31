@@ -1,5 +1,6 @@
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.Runtime.Events;
 
 namespace Dsh.Compaction;
 
@@ -263,7 +264,25 @@ public static class CompactionRegion
         try
         {
             var prepared = PrepareCompaction(meter, session, selection, options.Focus);
-            var summarized = await SummarizeCompaction(meter, summarize, prepared, agent, compactionId, options.SourceCommandId, signal);
+            SummarizedCompaction summarized;
+            while (true)
+            {
+                try
+                {
+                    summarized = await SummarizeCompaction(meter, summarize, prepared, agent, compactionId, options.SourceCommandId, signal);
+                    break;
+                }
+                catch (Exception error) when (!signal.IsCancellationRequested)
+                {
+                    var action = await agent.Ctx.Events.Waterfall(
+                        new CompactionSummaryErrorNotification(
+                            new CompactionSummaryErrorPayload(session, selection.ShadowedSeqs, error, signal)),
+                        () => new ValueTask<object?>()) as SummaryErrorAction.Retry;
+                    if (action is null)
+                        throw;
+                    prepared = PrepareCompaction(meter, session, selection, options.Focus);
+                }
+            }
             if (standalone)
                 signal.ThrowIfCancellationRequested();
             AssertStable(meter, session, options.Stability, prepared);
@@ -592,7 +611,7 @@ public static class CompactionRegion
                 ? headText.Text
                 : null;
         var regionMessages = shadowedSeqs
-            .Select(seq => Surface.DeriveEventMessage(session.EventAt(seq)!))
+            .Select(seq => session.DeriveEventMessage(session.EventAt(seq)!))
             .OfType<Message>()
             .ToList();
         // 事件级配对平衡不代表派生成的消息序列合法: 拍平工具结构后消息里不再有 tool_calls/tool 角色,
