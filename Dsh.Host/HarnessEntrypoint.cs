@@ -143,12 +143,19 @@ public static class HarnessEntrypoint
         }
 
         var command = positional.FirstOrDefault();
+        // 旧习惯别名: `dsharp attach <pty-id>` 等价 `dsharp tui attach <pty-id>`(仅命中宿主里的终端会话, 其它仍按任务走)。
+        if (command == "attach"
+            && positional.Count >= 2
+            && await IsHostTerminalSessionAsync(harnessHome, positional[1]).ConfigureAwait(false))
+            return await RunTuiAttachAsync(harnessHome, positional[1], gpu, shell, gpuScreenshot, gpuCard, gpuCapturePlan);
         switch (command)
         {
             case "tui":
                 {
-                    // `dsharp tui attach <id>` 与 `dsharp tui --session <id>` 都是"恢复进本终端": 会话在 host 里。
+                    // 旧习惯的 `tui list/attach/kill-pty/daemon` 继续可用, 能力在宿主里(终端与 harness 会话都归宿主)。
                     var subcommand = positional.Skip(1).FirstOrDefault();
+                    if (subcommand is "list")
+                        return await RunTuiListAsync(harnessHome);
                     if (subcommand == "attach")
                     {
                         if (positional.Count < 3)
@@ -157,8 +164,20 @@ public static class HarnessEntrypoint
                             return 1;
                         }
 
-                        return await RunEntrypointAsync(harnessHome, "tui", positional[2], gpu, shell, gpuScreenshot, gpuCard, gpuCapturePlan);
+                        return await RunTuiAttachAsync(harnessHome, positional[2], gpu, shell, gpuScreenshot, gpuCard, gpuCapturePlan);
                     }
+                    if (subcommand is "kill-pty")
+                    {
+                        if (positional.Count < 3)
+                        {
+                            await Console.Error.WriteLineAsync("dsharp: tui kill-pty requires a terminal id (see `dsharp tui list`)");
+                            return 1;
+                        }
+
+                        return await RunTuiKillPtyAsync(harnessHome, positional[2]);
+                    }
+                    if (subcommand is "daemon")
+                        return await RunTuiDaemonAsync(harnessHome);
                     return await RunEntrypointAsync(harnessHome, "tui", resumeSessionId, gpu, shell, gpuScreenshot, gpuCard, gpuCapturePlan);
                 }
             case "gui":
@@ -369,6 +388,158 @@ public static class HarnessEntrypoint
         }
     }
 
+    /** 连接本机宿主; `ensureRunning` 为 true 时按需拉起(与 TUI/GUI 启动同一条路)。 */
+    private static async Task<Dsh.RemoteHost.RemoteHostClient?> ConnectHostClientAsync(HarnessHome home, string clientName, bool ensureRunning)
+    {
+        if (ensureRunning)
+            await HostAutostart.EnsureRunningAsync(home, token: null, CancellationToken.None).ConfigureAwait(false);
+        return await Dsh.RemoteHost.RemoteHostConnector
+            .TryConnectClientAsync(home.Root, null, clientName, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private static async Task<bool> IsHostTerminalSessionAsync(HarnessHome home, string id)
+    {
+        if (!File.Exists(Dsh.RemoteHost.RemoteHostEndpoint.EndpointFile(home.Root)))
+            return false;
+        try
+        {
+            await using var client = await ConnectHostClientAsync(home, "tui-attach-probe", ensureRunning: false).ConfigureAwait(false);
+            if (client is null)
+                return false;
+            var sessions = await client.ListHostSessionsAsync(CancellationToken.None).ConfigureAwait(false);
+            return sessions.FirstOrDefault(session => string.Equals(session.SessionId, id, StringComparison.Ordinal))
+                is { Kind: Dsh.RemoteHost.HostSessionKinds.Terminal or Dsh.RemoteHost.HostSessionKinds.External };
+        }
+        catch (Exception error) when (IsHostCliFailure(error))
+        {
+            return false;
+        }
+    }
+
+    /** `dsharp tui list`: 列出宿主里的会话(harness 会话与终端), 便于复制 id 后 `tui attach` / `kill-pty`。 */
+    private static async Task<int> RunTuiListAsync(HarnessHome home)
+    {
+        try
+        {
+            await using var client = await ConnectHostClientAsync(home, "tui-list", ensureRunning: true).ConfigureAwait(false);
+            if (client is null)
+            {
+                await Console.Error.WriteLineAsync("dsharp: host is not reachable").ConfigureAwait(false);
+                return 1;
+            }
+            var sessions = await client.ListHostSessionsAsync(CancellationToken.None).ConfigureAwait(false);
+            if (sessions.Count == 0)
+            {
+                await Console.Out.WriteLineAsync("no host sessions").ConfigureAwait(false);
+                return 0;
+            }
+            foreach (var session in sessions)
+                await Console.Out.WriteLineAsync(
+                    $"{session.SessionId}\t{session.Kind ?? Dsh.RemoteHost.HostSessionKinds.Harness}\t{session.Status}\t{session.Title ?? session.Cwd}")
+                    .ConfigureAwait(false);
+            return 0;
+        }
+        catch (Exception error) when (IsHostCliFailure(error))
+        {
+            await Console.Error.WriteLineAsync($"dsharp: tui list failed: {error.Message}").ConfigureAwait(false);
+            return 1;
+        }
+    }
+
+    /** `dsharp tui attach <id>`: 终端会话接当前终端(Ctrl+] 离开且会话继续), harness/ACP 会话恢复进 TUI。 */
+    private static async Task<int> RunTuiAttachAsync(
+        HarnessHome home,
+        string id,
+        bool gpu,
+        bool shell,
+        string? gpuScreenshot,
+        string? gpuCard,
+        string? gpuCapturePlan)
+    {
+        try
+        {
+            await using var client = await ConnectHostClientAsync(home, "tui-attach", ensureRunning: true).ConfigureAwait(false);
+            if (client is not null)
+            {
+                var sessions = await client.ListHostSessionsAsync(CancellationToken.None).ConfigureAwait(false);
+                var target = sessions.FirstOrDefault(session => string.Equals(session.SessionId, id, StringComparison.Ordinal));
+                if (target is { Kind: Dsh.RemoteHost.HostSessionKinds.Terminal or Dsh.RemoteHost.HostSessionKinds.External })
+                {
+                    await Console.Out.WriteLineAsync(
+                        $"dsharp: attaching to {id} (host terminal; leave with {Dsh.Pty.ConsoleTunnel.DetachKeyName}; the session keeps running)")
+                        .ConfigureAwait(false);
+                    await Dsh.Pty.ConsoleTunnel.RunAsync(
+                        (input, output, token) => client.Pty.AttachPtyAsync(id, input, output, token),
+                        (columns, rows, token) => client.Pty.ResizePtyAsync(id, columns, rows, token),
+                        CancellationToken.None).ConfigureAwait(false);
+                    await Console.Out.WriteLineAsync($"dsharp: detached from {id}").ConfigureAwait(false);
+                    return 0;
+                }
+            }
+        }
+        catch (Exception error) when (IsHostCliFailure(error))
+        {
+            await Console.Error.WriteLineAsync($"dsharp: cannot attach to {id}: {error.Message}").ConfigureAwait(false);
+            return 1;
+        }
+        return await RunEntrypointAsync(home, "tui", id, gpu, shell, gpuScreenshot, gpuCard, gpuCapturePlan);
+    }
+
+    /** `dsharp tui kill-pty <id>`: 终止宿主里指名的终端会话。 */
+    private static async Task<int> RunTuiKillPtyAsync(HarnessHome home, string id)
+    {
+        try
+        {
+            await using var client = await ConnectHostClientAsync(home, "tui-kill-pty", ensureRunning: false).ConfigureAwait(false);
+            if (client is null)
+            {
+                await Console.Out.WriteLineAsync("host is not running").ConfigureAwait(false);
+                return 0;
+            }
+            var sessions = await client.ListHostSessionsAsync(CancellationToken.None).ConfigureAwait(false);
+            var target = sessions.FirstOrDefault(session => string.Equals(session.SessionId, id, StringComparison.Ordinal));
+            if (target is null)
+            {
+                await Console.Error.WriteLineAsync($"dsharp: no session \"{id}\" on host (see `dsharp tui list`)").ConfigureAwait(false);
+                return 1;
+            }
+            if (target.Kind is not (Dsh.RemoteHost.HostSessionKinds.Terminal or Dsh.RemoteHost.HostSessionKinds.External))
+            {
+                await Console.Error.WriteLineAsync(
+                    $"dsharp: {id} is a {target.Kind ?? Dsh.RemoteHost.HostSessionKinds.Harness} session, not a terminal").ConfigureAwait(false);
+                return 1;
+            }
+            await client.Pty.StopPtyAsync(id, CancellationToken.None).ConfigureAwait(false);
+            await Console.Out.WriteLineAsync($"stopped {id}").ConfigureAwait(false);
+            return 0;
+        }
+        catch (Exception error) when (IsHostCliFailure(error))
+        {
+            await Console.Error.WriteLineAsync($"dsharp: tui kill-pty failed: {error.Message}").ConfigureAwait(false);
+            return 1;
+        }
+    }
+
+    /** `dsharp tui daemon`: PTY daemon 已并进宿主; 保留旧命令, 只需确保宿主在跑。 */
+    private static async Task<int> RunTuiDaemonAsync(HarnessHome home)
+    {
+        try
+        {
+            await HostAutostart.EnsureRunningAsync(home, token: null, CancellationToken.None).ConfigureAwait(false);
+            await Console.Out.WriteLineAsync("dsharp: host is running (the PTY daemon is part of `dsharp host serve`)").ConfigureAwait(false);
+            return 0;
+        }
+        catch (Exception error) when (IsHostCliFailure(error))
+        {
+            await Console.Error.WriteLineAsync($"dsharp: cannot start host: {error.Message}").ConfigureAwait(false);
+            return 1;
+        }
+    }
+
+    private static bool IsHostCliFailure(Exception error)
+        => error is IOException or InvalidOperationException or ArgumentException or TimeoutException
+            or Dsh.Transport.JsonRpcException or StreamJsonRpc.RemoteRpcException;
+
     /** `dsharp host status`: 直接把 `run/host.health` 与端点状态讲清楚, 不打开会话库。 */
     private static async Task<int> RunHostStatusAsync(HarnessHome home)
     {
@@ -570,7 +741,7 @@ public static class HarnessEntrypoint
     {
         Console.WriteLine("""
             Usage: dsharp [options] [task...]
-                   dsharp tui [list | attach <pty-id> [--gpu] | kill-pty <pty-id>]
+                   dsharp tui [list | attach <id> [--gpu] | kill-pty <pty-id> | daemon]
                    dsharp attach <pty-id> [--gpu]   (等价 dsharp tui attach <pty-id>)
                    dsharp tui --session <id> [--gpu]   (恢复 harness 会话; --gpu 开独立窗口)
                    dsharp gui [--session <id>]
@@ -602,10 +773,10 @@ public static class HarnessEntrypoint
               --dump-config      print the resolved harness configuration and exit
               -h, --help         show this help
 
-            tui kill-pty <pty-id>: 终止 daemon 里指定的那个 PTY 会话(见 dsharp tui list)。
+            tui kill-pty <pty-id>: 终止宿主里指定的那个终端会话(见 dsharp tui list)。
 
             tui attach 的 <id> 两种都支持(tmux 习惯):
-              · daemon 里的 PTY 会话(由 /detach 产生, 见 dsharp tui list) —— 直接接管它的字节流; 加 --gpu 改用独立窗口接回该会话;
+              · 宿主里的终端会话(见 dsharp tui list) —— 直接接管它的字节流(Ctrl+] 离开, 会话继续运行);
               · harness 会话 —— 恢复进窗口(本终端 TUI; 加 --gpu 开独立窗口)。
             注: 另一个 TUI 进程内的 shell 窗格无法跨进程 attach。
             """);

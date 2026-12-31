@@ -524,6 +524,8 @@ plugins:
   # "@deepseek-ai/dsh-web-search-duckduckgo":
   #   region: cn-zh
   # "@deepseek-ai/dsh-web-search-duckduckgo": false
+  # web_search 不指定 engine 时默认跟随当前模型 provider 的服务端联网搜索(费用记在该 provider);
+  # provider 没有服务端联网搜索时, 用 @deepseek-ai/dsh-web.searchProvider 或调用参数 engine 指定一个引擎
 
 # >>> generated: settings-schema (配置项由 dsharp config schema --write-template 生成;键上方的说明注释会保留)
 # 顶层 settings(默认值来自 HarnessSettings, 取消注释即可覆盖):

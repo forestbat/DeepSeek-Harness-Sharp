@@ -31,8 +31,17 @@ internal sealed class JsonRequestBodyHandler(HttpMessageHandler inner, JsonObjec
         if (body is null)
             return;
         RequestBodyOverrides.Merge(body, overrides);
+        JsonRequestContent.Replace(request, body);
+    }
+}
+
+/** 请求体 JSON 改写后的统一收尾: 重建正文并保留原 Content-* 头(去掉会过期的 Content-Length)。 */
+internal static class JsonRequestContent
+{
+    public static void Replace(HttpRequestMessage request, JsonNode body)
+    {
         var replacement = new ByteArrayContent(Encoding.UTF8.GetBytes(body.ToJsonString()));
-        foreach (var header in request.Content.Headers)
+        foreach (var header in request.Content!.Headers)
         {
             if (string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
                 continue;

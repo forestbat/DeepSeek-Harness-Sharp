@@ -5,4 +5,5 @@ public sealed record LlmFailure(
     string Code,
     int? Status = null,
     long? ProviderRetryAfterMs = null,
-    ProviderRequestId? RequestId = null);
+    ProviderRequestId? RequestId = null,
+    int? OffloadImages = null);

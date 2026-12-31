@@ -428,11 +428,11 @@ public sealed class ChatWindowTranscriptTests : IDisposable
     }
 
     /**
-     * 折叠头与正文分工: 点头部只切换折叠(一次点击就收起来), 点正文才翻下一页。
-     * 否则 423 行的工具结果必须翻完所有页才能折叠回去。
+     * 折叠头与正文分工: 点头部切换折叠(一次点击就收起来), 点正文则开始拖动选择(正文文本必须能复制)。
+     * 分页交给滚轮与 Tab+Enter, 不再由正文点击触发。
      */
     [Fact]
-    public async Task FoldHeaderClick_Collapses_WhileBodyClick_Pages()
+    public async Task FoldHeaderClick_Collapses_WhileBodyClick_SelectsInsteadOfPaging()
     {
         var (ctx, agent, home) = await CreateAgent();
         using var chat = new ChatWindow(ctx, agent, home);
@@ -464,13 +464,26 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         Assert.DoesNotContain(collapsed, row => row.Contains("page-row-01", StringComparison.Ordinal));
         Assert.DoesNotContain(collapsed, row => row.Contains("第 21-", StringComparison.Ordinal));
 
-        // 再展开, 点正文: 翻到下一页。
+        // 再展开, 拖正文: 选中文本(不翻页)。
         chat.HandleMouseClick(2, headerRow, layout);
         chat.DrainUi();
         var reopened = DrawRows(chat, layout);
         var reopenedHeader = reopened.FindIndex(row => row.Contains("▾ bash", StringComparison.Ordinal));
         Assert.True(reopenedHeader >= 0);
-        chat.HandleMouseClick(2, reopenedHeader + 3, layout);
+        var bodyRow = reopened.FindIndex(row => row.Contains("page-row-02", StringComparison.Ordinal));
+        Assert.True(bodyRow > reopenedHeader, "展开正文应显示 page-row-02");
+        chat.HandleMouseClick(0, bodyRow, layout);
+        chat.HandleMouseDrag(30, bodyRow, layout);
+        var selected = chat.HandleMouseRelease(30, bodyRow, layout);
+        Assert.NotNull(selected);
+        Assert.Contains("page-row-02", selected, StringComparison.Ordinal);
+        var afterSelect = DrawRows(chat, layout);
+        Assert.Contains(afterSelect, row => row.Contains("page-row-01", StringComparison.Ordinal));
+        Assert.DoesNotContain(afterSelect, row => row.Contains($"第 {DiffCardDisplay.PageLines + 1}-", StringComparison.Ordinal));
+
+        // 分页改由键盘(Tab 选中折叠 + Enter 翻页)触发。
+        Press(chat, ConsoleKey.Tab);
+        Press(chat, ConsoleKey.Enter);
         var paged = DrawRows(chat, layout);
         Assert.Contains(paged, row => row.Contains($"第 {DiffCardDisplay.PageLines + 1}-", StringComparison.Ordinal));
         Assert.Contains(paged, row => row.Contains($"page-row-{DiffCardDisplay.PageLines + 1:D2}", StringComparison.Ordinal));
@@ -755,6 +768,51 @@ public sealed class ChatWindowTranscriptTests : IDisposable
 
         var selected = chat.HandleMouseRelease(40, second, layout);
         Assert.Equal("第一行内容\n第二行内容", selected);
+    }
+
+    /** 工具调用/diff 卡片的展开正文也必须能拖动选择复制: 正文点击不再被翻页拦截。 */
+    [Fact]
+    public async Task MouseDrag_SelectsTextInsideExpandedToolDiffCard()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        using var chat = new ChatWindow(ctx, agent, home);
+        var callId = ToolCallId.Create("call-copy");
+        agent.Session.Append(new TurnStartPayload(1));
+        var callSeq = agent.Session.Seq;
+        agent.Session.Append(new ToolCallPayload(
+            1, 1, callId, "str_replace_editor", """{"command":"str_replace","path":"src/sample.cs"}"""));
+        using var meta = System.Text.Json.JsonDocument.Parse(
+            """{"card":"diff","title":"edit src/sample.cs","diffs":[{"path":"src/sample.cs","oldText":"第一行\n第二行\n","newText":"第一行\n改过的第二行\n新增行\n"}]}""");
+        agent.Session.Append(
+            new ToolResultPayload(
+                1,
+                1,
+                MessageFactory.CreateToolResultMessage(callId, [new TextBlock("applied")], false),
+                null,
+                meta.RootElement.Clone()),
+            new SurfaceOp.Append(),
+            [callSeq]);
+        agent.Session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        chat.DrainUi();
+
+        // diff 卡片默认折叠: 先用键盘展开, 再在正文里拖动选择。
+        Press(chat, ConsoleKey.Tab);
+        Press(chat, ConsoleKey.Enter);
+        var layout = LayoutEngine.Calculate(120, 40);
+        var grid = new CellGrid(120, 40);
+        chat.Draw(grid, layout);
+        var rows = Rows(grid);
+        var row = rows.FindIndex(line => line.Contains("改过的第二行", StringComparison.Ordinal));
+        Assert.True(row >= 0, "展开的 diff 卡片正文应渲染在屏幕上");
+        var column = rows[row].IndexOf("改过的第二行", StringComparison.Ordinal);
+        var endColumn = column + "改过的第二行".Length - 1;
+
+        chat.HandleMouseClick(column, row, layout);
+        chat.HandleMouseDrag(endColumn, row, layout);
+        var selected = chat.HandleMouseRelease(endColumn, row, layout);
+
+        Assert.NotNull(selected);
+        Assert.Contains("改过的第二行", selected, StringComparison.Ordinal);
     }
 
     /** 双 Ctrl+C 退出: 键盘事件(C+Control)直投 HandleKey, 不依赖平台输入源。 */

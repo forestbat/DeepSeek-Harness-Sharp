@@ -8,6 +8,7 @@
       发布形态:默认 Release 为 JIT + partial 裁剪 + 自包含;AOT 属可选档,用 -p:PublishAot=true 命令行开启(见 README)。
     -->
     <PropertyGroup>
+        <IsPackable>false</IsPackable>
         <OutputType>Exe</OutputType>
         <AssemblyName>dsharp</AssemblyName>
         <TargetFramework>net11.0</TargetFramework>

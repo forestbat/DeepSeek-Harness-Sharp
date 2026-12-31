@@ -30,6 +30,7 @@ public sealed class LspWorkspace : IAsyncDisposable
     private readonly ConcurrentDictionary<string, LayerCache> _layers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Lazy<Task<IReadOnlyList<SymbolEdge>>>> _symbolReferences = new(StringComparer.Ordinal);
     private readonly LspLimits _limits;
+    private readonly Func<LanguageServerProfile, CancellationToken, Task<LspClientSession>> _startSession;
     private long _sessionClock;
     private int _disposed;
 
@@ -58,7 +59,8 @@ public sealed class LspWorkspace : IAsyncDisposable
         IDeclarationProvider? declarationProvider = null,
         IReferenceProvider? referenceProvider = null,
         IZoneProvider? zoneProvider = null,
-        LspLimits? limits = null)
+        LspLimits? limits = null,
+        Func<LanguageServerProfile, CancellationToken, Task<LspClientSession>>? sessionStarter = null)
     {
         _rootPath = Path.GetFullPath(rootPath);
         _options = options ?? new LspClientOptions(_rootPath);
@@ -70,6 +72,8 @@ public sealed class LspWorkspace : IAsyncDisposable
         _referenceProvider = referenceProvider;
         _zoneProvider = zoneProvider ?? new LanguageZoneProvider();
         _limits = limits ?? new LspLimits();
+        _startSession = sessionStarter ?? ((profile, cancellationToken) =>
+            LspClientFactory.StartAsync(profile, _options, cancellationToken));
         Index = new WorkspaceIndex(_rootPath);
     }
 
@@ -1021,27 +1025,37 @@ public sealed class LspWorkspace : IAsyncDisposable
         LanguageServerProfile profile,
         CancellationToken cancellationToken = default)
     {
-        var tick = Interlocked.Increment(ref _sessionClock);
-        var slot = _sessions.GetOrAdd(
-            profile.Id,
-            _ => new SessionSlot(new Lazy<Task<LspClientSession>>(
-                () => LspClientFactory.StartAsync(profile, _options, cancellationToken),
-                LazyThreadSafetyMode.ExecutionAndPublication)));
-        slot.Touch(tick);
-        LspClientSession session;
-        try
+        for (var attempt = 0; ; attempt++)
         {
-            session = await slot.Lazy.Value.ConfigureAwait(false);
-        }
-        catch
-        {
-            _sessions.TryRemove(profile.Id, out _);
-            throw;
-        }
+            var tick = Interlocked.Increment(ref _sessionClock);
+            var slot = _sessions.GetOrAdd(
+                profile.Id,
+                _ => new SessionSlot(new Lazy<Task<LspClientSession>>(
+                    () => _startSession(profile, cancellationToken),
+                    LazyThreadSafetyMode.ExecutionAndPublication)));
+            slot.Touch(tick);
+            LspClientSession session;
+            try
+            {
+                session = await slot.Lazy.Value.ConfigureAwait(false);
+            }
+            catch
+            {
+                _sessions.TryRemove(KeyValuePair.Create(profile.Id, slot));
+                throw;
+            }
 
-        // 一个工作区里的语言会话也有容量上限: 多语言项目同时查多门语言时按最久未用淘汰, 不按空闲时间。
-        EvictSessionsOverCapacity(profile.Id);
-        return session;
+            // 服务器进程退出/被杀后连接已关闭: 缓存里的会话不能再用, 换一份新进程自动拉起, 不让命令一直失败到有人重启。
+            if (!session.IsAlive && attempt == 0 && _sessions.TryRemove(KeyValuePair.Create(profile.Id, slot)))
+            {
+                CloseSession(slot);
+                continue;
+            }
+
+            // 一个工作区里的语言会话也有容量上限: 多语言项目同时查多门语言时按最久未用淘汰, 不按空闲时间。
+            EvictSessionsOverCapacity(profile.Id);
+            return session;
+        }
     }
 
     private void EvictSessionsOverCapacity(string currentProfileId)

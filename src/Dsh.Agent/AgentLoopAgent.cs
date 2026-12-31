@@ -61,6 +61,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     private readonly ConcurrentDictionary<MessageId, MessageAttribution> _attributions = [];
     private volatile MessageAttribution? _activeTurnAttribution;
     private readonly Action<Session, SessionEvent> _onSessionAppended;
+    private readonly ReferencedPluginsProjection _referencedPlugins;
 
     public MessageAttribution? ActiveTurnAttribution => _activeTurnAttribution;
     private PromptAssembly? _pendingAssembly;
@@ -101,6 +102,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         _systemPrompt = new SystemPromptProjection(session);
         _onSessionAppended = OnSessionAppended;
         session.Appended += _onSessionAppended;
+        _referencedPlugins = new ReferencedPluginsProjection(Ctx);
         SessionWorkingDirectory.TrackLinkedWorktree(session, ScopeKey);
     }
 
@@ -111,6 +113,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     {
         Session.Appended -= _onSessionAppended;
         Inbox.Dispose();
+        _referencedPlugins.Dispose();
         _runtimeContext.Dispose();
         SessionWorkingDirectory.UntrackLinkedWorktree(Session, ScopeKey);
     }
@@ -724,7 +727,8 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
 
             var finish = assembler.Finish;
             var failure = thrownFailure ?? FailureOf(finish);
-            if (failure is null && finish is FinishReason.Stop && assembler.Blocks().Count == 0)
+            var blocks = assembler.Blocks();
+            if (failure is null && finish is FinishReason.Stop && !HasAnswerContent(blocks))
                 failure = new LlmFailure(
                     "model returned a completed response with no content",
                     LlmFailureCodes.EmptyResponse);
@@ -770,7 +774,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
                     failure.Code));
             }
 
-            var message = MessageFactory.CreateAssistantMessage(assembler.Blocks(), request.Provider, request.Model, assembler.ReplayState?.Response);
+            var message = MessageFactory.CreateAssistantMessage(blocks, request.Provider, request.Model, assembler.ReplayState?.Response);
             Session.Append(
                 new AssistantMessagePayload(turn, step, message, assembler.Usage),
                 new SurfaceOp.Append(),
@@ -796,6 +800,11 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         FinishReason.Incomplete incomplete => new LlmFailure(incomplete.Detail, LlmFailureCodes.IncompleteStream),
         _ => null,
     };
+
+    /** 思维链不是给用户或下一步用的输出: 只有思维链的 stop 等于什么都没答出来, 不能算正常完成。 */
+    private static bool HasAnswerContent(IReadOnlyList<ContentBlock> blocks)
+        => blocks.Any(block => block is ToolCallBlock
+            || block is TextBlock text && !string.IsNullOrWhiteSpace(text.Text));
 
     /** 重试耗尽时把已经流出的半截文本落库并标注中断, 让用户至少能看到"已经说了什么"。 */
     private void PersistInterrupted(int turn, int step, GenerateOptions request, BlockAssembler assembler, IReadOnlyList<long> chunkSeqs)

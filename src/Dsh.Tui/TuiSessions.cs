@@ -21,6 +21,20 @@ public interface ITuiSessions
     /** `/session`、`@` 引用与总览用的会话目录(不含子代理会话)。 */
     Task<IReadOnlyList<MentionSessionInfo>> ListAsync(CancellationToken cancellationToken);
 
+    /** Returns full session summaries including read/unread and failure completion metadata. */
+    Task<IReadOnlyList<RemoteSessionSummary>> ListSummariesAsync(CancellationToken cancellationToken);
+
+    Task<RemoteInboxMutationResult?> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken);
+
+    Task<RemoteInboxMutationResult?> CancelQueuedMessageAsync(string sessionId, string messageId, CancellationToken cancellationToken);
+
+    Task<RemoteSessionSummary?> SetSessionReadStateAsync(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread, CancellationToken cancellationToken);
+
+    /** Records a local turn completion so standalone TUI mode tracks unread completion indicators. */
+    void RecordLocalCompletion(string sessionId, bool failed);
+
+    event Action? SummariesChanged;
+
     Task DeleteAsync(string sessionId, CancellationToken cancellationToken);
 
     Task RenameAsync(string sessionId, string title, CancellationToken cancellationToken);
@@ -64,10 +78,19 @@ public readonly record struct TuiSessionView(Session Session, IDisposable Lifeti
 /** 本进程就是 harness: 会话目录与动作都在本地库上。 */
 public sealed class LocalTuiSessions(ISessionPersistence? persistence, AgentRegistry registry, Context ctx) : ITuiSessions
 {
+    private readonly Dictionary<string, (int CompletedTurn, bool LastFailed, int ReadTurn, bool ManualUnread)> _readStates = new(StringComparer.Ordinal);
+    private readonly Lock _stateGate = new();
     private Action? _changed;
+    private Action? _summariesChanged;
 
     /** 本地进程自己跑着这些子代理: 第一次有人订阅时挂上运行时的全局"树变了"通知(登记随组合释放)。 */
     private Func<bool>? _treeChanges;
+
+    public event Action? SummariesChanged
+    {
+        add => _summariesChanged += value;
+        remove => _summariesChanged -= value;
+    }
 
     public event Action? SubagentsChanged
     {
@@ -102,6 +125,102 @@ public sealed class LocalTuiSessions(ISessionPersistence? persistence, AgentRegi
                 result.Add(info);
         }
         return Task.FromResult<IReadOnlyList<MentionSessionInfo>>(result);
+    }
+
+    public Task<IReadOnlyList<RemoteSessionSummary>> ListSummariesAsync(CancellationToken cancellationToken)
+    {
+        var byId = new Dictionary<string, RemoteSessionSummary>(StringComparer.OrdinalIgnoreCase);
+        foreach (var snapshot in persistence?.List() ?? [])
+        {
+            if (snapshot.Header.IsSubagent || snapshot.EventCount == 0)
+                continue;
+            byId[snapshot.Header.Id.Value] = WithLocalState(new RemoteSessionSummary(
+                snapshot.Header.Id.Value, HostSessionKinds.Harness, HostAgentKinds.Dsharp,
+                snapshot.Header.Cwd, snapshot.Header.Title, HostSessionStatuses.Exited,
+                snapshot.Header.CreatedAt, snapshot.Header.CreatedAt, 0, null));
+        }
+        foreach (var agent in registry.List())
+        {
+            if (agent.Session.Header.IsSubagent)
+                continue;
+            var header = agent.Session.Header;
+            byId[agent.Id.Value] = WithLocalState(new RemoteSessionSummary(
+                agent.Id.Value, HostSessionKinds.Harness, HostAgentKinds.Dsharp,
+                header.Cwd, header.Title,
+                agent.Status == AgentStatus.Running ? HostSessionStatuses.Running : HostSessionStatuses.Idle,
+                header.CreatedAt, header.CreatedAt, 0, null));
+        }
+        return Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. byId.Values.OrderByDescending(item => item.LastActivityAt)]);
+    }
+
+    public Task<RemoteInboxMutationResult?> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            throw new ArgumentException("queued message text cannot be empty", nameof(text));
+        if (registry.Get(SessionId.Create(sessionId)) is not AgentLoopAgent loop)
+            return Task.FromResult<RemoteInboxMutationResult?>(new RemoteInboxMutationResult(false, "unavailable"));
+        var updated = loop.Inbox.ReplaceText(MessageId.Create(messageId), text);
+        return Task.FromResult<RemoteInboxMutationResult?>(new RemoteInboxMutationResult(updated, updated ? "edited" : "consumed"));
+    }
+
+    public Task<RemoteInboxMutationResult?> CancelQueuedMessageAsync(string sessionId, string messageId, CancellationToken cancellationToken)
+    {
+        if (registry.Get(SessionId.Create(sessionId)) is not AgentLoopAgent loop)
+            return Task.FromResult<RemoteInboxMutationResult?>(new RemoteInboxMutationResult(false, "unavailable"));
+        var removed = loop.Inbox.Remove(MessageId.Create(messageId));
+        return Task.FromResult<RemoteInboxMutationResult?>(new RemoteInboxMutationResult(removed, removed ? "canceled" : "consumed"));
+    }
+
+    public Task<RemoteSessionSummary?> SetSessionReadStateAsync(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread, CancellationToken cancellationToken)
+    {
+        RemoteSessionSummary? summary;
+        lock (_stateGate)
+        {
+            var current = _readStates.GetValueOrDefault(sessionId);
+            var readTurn = acknowledgeThroughTurn is { } through
+                ? Math.Max(current.ReadTurn, Math.Min(through, current.CompletedTurn))
+                : current.ReadTurn;
+            var unread = manualUnread ?? (acknowledgeThroughTurn is not null ? false : current.ManualUnread);
+            _readStates[sessionId] = (current.CompletedTurn, current.LastFailed, readTurn, unread);
+            var agent = registry.Get(SessionId.Create(sessionId));
+            var header = agent?.Session.Header ?? persistence?.Stat(SessionId.Create(sessionId))?.Header;
+            summary = header is null ? null : WithLocalStateLocked(new RemoteSessionSummary(
+                header.Id.Value, HostSessionKinds.Harness, HostAgentKinds.Dsharp,
+                header.Cwd, header.Title,
+                agent is null ? HostSessionStatuses.Exited : (agent.Status == AgentStatus.Running ? HostSessionStatuses.Running : HostSessionStatuses.Idle),
+                header.CreatedAt, header.CreatedAt, 0, null));
+        }
+        _summariesChanged?.Invoke();
+        return Task.FromResult(summary);
+    }
+
+    public void RecordLocalCompletion(string sessionId, bool failed)
+    {
+        lock (_stateGate)
+        {
+            var current = _readStates.GetValueOrDefault(sessionId);
+            _readStates[sessionId] = (current.CompletedTurn + 1, failed, current.ReadTurn, current.ManualUnread);
+        }
+        _summariesChanged?.Invoke();
+    }
+
+    private RemoteSessionSummary WithLocalState(RemoteSessionSummary summary)
+    {
+        lock (_stateGate)
+            return WithLocalStateLocked(summary);
+    }
+
+    private RemoteSessionSummary WithLocalStateLocked(RemoteSessionSummary summary)
+    {
+        if (!_readStates.TryGetValue(summary.SessionId, out var state))
+            return summary;
+        return summary with
+        {
+            CompletedTurn = state.CompletedTurn,
+            LastCompletionFailed = state.LastFailed,
+            ReadTurn = state.ReadTurn,
+            ManualUnread = state.ManualUnread,
+        };
     }
 
     public Task DeleteAsync(string sessionId, CancellationToken cancellationToken)
@@ -168,15 +287,19 @@ public sealed class LocalTuiSessions(ISessionPersistence? persistence, AgentRegi
 public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSessions
 {
     private Action? _changed;
+    private Action? _summariesChanged;
 
     /** 宿主主动推"子代理树变了"的订阅任务; 由友好的启动点 `Start` 拉起(字段初始化器读不到 _changed)。 */
     private Task? _pushes;
+    private Task? _summaryPushes;
 
     /**
      * 开始跟随宿主推来的"子代理树变了": 子代理跑在宿主里, 本地收不到它的开始/结束 ——
      * 只靠按键或切会话触发刷新的话, 别人开的子代理要很久之后才看得到。
      */
-    public void Start() => _pushes ??= Task.Run(async () =>
+    public void Start() => StartSubagentPushes();
+
+    private void StartSubagentPushes() => _pushes ??= Task.Run(async () =>
     {
         try
         {
@@ -188,12 +311,34 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
         }
     });
 
+    private void StartSummaryPushes() => _summaryPushes ??= Task.Run(async () =>
+    {
+        try
+        {
+            await foreach (var _ in host.HostSessionChangesAsync())
+                _summariesChanged?.Invoke();
+        }
+        catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException)
+        {
+        }
+    });
+
+    public event Action? SummariesChanged
+    {
+        add
+        {
+            _summariesChanged += value;
+            StartSummaryPushes();
+        }
+        remove => _summariesChanged -= value;
+    }
+
     public event Action? SubagentsChanged
     {
         add
         {
             _changed += value;
-            Start();
+            StartSubagentPushes();
         }
         remove => _changed -= value;
     }
@@ -208,6 +353,25 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
                 .Select(session => new MentionSessionInfo(
                     session.SessionId, session.Title, session.Summary, session.CreatedAt)),
         ];
+    }
+
+    public async Task<IReadOnlyList<RemoteSessionSummary>> ListSummariesAsync(CancellationToken cancellationToken)
+    {
+        var sessions = await host.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
+        return [.. sessions.Where(session => !session.Header.IsSubagent)];
+    }
+
+    public async Task<RemoteInboxMutationResult?> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken)
+        => await host.SessionEditing.EditQueuedMessageAsync(sessionId, messageId, text, cancellationToken).ConfigureAwait(false);
+
+    public async Task<RemoteInboxMutationResult?> CancelQueuedMessageAsync(string sessionId, string messageId, CancellationToken cancellationToken)
+        => await host.SessionEditing.CancelQueuedMessageAsync(sessionId, messageId, cancellationToken).ConfigureAwait(false);
+
+    public async Task<RemoteSessionSummary?> SetSessionReadStateAsync(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread, CancellationToken cancellationToken)
+        => await host.SessionEditing.SetSessionReadStateAsync(sessionId, acknowledgeThroughTurn, manualUnread, cancellationToken).ConfigureAwait(false);
+
+    public void RecordLocalCompletion(string sessionId, bool failed)
+    {
     }
 
     public Task DeleteAsync(string sessionId, CancellationToken cancellationToken)

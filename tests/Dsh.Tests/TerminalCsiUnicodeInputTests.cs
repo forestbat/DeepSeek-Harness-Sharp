@@ -175,4 +175,62 @@ public class TerminalCsiUnicodeInputTests
         Assert.True(parser.TryFlushPendingEscape(out var input));
         Assert.Equal(ConsoleKey.Escape, input.Key.Key);
     }
+
+    /**
+     * kitty 键盘协议把功能键(翻页/Home/End/小键盘等)写成私有区码点的 CSI-u。
+     * 它们是按键而不是文本: 落进输入框就会显示成一个个缺字形的方框(实测 57421/57423/57424/57422 全成了输入区乱码)。
+     */
+    [Theory]
+    [InlineData("\u001b[57421u", ConsoleKey.PageUp)]
+    [InlineData("\u001b[57422u", ConsoleKey.PageDown)]
+    [InlineData("\u001b[57423u", ConsoleKey.Home)]
+    [InlineData("\u001b[57424u", ConsoleKey.End)]
+    [InlineData("\u001b[57425u", ConsoleKey.Insert)]
+    [InlineData("\u001b[57426u", ConsoleKey.Delete)]
+    [InlineData("\u001b[57419u", ConsoleKey.UpArrow)]
+    [InlineData("\u001b[57420u", ConsoleKey.DownArrow)]
+    [InlineData("\u001b[57414u", ConsoleKey.Enter)]
+    [InlineData("\u001b[57400u", ConsoleKey.NumPad1)]
+    public void Kitty_Functional_Key_Pua_Codepoint_Is_A_Named_Key_Not_Text(string sequence, ConsoleKey expected)
+    {
+        var parser = Parser(sequence);
+
+        Assert.True(parser.TryParse(out var input));
+        Assert.Equal(expected, input.Key.Key);
+        Assert.Equal('\0', input.Key.KeyChar);
+    }
+
+    [Fact]
+    public void Kitty_Functional_Key_Keeps_Its_Modifiers()
+    {
+        var parser = Parser("\u001b[57421;2u");
+
+        Assert.True(parser.TryParse(out var input));
+        Assert.Equal(ConsoleKey.PageUp, input.Key.Key);
+        Assert.Equal('\0', input.Key.KeyChar);
+        Assert.True((input.Key.Modifiers & ConsoleModifiers.Shift) != 0);
+    }
+
+    [Fact]
+    public void Kitty_Functional_Key_Press_Event_Form_Is_A_Key()
+    {
+        var parser = Parser("\u001b[57421;1:1u");
+
+        Assert.True(parser.TryParse(out var input));
+        Assert.Equal(ConsoleKey.PageUp, input.Key.Key);
+        Assert.False(input.Key.KeyChar >= ' ');
+    }
+
+    [Fact]
+    public void Kitty_Unmapped_Pua_And_Modifier_Keys_Are_Dropped_And_Following_Text_Survives()
+    {
+        // 57441 = 左 Shift(修饰键), 57392 = F29(本进程不认): 两者都不是文本, 丢弃后可打印字符照常到达。
+        var parser = Parser("\u001b[57441u\u001b[57392uab");
+
+        Assert.True(parser.TryParse(out var first));
+        Assert.Equal('a', first.Key.KeyChar);
+        Assert.True(parser.TryParse(out var second));
+        Assert.Equal('b', second.Key.KeyChar);
+        Assert.False(parser.TryParse(out _));
+    }
 }

@@ -62,6 +62,24 @@ internal sealed class HostSessionEditingMethods(
         return await backend.SearchSessionsAsync(request.Query, request.Limit, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<RemoteInboxMutationResult> EditQueuedMessageAsync(RemoteInboxEditRequest request, CancellationToken cancellationToken)
+    {
+        await AuthorizeSessionAsync(request.SessionId, HostAction.MutateSession, cancellationToken).ConfigureAwait(false);
+        return await backend.EditQueuedMessageAsync(request.SessionId, request.MessageId, request.Text, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<RemoteInboxMutationResult> CancelQueuedMessageAsync(RemoteInboxCancelRequest request, CancellationToken cancellationToken)
+    {
+        await AuthorizeSessionAsync(request.SessionId, HostAction.MutateSession, cancellationToken).ConfigureAwait(false);
+        return await backend.CancelQueuedMessageAsync(request.SessionId, request.MessageId, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<RemoteSessionSummary> SetSessionReadStateAsync(RemoteSessionReadStateRequest request, CancellationToken cancellationToken)
+    {
+        await AuthorizeSessionAsync(request.SessionId, HostAction.MutateSession, cancellationToken).ConfigureAwait(false);
+        return await backend.SetSessionReadStateAsync(request.SessionId, request.AcknowledgeThroughTurn, request.ManualUnread, cancellationToken).ConfigureAwait(false);
+    }
+
     private Task AuthorizeSessionAsync(string sessionId, HostAction action, CancellationToken cancellationToken)
     {
         if (authorizeSessionAction is not null)

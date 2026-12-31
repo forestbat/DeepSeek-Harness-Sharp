@@ -79,6 +79,13 @@ public sealed class TerminalInputParser
     /** 认不出的键: 键名与字符同时为空, `TryParse` 据此丢弃整条序列(超出 BMP 的码点也走这里)。 */
     private static readonly ConsoleKeyInfo NoKey = new('\0', ConsoleKey.NoName, false, false, false);
 
+    /**
+     * kitty 键盘协议把没有 Unicode 码点的功能键(方向/翻页/小键盘/锁键等)写成私有区码点(57344-63743)。
+     * 按协议 "Functional key definitions" 表解成 ConsoleKey, 绝不能当文本落进输入框。
+     */
+    private const int FunctionalKeyCodeStart = 57344;
+    private const int FunctionalKeyCodeEnd = 63743;
+
     private readonly List<byte> _pending = [];
     private readonly Queue<TerminalInputEvent> _ready = new();
 
@@ -412,6 +419,8 @@ public sealed class TerminalInputParser
             return new ConsoleKeyInfo('\r', ConsoleKey.Enter, shift, alt, control);
         if (codePoint == 0x1b)
             return new ConsoleKeyInfo('\0', ConsoleKey.Escape, shift, alt, control);
+        if (codePoint is >= FunctionalKeyCodeStart and <= FunctionalKeyCodeEnd)
+            return FunctionalKey(codePoint, shift, alt, control);
         if (codePoint is < 0x20 or > 0xffff or >= 0xd800 and <= 0xdfff)
             return NoKey;
 
@@ -424,6 +433,59 @@ public sealed class TerminalInputParser
         if (character is >= 'A' and <= 'Z')
             return new ConsoleKeyInfo(control ? '\0' : character, ConsoleKey.A + (character - 'A'), shift, alt, control);
         return new ConsoleKeyInfo(character, ConsoleKey.NoName, shift, alt, control);
+    }
+
+    /** kitty 协议功能键码点 → 本进程认得的按键; 表外码点(媒体键/修饰键/未定义)丢弃。 */
+    private static ConsoleKeyInfo FunctionalKey(int codePoint, bool shift, bool alt, bool control)
+    {
+        var key = codePoint switch
+        {
+            57361 => ConsoleKey.PrintScreen,
+            57362 => ConsoleKey.Pause,
+            57363 => ConsoleKey.Applications,
+            57376 => ConsoleKey.F13,
+            57377 => ConsoleKey.F14,
+            57378 => ConsoleKey.F15,
+            57379 => ConsoleKey.F16,
+            57380 => ConsoleKey.F17,
+            57381 => ConsoleKey.F18,
+            57382 => ConsoleKey.F19,
+            57383 => ConsoleKey.F20,
+            57384 => ConsoleKey.F21,
+            57385 => ConsoleKey.F22,
+            57386 => ConsoleKey.F23,
+            57387 => ConsoleKey.F24,
+            57399 => ConsoleKey.NumPad0,
+            57400 => ConsoleKey.NumPad1,
+            57401 => ConsoleKey.NumPad2,
+            57402 => ConsoleKey.NumPad3,
+            57403 => ConsoleKey.NumPad4,
+            57404 => ConsoleKey.NumPad5,
+            57405 => ConsoleKey.NumPad6,
+            57406 => ConsoleKey.NumPad7,
+            57407 => ConsoleKey.NumPad8,
+            57408 => ConsoleKey.NumPad9,
+            57409 => ConsoleKey.Decimal,
+            57410 => ConsoleKey.Divide,
+            57411 => ConsoleKey.Multiply,
+            57412 => ConsoleKey.Subtract,
+            57413 => ConsoleKey.Add,
+            57414 => ConsoleKey.Enter,
+            57416 => ConsoleKey.Separator,
+            57417 => ConsoleKey.LeftArrow,
+            57418 => ConsoleKey.RightArrow,
+            57419 => ConsoleKey.UpArrow,
+            57420 => ConsoleKey.DownArrow,
+            57421 => ConsoleKey.PageUp,
+            57422 => ConsoleKey.PageDown,
+            57423 => ConsoleKey.Home,
+            57424 => ConsoleKey.End,
+            57425 => ConsoleKey.Insert,
+            57426 => ConsoleKey.Delete,
+            57427 => ConsoleKey.Clear,
+            _ => ConsoleKey.NoName,
+        };
+        return key == ConsoleKey.NoName ? NoKey : new ConsoleKeyInfo('\0', key, shift, alt, control);
     }
 }
 
