@@ -720,9 +720,12 @@ public sealed partial class SettingsViewModel : ObservableObject
         GpuAdapter = SelectedGpuAdapterOption?.Value ?? GpuPreference.AutoAdapter;
         _gui.Save(_gui.Load() with
         {
-            GpuEnabled = GpuEnabled,
-            GpuBackend = SelectedGpuBackend,
-            GpuAdapter = GpuAdapter,
+            Gpu = new GuiGpuSettings
+            {
+                Enabled = GpuEnabled,
+                Backend = SelectedGpuBackend,
+                Adapter = GpuAdapter,
+            },
             CloseAction = SelectedCloseAction,
         });
         LoadGpuAdapters(GpuAdapter);

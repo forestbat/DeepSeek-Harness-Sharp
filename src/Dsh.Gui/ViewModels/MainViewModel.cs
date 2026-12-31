@@ -1610,14 +1610,20 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     public void SetStatus(string text) => StatusText = text;
 
     public void PersistWindowBounds(double width, double height, int x, int y, bool maximized)
-        => Gui.Save(Gui.Load() with
+    {
+        var current = Gui.Load();
+        Gui.Save(current with
         {
-            WindowWidth = width,
-            WindowHeight = height,
-            WindowX = x,
-            WindowY = y,
-            WindowMaximized = maximized,
+            Window = current.Window with
+            {
+                Width = width,
+                Height = height,
+                X = x,
+                Y = y,
+                Maximized = maximized,
+            },
         });
+    }
 
     private async Task<IReadOnlyList<string>> PickAsync(bool allowMultiple, bool folders)
         => FilePicker is null ? [] : await FilePicker(allowMultiple, folders);

@@ -45,13 +45,19 @@ public sealed class GuiSettingsTests : IDisposable
             FontSize = 15,
             WorkspaceView = GuiSettings.ViewFilesystem,
             CloseAction = GuiSettings.CloseQuit,
-            GpuEnabled = false,
-            GpuBackend = "software",
-            GpuAdapter = "NVIDIA GeForce RTX 4060 Laptop GPU",
-            WindowWidth = 1180,
-            WindowHeight = 760,
-            WindowX = -12,
-            WindowMaximized = true,
+            Gpu = new GuiGpuSettings
+            {
+                Enabled = false,
+                Backend = "software",
+                Adapter = "NVIDIA GeForce RTX 4060 Laptop GPU",
+            },
+            Window = new GuiWindowSettings
+            {
+                Width = 1180,
+                Height = 760,
+                X = -12,
+                Maximized = true,
+            },
             SidebarVisible = false,
             SidebarNavigationCollapsed = true,
             DashboardLayout = GuiSettings.LayoutDetails,
