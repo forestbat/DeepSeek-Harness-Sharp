@@ -251,28 +251,46 @@ internal static class WindowsAclBatchPlanner
         if (!Directory.Exists(rootPath) && !File.Exists(rootPath))
             return;
         using var hint = OpenVolumeHint(rootPath);
-        await Parallel.ForEachAsync(changes, new ParallelOptions
+        var byDirectory = new Dictionary<string, List<WindowsAclBatchChange>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var change in changes)
+        {
+            var parent = ParentRelative(change.RelativePath);
+            if (!byDirectory.TryGetValue(parent, out var batch))
+                byDirectory[parent] = batch = [];
+            batch.Add(change);
+        }
+        await Parallel.ForEachAsync(byDirectory.Values, new ParallelOptions
         {
             CancellationToken = cancellationToken,
             MaxDegreeOfParallelism = maxDegree,
-        }, (change, token) =>
+        }, (batch, token) =>
         {
             token.ThrowIfCancellationRequested();
-            try
+            foreach (var change in batch)
             {
-                using var handle = OpenById(hint, change.FileId, change.IsDirectory, isRefs);
-                RestoreToHandle(handle, change.OldDacl, change.OldControlFlags);
-            }
-            catch (IOException)
-            {
-                // objects deleted during the sandbox lifetime no longer need restoration
-            }
-            catch (Win32Exception)
-            {
-                // objects deleted during the sandbox lifetime no longer need restoration
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    using var handle = OpenById(hint, change.FileId, change.IsDirectory, isRefs);
+                    RestoreToHandle(handle, change.OldDacl, change.OldControlFlags);
+                }
+                catch (IOException)
+                {
+                    // objects deleted during the sandbox lifetime no longer need restoration
+                }
+                catch (Win32Exception)
+                {
+                    // objects deleted during the sandbox lifetime no longer need restoration
+                }
             }
             return ValueTask.CompletedTask;
         }).ConfigureAwait(false);
+    }
+
+    private static string ParentRelative(string relative)
+    {
+        var separator = relative.LastIndexOf('\\');
+        return separator <= 0 ? "." : relative[..separator];
     }
 
     public static int RepairFromUsn(string rootPath, SecurityIdentifier sid, int accessMask,
