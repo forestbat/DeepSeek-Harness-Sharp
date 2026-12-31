@@ -89,6 +89,13 @@ public sealed partial class DecisionViewModel : ObservableObject
         return viewModel;
     }
 
+    public string? BuildIncompleteDraftSummary()
+        => ChoicePromptState.FormatUnfinishedSummary(Questions.Select(question =>
+        {
+            var label = string.IsNullOrWhiteSpace(question.Header) ? question.Question : question.Header;
+            return (label, question.State.SelectedLabels(), (string?)question.CustomText, question.State.HasDraft);
+        }));
+
     public AskUserQuestionAnswer? BuildAnswer()
         => Questions.Count == 0 || Questions.Any(question => !question.IsAnswered)
             ? null : new([.. Questions.Select(question => question.BuildAnswer())]);

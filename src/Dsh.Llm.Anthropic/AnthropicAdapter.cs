@@ -71,6 +71,21 @@ public sealed class AnthropicAdapter : LlmAdapter
 
     public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, ProviderTypes.AnthropicMessages);
 
+    public override LlmProviderConnection? Connection => new(
+        ProviderTypes.AnthropicMessages,
+        _baseUrl,
+        ConnectionCredentialAsync,
+        RequestBody: _requestBody);
+
+    /** Messages API 的联网搜索按 x-api-key 提交 API key: 把适配器内部回退用的 Bearer 换成 ApiKey 方案。 */
+    private async Task<LlmCredential> ConnectionCredentialAsync(CancellationToken cancellationToken)
+    {
+        var credential = await ResolveCredentialAsync(cancellationToken).ConfigureAwait(false);
+        return credential.Scheme == LlmCredentialScheme.Bearer
+            ? new LlmCredential(credential.Token, LlmCredentialScheme.ApiKey, credential.ExtraHeaders)
+            : credential;
+    }
+
     /** 可列出的模型 = settings 声明/models.dev 目录 ∪ 端点 /v1/models 自报的(中转站只能从端点知道自己的模型)。 */
     public override IReadOnlyList<LlmModelInfo> ListModels()
     {

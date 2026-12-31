@@ -69,6 +69,17 @@ public interface ILlmProviderPresetCatalog
     IReadOnlyList<LlmProviderPreset> ListAll();
 }
 
+/**
+ * 适配器对外暴露的连接信息: 模型请求与依附该 provider 的联网搜索共用同一端点与凭据,
+ * 用户选哪家 provider 就在哪家计费。ResolveCredential 走与模型请求相同的凭据解析。
+ */
+public sealed record LlmProviderConnection(
+    string Wire,
+    string BaseUrl,
+    Func<CancellationToken, Task<LlmCredential>> ResolveCredential,
+    string? ApiStyle = null,
+    JsonObject? RequestBody = null);
+
 /** 适配器插件在 Apply 中登记它:宿主按 provider 的 wire 类型选择工厂并构造适配器。 */
 public interface ILlmAdapterFactory
 {

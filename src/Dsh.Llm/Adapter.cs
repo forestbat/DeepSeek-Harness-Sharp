@@ -183,6 +183,9 @@ public abstract class LlmAdapter
 
     public abstract ResolvedRetryPolicy ProviderRetryPolicy { get; }
 
+    /** provider 自己的端点与凭据来源; 不支持 provider 侧能力(如联网搜索)时为 null。 */
+    public virtual LlmProviderConnection? Connection => null;
+
     public abstract IAsyncEnumerable<StreamChunk> Stream(GenerateOptions options, CancellationToken cancellationToken);
 
     public virtual IReadOnlyList<LlmModelInfo> ListModels() => [];

@@ -8,6 +8,7 @@
   <Import Project="..\Dsh.Host\Dsh.Host.Publish.targets" />
 
   <PropertyGroup>
+    <IsPackable>false</IsPackable>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net11.0</TargetFramework>
     <RootNamespace>Dsh.Gui.Host</RootNamespace>

@@ -11,6 +11,8 @@ public sealed class DeepSeekSearchProviderOptions
     public string? ApiKey { get; init; }
     /** 没写字面 apiKey 时的凭据来源: 账号令牌走 x-dsh-auth-token, API Key 走 Bearer。 */
     public Func<Task<LlmCredential?>>? ResolveCredential { get; init; }
+    /** 错误信息里称呼这次搜索的来源: 显式引擎叫 DeepSeek search, provider 自己的搜索带 provider 名。 */
+    public string Label { get; init; } = "DeepSeek search";
     public string BaseUrl { get; init; } = "https://api.deepseek.com/anthropic/v1";
     public string Model { get; init; } = "deepseek-flash";
     public string ApiVersion { get; init; } = "2023-06-01";
@@ -31,6 +33,10 @@ public sealed class DeepSeekSearchConfig
     public int MaxUses { get; init; } = 5;
 }
 
+/**
+ * Messages API 风格的 provider 侧联网搜索(web_search_20250305 工具): DeepSeek 与 Anthropic 的 Messages 端点共用这套协议。
+ * 显式引擎 deepseek-official 用它; 跟随会话模型 provider 的默认搜索也复用它, 但端点和凭据来自那个 provider 的连接。
+ */
 public sealed class DeepSeekSearchProvider : IWebSearchProvider
 {
     public const string ProviderId = "deepseek-official";
@@ -51,6 +57,14 @@ public sealed class DeepSeekSearchProvider : IWebSearchProvider
     }
 
     public string Id => ProviderId;
+
+    /** 显式引擎: 默认搜索跟随会话模型 provider, 不点名就不该由它接到任何模型的调用。 */
+    public bool ImplicitCandidate => false;
+
+    /** 用独立的 DeepSeek 账号/API key 计费, 不跟随会话模型 provider。 */
+    public bool BilledSeparately => true;
+
+    public string Description => "DeepSeek account or API-key web search (bills DeepSeek directly, not the selected model provider).";
 
     public bool Available()
     {
@@ -109,19 +123,19 @@ public sealed class DeepSeekSearchProvider : IWebSearchProvider
         }
         catch (Exception error)
         {
-            throw SearchEndpointError(endpoint, $"DeepSeek search request failed: {error.Message}", error);
+            throw SearchEndpointError(endpoint, $"{options.Label} request failed: {error.Message}", error);
         }
 
         using (response)
         {
             if (IsRedirectStatus((int)response.StatusCode))
             {
-                throw SearchEndpointError(endpoint, $"DeepSeek search request failed: redirect response (HTTP {(int)response.StatusCode})");
+                throw SearchEndpointError(endpoint, $"{options.Label} request failed: redirect response (HTTP {(int)response.StatusCode})");
             }
 
             if (!response.IsSuccessStatusCode)
             {
-                var message = $"DeepSeek API error (HTTP {(int)response.StatusCode})";
+                var message = $"{options.Label} error (HTTP {(int)response.StatusCode})";
                 try
                 {
                     await using var errorStream = await response.Content.ReadAsStreamAsync(signal).ConfigureAwait(false);
@@ -158,7 +172,7 @@ public sealed class DeepSeekSearchProvider : IWebSearchProvider
             }
             catch (Exception error)
             {
-                throw SearchEndpointError(endpoint, $"DeepSeek returned an unprocessable response body: {error.Message}", error);
+                throw SearchEndpointError(endpoint, $"{options.Label} returned an unprocessable response body: {error.Message}", error);
             }
         }
     }
@@ -203,7 +217,7 @@ public sealed class DeepSeekSearchProvider : IWebSearchProvider
         if (resultBlocks.Count == 0)
         {
             throw new WebError(
-                "DeepSeek returned no web_search_tool_result blocks; the request may not have triggered native web search",
+                "the endpoint returned no web_search_tool_result blocks; the request may not have triggered native web search",
                 WebErrorCodes.ProviderError);
         }
 
@@ -273,19 +287,19 @@ public sealed class DeepSeekSearchProvider : IWebSearchProvider
         }
         catch (Exception error)
         {
-            throw new WebError($"DeepSeek search credential resolution failed: {error.Message}", WebErrorCodes.ProviderError, error);
+            throw new WebError($"{options.Label} credential resolution failed: {error.Message}", WebErrorCodes.ProviderError, error);
         }
         if (resolved is not null && resolved.Token.Length > 0)
             return resolved;
         var reference = "DEEPSEEK_API_KEY";
         throw new WebError(
-            $"DeepSeek search has no credential: sign in with the DeepSeek account, store an API key for \"{reference}\""
+            $"{options.Label} has no credential: sign in with the DeepSeek account, store an API key for \"{reference}\""
             + " through the credentials service, export it in the launching environment, or set a literal"
             + " \"apiKey\" in the web-search-deepseek config",
             WebErrorCodes.CredentialMissing);
     }
 
-    private static async Task<T> Abortable<T>(Task<T> operation, CancellationToken signal)
+    private async Task<T> Abortable<T>(Task<T> operation, CancellationToken signal)
     {
         if (signal.IsCancellationRequested)
             throw SearchAborted();
@@ -303,10 +317,10 @@ public sealed class DeepSeekSearchProvider : IWebSearchProvider
         return await tcs.Task.ConfigureAwait(false);
     }
 
-    private static WebError SearchAborted()
-        => new("DeepSeek search aborted", WebErrorCodes.Aborted);
+    private WebError SearchAborted()
+        => new($"{_resolveOptions().Label} aborted", WebErrorCodes.Aborted);
 
-    private static void ThrowIfAborted(CancellationToken signal)
+    private void ThrowIfAborted(CancellationToken signal)
     {
         if (signal.IsCancellationRequested)
             throw SearchAborted();
