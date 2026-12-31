@@ -32,12 +32,33 @@ public sealed class RefsDirectoryIndex : IDirectoryIndex
         var cachePath = DirectoryIndexCache.GetCachePath(rootPath);
         var cursor = RefsUsnJournal.TryQuery(mountPoint);
         if (cursor is { } cachedCursor
-            && DirectoryIndexCache.TryLoad(cachePath, rootPath, cachedCursor, directoryReady, cancellationToken)
+            && DirectoryIndexCache.TryLoad(cachePath, rootPath, cachedCursor, null, cancellationToken,
+                allowCursorAdvance: true)
                 is { } cachedIndex)
-            return new RefsDirectoryIndex(cachedIndex.Directories, cachedIndex.RootId, cachedIndex.EntryCount)
+        {
+            var reusable = cachedIndex.CachedNextUsn <= cachedCursor.NextUsn;
+            if (reusable && cachedIndex.CachedNextUsn != cachedCursor.NextUsn)
             {
-                Diagnostics = "cache_hit",
-            };
+                var changes = RefsUsnJournal.ReadChanges(mountPoint,
+                    new RefsUsnJournal.Cursor(cachedCursor.JournalId, cachedIndex.CachedNextUsn,
+                        cachedCursor.LowestValidUsn),
+                    cachedCursor.NextUsn);
+                reusable = changes is not null && changes.Count == 0;
+            }
+            if (reusable)
+            {
+                if (cachedIndex.CachedNextUsn != cachedCursor.NextUsn)
+                    DirectoryIndexCache.TrySave(cachePath, rootPath, cachedCursor, cachedIndex.Directories,
+                        cachedIndex.RootId, cachedIndex.EntryCount);
+                if (directoryReady is not null)
+                    foreach (var (relative, entries) in cachedIndex.Directories)
+                        directoryReady(relative, entries);
+                return new RefsDirectoryIndex(cachedIndex.Directories, cachedIndex.RootId, cachedIndex.EntryCount)
+                {
+                    Diagnostics = "cache_hit",
+                };
+            }
+        }
         using var volume = RawVolume.OpenReadOnly(mountPoint);
         var reader = RefsReadOnlyImage.OpenForIndex(volume);
         var phaseWatch = System.Diagnostics.Stopwatch.StartNew();

@@ -74,7 +74,8 @@ internal static class WindowsAclBatchPlanner
                 try
                 {
                     using var handle = OpenById(hint, target.FileId, target.IsDirectory, isRefs);
-                    ApplyToHandle(handle, target.IsDirectory, sid, accessMask, out var oldDacl, out var oldControlFlags);
+                    ApplyToHandle(handle, target.IsDirectory, sid, accessMask, out var oldDacl, out var oldControlFlags,
+                        preserveAutoInherit: false);
                     changes.Add(new WindowsAclBatchChange(target.FileId, target.IsDirectory, target.Relative, oldDacl,
                         oldControlFlags));
                 }
@@ -341,7 +342,7 @@ internal static class WindowsAclBatchPlanner
     }
 
     private static void ApplyToHandle(SafeFileHandle handle, bool isDirectory, SecurityIdentifier sid, int accessMask,
-        out byte[]? oldDaclBytes, out ushort oldControlFlags)
+        out byte[]? oldDaclBytes, out ushort oldControlFlags, bool preserveAutoInherit = true)
     {
         oldDaclBytes = WindowsAclNative.ReadAclBytes(handle, WindowsAclNative.DaclSecurityInformation,
             out oldControlFlags, "read the object DACL for online batch authorization.");
@@ -356,7 +357,7 @@ internal static class WindowsAclBatchPlanner
         }
         var updated = WindowsAclEditor.SetSidAccess(original, sid, accessMask, isDirectory);
         WindowsAclNative.WriteDacl(handle, updated, oldControlFlags, WindowsAclNative.DaclControl.Preserve,
-            "cannot write the object DACL with NtSetSecurityObject.");
+            "cannot write the object DACL with NtSetSecurityObject.", preserveAutoInherit);
     }
 
     private static void RestoreToHandle(SafeFileHandle handle, byte[]? oldDaclBytes, ushort oldControlFlags)

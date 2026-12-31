@@ -32,8 +32,10 @@ internal static class RefsUsnJournal
                 if (!Win32.DeviceIoControl(handle, QueryUsnJournal, 0, 0, output, 80, out var returned, 0)
                     || returned < 48)
                     return null;
+                var firstUsn = Marshal.ReadInt64(output, 8);
+                var lowestValidUsn = Marshal.ReadInt64(output, 24);
                 return new Cursor(Marshal.ReadInt64(output, 0), Marshal.ReadInt64(output, 16),
-                    Marshal.ReadInt64(output, 24));
+                    Math.Max(firstUsn, lowestValidUsn));
             }
             finally
             {
@@ -63,7 +65,7 @@ internal static class RefsUsnJournal
             while (startUsn < targetNextUsn)
             {
                 Marshal.WriteInt64(input, 0, startUsn);
-                Marshal.WriteInt32(input, 8, unchecked((int)0xFFFFFFFF));
+                Marshal.WriteInt32(input, 8, unchecked((int)(0xFFFFFFFFu & ~SecurityChangeReason)));
                 Marshal.WriteInt32(input, 12, 0);
                 Marshal.WriteInt64(input, 16, 0);
                 Marshal.WriteInt64(input, 24, 0);
@@ -94,8 +96,6 @@ internal static class RefsUsnJournal
                 if (nextUsn <= startUsn)
                     break;
                 startUsn = nextUsn;
-                if (returned < OutputBufferSize)
-                    break;
             }
             return startUsn >= targetNextUsn ? changes : null;
         }
