@@ -29,8 +29,11 @@ public sealed class WebError : HarnessException
     }
 }
 
-/** Engine names a search provider id; null routes to the configured or the single general-purpose provider. */
-public sealed record WebSearchRequest(string Query, int? MaxResults = null, string? Engine = null);
+/** 这次搜索依附的会话模型路由: 没点名 engine 时优先用该 provider 自己的联网搜索, 保证计费同源。 */
+public sealed record WebSearchRoute(string Provider, string Model, string? SessionId = null);
+
+/** Engine names a search provider id; null routes to the configured, the model provider's, or the single general-purpose provider. */
+public sealed record WebSearchRequest(string Query, int? MaxResults = null, string? Engine = null, WebSearchRoute? Route = null);
 
 public sealed record WebSearchSource(string Url, string? Title = null, string? Snippet = null, string? PublishedAt = null);
 
@@ -56,6 +59,9 @@ public interface IWebProvider
 {
     string Id { get; }
     bool Available();
+
+    /** True: 该提供方用独立于会话模型 provider 的付费账号计费, 只供显式配置或点名, 不列进提示词的可选引擎。 */
+    bool BilledSeparately => false;
 }
 
 public interface IWebSearchProvider : IWebProvider

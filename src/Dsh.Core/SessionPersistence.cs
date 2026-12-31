@@ -231,7 +231,8 @@ public sealed record SurfaceFoldSnapshot(
     EpochHeader? RequestHeader = null,
     RequestContextPayload? RequestContext = null,
     ToolHistory? ToolHistory = null,
-    long? ToolHistoryLastSeq = null)
+    long? ToolHistoryLastSeq = null,
+    IReadOnlyList<ImageOffloadTarget>? OffloadedImages = null)
 {
     /** 快照只对"日志没变短、事件没变少"的日志有效。 */
     public bool Fits(long logLength, long totalEvents)
@@ -256,12 +257,14 @@ public sealed record SurfaceFoldSnapshot(
             return null;
         var keepToolHistory = ToolHistory is not null
             && (totalEvents >= TotalEvents || (ToolHistoryLastSeq is { } lastSeq && lastSeq < totalEvents));
+        var offloaded = OffloadedImages?.Where(target => target.Seq < totalEvents).ToList();
         return this with
         {
             Nodes = nodes,
             TotalEvents = totalEvents,
             ToolHistory = keepToolHistory ? ToolHistory : null,
             ToolHistoryLastSeq = keepToolHistory ? ToolHistoryLastSeq : null,
+            OffloadedImages = offloaded is { Count: > 0 } ? offloaded : null,
             MetaCache = keepToolHistory ? MetaCache : default,
         };
     }
@@ -296,7 +299,8 @@ internal sealed class SurfaceFoldMetaCache
             CloneHeader(fold.RequestHeader),
             fold.RequestContext,
             CloneHistory(fold.ToolHistory),
-            fold.ToolHistoryLastSeq);
+            fold.ToolHistoryLastSeq,
+            CloneOffloaded(fold.OffloadedImages));
         var encoded = JsonSerializer.SerializeToUtf8Bytes(snapshot, DshCoreJsonContext.Default.SurfaceFoldMeta);
         lock (_gate)
             _cached = (snapshot, encoded);
@@ -307,7 +311,8 @@ internal sealed class SurfaceFoldMetaCache
         => c.ToolHistoryLastSeq == f.ToolHistoryLastSeq
             && Equals(c.RequestContext, f.RequestContext)
             && HeaderMatches(c.RequestHeader, f.RequestHeader)
-            && HistoryMatches(c.ToolHistory, f.ToolHistory);
+            && HistoryMatches(c.ToolHistory, f.ToolHistory)
+            && OffloadedMatches(c.OffloadedImages, f.OffloadedImages);
 
     private static bool HeaderMatches(EpochHeader? a, EpochHeader? b)
         => a is null || b is null
@@ -335,6 +340,22 @@ internal sealed class SurfaceFoldMetaCache
         return true;
     }
 
+    private static bool OffloadedMatches(IReadOnlyList<ImageOffloadTarget>? a, IReadOnlyList<ImageOffloadTarget>? b)
+    {
+        if (a is null || b is null) return a is null && b is null;
+        if (a.Count != b.Count) return false;
+        for (var i = 0; i < a.Count; i++)
+        {
+            var (oa, ob) = (a[i], b[i]);
+            if (oa.Seq != ob.Seq || oa.ImageIndexes.Count != ob.ImageIndexes.Count) return false;
+            for (var k = 0; k < oa.ImageIndexes.Count; k++)
+            {
+                if (oa.ImageIndexes[k] != ob.ImageIndexes[k]) return false;
+            }
+        }
+        return true;
+    }
+
     private static EpochHeader? CloneHeader(EpochHeader? h)
         => h is null ? null : h with { Config = h.Config.Stop is { } stop ? h.Config with { Stop = [.. stop] } : h.Config, Tools = CloneTools(h.Tools) };
 
@@ -358,6 +379,15 @@ internal sealed class SurfaceFoldMetaCache
             clone[i] = tools[i] with { Parameters = tools[i].Parameters is { } p ? (JsonObject)p.DeepClone() : null! };
         return clone;
     }
+
+    private static ImageOffloadTarget[]? CloneOffloaded(IReadOnlyList<ImageOffloadTarget>? items)
+    {
+        if (items is null) return null;
+        var clone = new ImageOffloadTarget[items.Count];
+        for (var i = 0; i < clone.Length; i++)
+            clone[i] = new(items[i].Seq, [.. items[i].ImageIndexes]);
+        return clone;
+    }
 }
 
 /** 折叠检查点的尾部信息: 尾窗里常常没有这几项折叠值, 带上它们才能少扫一遍前缀。 */
@@ -365,7 +395,8 @@ public sealed record SurfaceFoldMeta(
     EpochHeader? RequestHeader,
     RequestContextPayload? RequestContext,
     ToolHistory? ToolHistory = null,
-    long? ToolHistoryLastSeq = null);
+    long? ToolHistoryLastSeq = null,
+    IReadOnlyList<ImageOffloadTarget>? OffloadedImages = null);
 
 public static class SessionPersistenceMetadata
 {

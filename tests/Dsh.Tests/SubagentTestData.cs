@@ -15,7 +15,9 @@ internal static class SubagentTestData
         long createdAt,
         int depth = 1,
         string mode = SubagentDescriptorPayload.OneShotMode,
-        bool withToolCall = false)
+        bool withToolCall = false,
+        int toolTurns = 0,
+        int resultLines = 1)
     {
         var id = SessionId.Create($"session-sub-{Guid.NewGuid():N}");
         // 头部带身份(与 ChildComposition.ChildSessionHeader 一致): 宿主重启后只剩磁盘上的头部,
@@ -36,17 +38,21 @@ internal static class SubagentTestData
         };
         var session = store.Create(id, header: header);
         session.Append(new SubagentDescriptorPayload(SubagentDescriptorPayload.CurrentVersion, mode, "spawn", label));
-        if (withToolCall)
+        var turns = withToolCall ? 1 : 0;
+        turns = Math.Max(turns, toolTurns);
+        for (var turn = 1; turn <= turns; turn += 1)
         {
-            var callId = ToolCallId.Create($"call-{id.Value}");
-            session.Append(new TurnStartPayload(1));
+            var callId = ToolCallId.Create($"call-{id.Value}-{turn}");
+            session.Append(new TurnStartPayload(turn));
             var callSeq = session.Seq;
-            session.Append(new ToolCallPayload(1, 1, callId, "bash", """{"command":"echo child"}"""));
+            session.Append(new ToolCallPayload(turn, 1, callId, "bash", """{"command":"echo child"}"""));
+            var text = string.Join('\n', Enumerable.Range(0, resultLines)
+                .Select(line => $"child-out {turn}-{line}: a long result line that makes the card expand a lot."));
             session.Append(
-                new ToolResultPayload(1, 1, MessageFactory.CreateToolResultMessage(callId, [new TextBlock("child-out")], false)),
+                new ToolResultPayload(turn, 1, MessageFactory.CreateToolResultMessage(callId, [new TextBlock(text)], false)),
                 new SurfaceOp.Append(),
                 [callSeq]);
-            session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+            session.Append(new TurnEndPayload(turn, new TurnEndReason.Completed()));
         }
         return session;
     }

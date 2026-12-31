@@ -325,6 +325,66 @@ public sealed class ChatScrollStabilityTests
         }
     });
 
+    /**
+     * 末尾收起折叠后给的那段底部留白, 用户离开末尾时必须能正常收回。
+     * 收回要在 ScrollChanged 里改列表的 Margin 并强制排版, 排版结束时的 LayoutUpdated 又会同步抛一次 ScrollChanged;
+     * 按旧留白重入判断会再次收回、再排版, 无限递归直到栈溢出(UI 线程崩溃)。
+     */
+    [Fact]
+    public async Task ScrollingAwayAfterCollapsingAtTheTail_KeepsTheViewportStill() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var scene = await ChatScene.CreateAsync();
+        // 末尾补一条可折叠消息和一条尾行: 在末尾展开再收起它, 收起会把文档变短、视口被钳到新的末尾,
+        // 折叠锚点只能靠底部留白把被点那条放回原处。
+        var foldable = new MessageViewModel("结果", ChatScene.LongText(0), MessageKind.Result, false);
+        scene.ViewModel.Messages.Add(foldable);
+        scene.ViewModel.Messages.Add(new MessageViewModel("助手", "尾行", MessageKind.Assistant, false));
+        scene.Render();
+        scene.ScrollToEnd();
+        scene.Settle();
+
+        scene.Tap(FoldButton(scene, foldable));
+        scene.Settle();
+        Assert.True(foldable.IsExpanded, "precondition: the tail message must expand");
+        for (var attempt = 0; attempt < 12; attempt++)
+        {
+            if (scene.Scroll.Offset.Y >= Math.Max(0, scene.Scroll.Extent.Height - scene.Scroll.Viewport.Height) - 1)
+                break;
+            scene.Wheel(-6);
+            scene.Render();
+        }
+        Assert.True(scene.Scroll.Offset.Y >= Math.Max(0, scene.Scroll.Extent.Height - scene.Scroll.Viewport.Height) - 1,
+            "precondition: the user must be at the tail before collapsing");
+
+        scene.Tap(FoldButton(scene, foldable));
+        scene.Settle();
+        Assert.False(foldable.IsExpanded, "precondition: the tail message must collapse");
+
+        var streaming = scene.LastStreamingMessage();
+        scene.Wheel(20);
+        scene.Render();
+        Assert.True(scene.Scroll.Offset.Y < scene.Scroll.Extent.Height - scene.Scroll.Viewport.Height - 100,
+            "precondition: the user must be well away from the tail after scrolling up");
+        var (anchor, anchorTop) = scene.TopVisible();
+
+        for (var chunk = 0; chunk < 3; chunk++)
+        {
+            streaming.Append($"\n留白收回后继续输出 {chunk}");
+            streaming.FlushPending();
+            scene.Render();
+            AssertStill(scene, anchor, anchorTop, $"streaming after slack release {chunk}", StreamingTolerance);
+            Assert.True(scene.Scroll.Offset.Y < scene.Scroll.Extent.Height - scene.Scroll.Viewport.Height - 50,
+                $"streaming dragged the viewport back to the tail: offset {scene.Scroll.Offset.Y:0} "
+                + $"/ max {Math.Max(0, scene.Scroll.Extent.Height - scene.Scroll.Viewport.Height):0}");
+        }
+    });
+
+    private static Button FoldButton(ChatScene scene, MessageViewModel message)
+        => scene.List.GetVisualDescendants().OfType<Button>()
+            .First(candidate => candidate is { IsEffectivelyVisible: true }
+                && ReferenceEquals(candidate.DataContext, message)
+                && candidate.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == message.FoldLabel));
+
     /** 视口离末尾 24px 以内就算"跟随中"(与 ChatView 的贴底容差同一量级)。 */
     private const double TailTolerance = 24;
 

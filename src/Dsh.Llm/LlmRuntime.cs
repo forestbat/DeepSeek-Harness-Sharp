@@ -161,6 +161,16 @@ public sealed class LlmRuntime : Service
         return WithSessionModelInfo(info, provider, model, sessionId);
     }
 
+    /** 该 provider 的连接信息: 先认会话级绑定; 没有登记适配器或适配器不提供连接时返回 null。 */
+    public LlmProviderConnection? ConnectionOf(string provider, string? sessionId = null)
+    {
+        if (string.IsNullOrWhiteSpace(provider))
+            return null;
+        if (sessionId is not null && TrySessionAdapter(sessionId, provider, out var scoped))
+            return scoped.Adapter.Connection;
+        return _adapters.TryGetValue(provider, out var registration) ? registration.Adapter.Connection : null;
+    }
+
     /**
      * 上下文窗口: 先取目录(models.dev 快照/adapter 声明), 目录没有这个模型时问端点自己。
      * 自动压缩用它算触发阈值; 都拿不到才返回 null, 由调用方决定怎么降级。
@@ -299,9 +309,14 @@ public sealed class LlmRuntime : Service
             var withTools = ReferenceEquals(toolProjected.Messages, options.Messages) && ReferenceEquals(toolProjected.Tools, options.Tools)
                 ? options
                 : options.WithProjection(toolProjected.Messages, toolProjected.Tools);
+            // Offloaded images are projected before missing/text-only fallbacks so durable offload decisions never emit missing-attachment warnings.
+            var attachmentStore = Ctx.Get<IAttachmentStore>("attachments", false);
+            var offloadedProjected = OffloadedImages.Project(
+                withTools,
+                attachmentStore is null ? null : attachment => attachmentStore.TryResolveReadPath(attachment.AttachmentId));
             // 先补缺字节的图(会话里引用了、盘上已没有), 再按模型能力决定要不要把图换成纯文本提示。
             var request = TextOnlyImages.Project(
-                MissingImages.Project(withTools, message => Ctx.LoggerFor("llm").Warn(message)),
+                MissingImages.Project(offloadedProjected, message => Ctx.LoggerFor("llm").Warn(message)),
                 modelInfo?.InputModalities);
             iterator = dispatch(request, options.Cancellation).GetAsyncEnumerator(options.Cancellation);
         }

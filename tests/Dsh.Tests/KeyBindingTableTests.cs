@@ -72,6 +72,8 @@ public sealed class KeyBindingTableTests
         Assert.All(Enum.GetValues<TuiAction>(), action => Assert.NotEmpty(table.Sequence(action)));
         Assert.Equal("Ctrl+X ,/.", table.Keys(TuiAction.PrevSession, TuiAction.NextSession));
         Assert.Equal("Ctrl+X 方向键/O", table.Keys(TuiAction.FocusLeft, TuiAction.FocusRight, TuiAction.FocusUp, TuiAction.FocusDown, TuiAction.FocusNextPane));
+        Assert.Equal("Ctrl+X H", KeyBindingTable.Format(table.Sequence(TuiAction.SplitPaneHorizontal)));
+        Assert.Equal("Ctrl+X V", KeyBindingTable.Format(table.Sequence(TuiAction.SplitPaneVertical)));
         Assert.Equal("Ctrl+X", table.Leader(TuiAction.SessionMenu));
         Assert.Equal("Ctrl+C", table.Leader(TuiAction.Interrupt));
         Assert.Equal("Ctrl+X W 总览 - + 分屏 - - 关闭", table.Line(new("总览", TuiAction.Overview), new("分屏", TuiAction.SplitPane), new("关闭", TuiAction.ClosePane)));
@@ -88,6 +90,19 @@ public sealed class KeyBindingTableTests
         Assert.Equal("Ctrl+X N", KeyBindingTable.Format(table.Sequence(TuiAction.NewSession)));
         Assert.Equal("F5 总览 - Ctrl+X Ctrl+S 分屏 - Ctrl+X - 关闭", table.Line(new("总览", TuiAction.Overview), new("分屏", TuiAction.SplitPane), new("关闭", TuiAction.ClosePane)));
         Assert.Contains(table.Describe(), line => line.StartsWith("overview", StringComparison.Ordinal) && line.Contains("F5") && line.Contains("(自定义)"));
+    }
+
+    [Fact]
+    public void Split_Direction_Actions_Are_Configurable()
+    {
+        var (table, warnings) = KeyBindingTable.Load(Keys(
+            ("splitPaneHorizontal", "F6"),
+            ("splitPaneVertical", "F7")));
+
+        Assert.Empty(warnings);
+        Assert.Equal("F6", KeyBindingTable.Format(table.Sequence(TuiAction.SplitPaneHorizontal)));
+        Assert.Equal("F7", KeyBindingTable.Format(table.Sequence(TuiAction.SplitPaneVertical)));
+        Assert.Contains(table.Describe(), line => line.StartsWith("splitPaneHorizontal", StringComparison.Ordinal) && line.Contains("F6"));
     }
 
     [Theory]

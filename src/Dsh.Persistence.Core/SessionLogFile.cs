@@ -324,7 +324,8 @@ public static class SessionLogFile
                 meta?.RequestHeader,
                 meta?.RequestContext,
                 meta?.ToolHistory,
-                meta?.ToolHistoryLastSeq);
+                meta?.ToolHistoryLastSeq,
+                meta?.OffloadedImages);
         }
         catch (Exception error) when (error is IOException or FormatException or UnauthorizedAccessException)
         {

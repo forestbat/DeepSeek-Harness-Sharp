@@ -21,10 +21,6 @@ public static class OwnerOnlyStorage
 {
     private const UnixFileMode OwnerFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
     private const UnixFileMode OwnerDirectoryMode = OwnerFileMode | UnixFileMode.UserExecute;
-    private const int WriteBufferSize = 4096;
-    private const int MaxVerifiedReadAttempts = 4;
-    private static readonly TimeSpan DefaultLockTimeout = TimeSpan.FromSeconds(5);
-    private const int DefaultLockRetryDelayMs = 10;
 
     /** Creates the directory, or tightens an existing one, so that only the owner can list or enter it. */
     public static void EnsureDirectory(string path)
@@ -86,7 +82,7 @@ public static class OwnerOnlyStorage
                 stream.Flush(flushToDisk: true);
             }
             ApplyTargetMode(temporary, path, unixMode, preserveExistingMode);
-            File.Move(temporary, path, overwrite: true);
+            FilePathAccess.RetryTransientIo(() => File.Move(temporary, path, overwrite: true));
         }
         catch
         {
@@ -101,7 +97,7 @@ public static class OwnerOnlyStorage
         if (Path.GetDirectoryName(targetPath) is { Length: > 0 } parent)
             Directory.CreateDirectory(parent);
         ApplyTargetMode(tempPath, targetPath, unixMode, preserveExistingMode: true);
-        File.Move(tempPath, targetPath, overwrite: true);
+        FilePathAccess.RetryTransientIo(() => File.Move(tempPath, targetPath, overwrite: true));
     }
 
     private static void ApplyTargetMode(string tempPath, string targetPath, UnixFileMode? unixMode, bool preserveExistingMode)
@@ -130,17 +126,17 @@ public static class OwnerOnlyStorage
     {
         if (string.IsNullOrWhiteSpace(lockPath) || !PrepareLockDirectory(lockPath, createDirectory))
             return null;
-        var limit = timeout ?? DefaultLockTimeout;
         var started = Stopwatch.GetTimestamp();
+        var spin = new SpinWait();
         while (true)
         {
             try
             {
                 return OpenLockStream(lockPath);
             }
-            catch (IOException) when (Stopwatch.GetElapsedTime(started) < limit)
+            catch (IOException) when (timeout is not { } limit || Stopwatch.GetElapsedTime(started) < limit)
             {
-                Thread.Sleep(DefaultLockRetryDelayMs);
+                spin.SpinOnce();
             }
         }
     }
@@ -214,26 +210,21 @@ public static class OwnerOnlyStorage
 
     private static (byte[] Bytes, FileStatStamp Stamp) ReadBytesWithVerifiedStamp(string path)
     {
-        byte[] lastBytes = [];
-        for (var attempt = 0; attempt < MaxVerifiedReadAttempts; attempt++)
+        var before = ReadStatStamp(path);
+        if (!before.Exists)
+            return ([], FileStatStamp.Missing);
+        byte[] bytes;
+        try
         {
-            var before = ReadStatStamp(path);
-            if (!before.Exists)
-                return ([], FileStatStamp.Missing);
-            try
-            {
-                lastBytes = File.ReadAllBytes(path);
-            }
-            catch (FileNotFoundException)
-            {
-                return ([], FileStatStamp.Missing);
-            }
-            var after = ReadStatStamp(path);
-            if (before == after)
-                return (lastBytes, after);
+            bytes = File.ReadAllBytes(path);
         }
-        // Leave stamp unverified when concurrent writers mutate across every retry so the next read re-checks disk.
-        return (lastBytes, FileStatStamp.Missing);
+        catch (FileNotFoundException)
+        {
+            return ([], FileStatStamp.Missing);
+        }
+        var after = ReadStatStamp(path);
+        // A concurrent replacement between the two stamps leaves the stamp unverified so the next read re-checks disk.
+        return before == after ? (bytes, after) : (bytes, FileStatStamp.Missing);
     }
 
     private static bool PrepareLockDirectory(string lockPath, bool createDirectory)
@@ -278,6 +269,6 @@ public static class OwnerOnlyStorage
         var owner = WindowsIdentity.GetCurrent().User
             ?? throw new InvalidOperationException("cannot resolve the current Windows user");
         security.AddAccessRule(new FileSystemAccessRule(owner, FileSystemRights.FullControl, AccessControlType.Allow));
-        return new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.FullControl, FileShare.None, WriteBufferSize, FileOptions.None, security);
+        return new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.FullControl, FileShare.None, Environment.SystemPageSize, FileOptions.None, security);
     }
 }

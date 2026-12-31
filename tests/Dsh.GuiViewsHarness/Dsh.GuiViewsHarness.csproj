@@ -5,6 +5,7 @@
     只用于测试, 不随产品发布; 主窗口与导航不经过这里。
   -->
   <PropertyGroup>
+    <IsPackable>false</IsPackable>
     <OutputType>Exe</OutputType>
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>

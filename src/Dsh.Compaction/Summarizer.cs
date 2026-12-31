@@ -151,10 +151,10 @@ public static class Summarizer
         ];
 
     /** 只有真正的失败才抛异常; MaxTokens 是"产出不完整但仍可用", 由调用方标记而不是直接失败。 */
-    private static HarnessException? FinishError(FinishReason finish) => finish switch
+    private static LlmException? FinishError(FinishReason finish) => finish switch
     {
-        FinishReason.Error error => new HarnessException(error.Failure.Message, error.Failure.Code),
-        FinishReason.Aborted aborted => new HarnessException(aborted.Failure.Message, aborted.Failure.Code),
+        FinishReason.Error error => new LlmException(error.Failure),
+        FinishReason.Aborted aborted => new LlmException(aborted.Failure),
         _ => null,
     };
 

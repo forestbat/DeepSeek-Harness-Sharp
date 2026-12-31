@@ -135,8 +135,13 @@ public sealed class ToolResultPruner : Service, IDisposable
         var candidates = new List<(long Seq, ToolResultPayload Payload)>();
         foreach (var seq in session.SurfaceManager.Nodes.ToList())
         {
-            if (session.EventAt(seq)?.Data is ToolResultPayload payload)
+            if (session.EventAt(seq) is { Data: ToolResultPayload } sessionEvent)
+            {
+                var payload = (ToolResultPayload)sessionEvent.Data;
+                if (session.DeriveEventMessage(sessionEvent) is ToolResultMessage derived)
+                    payload = payload with { Message = derived };
                 candidates.Add((seq, payload));
+            }
         }
 
         var pruned = new List<PrunedEntry>();

@@ -956,19 +956,31 @@ public class SubagentTests
     [Fact]
     public async Task BackgroundSubagent_PostsItsResultOnceEvenWithJobsAttached()
     {
-        using var fixture = new SubagentFixture(
-        [
-            _ => ToolCallAnswer("call-bg-3", "subagent", """{"description":"report task","prompt":"produce a report","run_in_background":true}"""),
-            _ => TextAnswer("the background report"),
-            _ => TextAnswer("parent continued after the notice"),
-            _ => TextAnswer("parent should not have been woken twice"),
-        ]);
+        const string parentId = "session-parent-single-notice";
+        var parentRequests = 0;
+        var childRequests = 0;
+        IReadOnlyList<StreamChunk> Script(GenerateOptions options)
+        {
+            if (options.SessionId?.Value == parentId)
+            {
+                Interlocked.Increment(ref parentRequests);
+                return TextAnswer("parent continued after the notice");
+            }
+            Interlocked.Increment(ref childRequests);
+            return TextAnswer("the background report");
+        }
+        using var fixture = new SubagentFixture(Enumerable.Repeat<Func<GenerateOptions, IReadOnlyList<StreamChunk>>>(Script, 8));
         _ = new Dsh.Jobs.LocalJobsService(fixture.Ctx);
         using var toolJobs = Dsh.Jobs.ToolJobs.Register(fixture.Ctx, new Dsh.Jobs.ToolJobsConfig());
-        var parent = await fixture.CreateParent("session-parent-single-notice");
+        var parent = await fixture.CreateParent(parentId);
 
-        parent.Followup(MessageFactory.CreateUserText("start"));
-        await parent.WhenIdle();
+        var queued = await ExecuteTool(fixture, "subagent", new JsonObject
+        {
+            ["description"] = "report task",
+            ["prompt"] = "produce a report",
+            ["run_in_background"] = true,
+        }, parent);
+        Assert.IsType<ToolExecutionResult.Success>(queued);
         await WaitForBackgroundNotice(parent);
         await parent.WhenIdle().WaitAsync(RunCompletionTimeout, TestContext.Current.CancellationToken);
 
@@ -983,8 +995,58 @@ public class SubagentTests
         Assert.DoesNotContain(
             parent.Session.SnapshotEvents().Select(sessionEvent => sessionEvent.Data).OfType<UserMessagePayload>(),
             payload => string.Concat(payload.Message.Content.OfType<TextBlock>().Select(block => block.Text)).Contains("job_output"));
-        // 父会话的两次请求(工具调用那一步 + 结果那一步)、子代理一次、通知带来的一回合: 再多一次就是重复投递。
-        Assert.Equal(4, fixture.Adapter.Requests.Count);
+        // 子代理一次请求 + 空闲父会话被结果通知唤醒的一回合: 再多一次就是重复投递。
+        Assert.Equal(1, childRequests);
+        Assert.Equal(1, parentRequests);
+        Assert.Equal(2, fixture.Adapter.Requests.Count);
+    }
+
+    /**
+     * 父会话回合还在跑时, 它可以通过 job_output 取走已完成的后台子代理结果;
+     * 不能再给同一结果排一条"已排队"的 Followup, 否则父回合收尾后会多跑一个回合。
+     */
+    [Fact]
+    public async Task BackgroundSubagent_ResultCollectedByRunningParent_DoesNotQueueAnotherFollowup()
+    {
+        const string parentId = "session-parent-busy-read";
+        var parentRequests = 0;
+        var childRequests = 0;
+        IReadOnlyList<StreamChunk> Script(GenerateOptions options)
+        {
+            if (options.SessionId?.Value == parentId)
+            {
+                return Interlocked.Increment(ref parentRequests) switch
+                {
+                    1 => ToolCallAnswer("call-bg-busy", "subagent",
+                        """{"description":"report task","prompt":"produce a report","run_in_background":true}"""),
+                    2 => ToolCallAnswer("call-bg-busy-output", "job_output",
+                        """{"job_id":"subagent-1","wait":true,"timeout_ms":5000}"""),
+                    3 => TextAnswer("parent done"),
+                    _ => TextAnswer("parent should not have been woken again"),
+                };
+            }
+            Interlocked.Increment(ref childRequests);
+            return TextAnswer("the background report");
+        }
+        using var fixture = new SubagentFixture(Enumerable.Repeat<Func<GenerateOptions, IReadOnlyList<StreamChunk>>>(Script, 8));
+        _ = new Dsh.Jobs.LocalJobsService(fixture.Ctx);
+        using var toolJobs = Dsh.Jobs.ToolJobs.Register(fixture.Ctx, new Dsh.Jobs.ToolJobsConfig());
+        var parent = await fixture.CreateParent(parentId);
+
+        parent.Followup(MessageFactory.CreateUserText("start"));
+        await parent.WhenIdle().WaitAsync(RunCompletionTimeout, TestContext.Current.CancellationToken);
+
+        Assert.Equal(3, parentRequests);
+        Assert.Equal(1, childRequests);
+        Assert.DoesNotContain(
+            parent.Session.SnapshotEvents().Select(sessionEvent => sessionEvent.Data)
+                .OfType<UserMessagePayload>()
+                .Select(payload => payload.Message),
+            BackgroundResultNotice.IsNotice);
+        var output = parent.Session.SnapshotEvents().Select(sessionEvent => sessionEvent.Data)
+            .OfType<ToolResultPayload>()
+            .LastOrDefault(payload => MessageText.Flatten(payload.Message.Content).Contains("the background report", StringComparison.Ordinal));
+        Assert.NotNull(output);
     }
 
     /**
