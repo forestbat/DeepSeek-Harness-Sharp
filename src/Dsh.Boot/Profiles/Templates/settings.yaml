@@ -901,7 +901,7 @@ plugins:
 #   侧边栏导航是否折叠为图标条
 #   sidebarNavigationCollapsed:
 #   侧边栏宽度(像素), 取值 200..480
-#   sidebarWidth: 300
+#   sidebarWidth: 308
 #   GPU 渲染设置, 重启生效
 #   gpu:
 #     是否启用 GPU 渲染; 关闭则用软件渲染
