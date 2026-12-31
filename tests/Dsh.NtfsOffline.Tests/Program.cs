@@ -213,6 +213,51 @@ if (OperatingSystem.IsWindows() && Directory.Exists(@"D:\"))
             && serial.InUse.Length > 5 && serial.InUse[5] && serial.IsDirectory[5]
             && serial.Children.TryGetValue(5, out var rootChildren) && rootChildren.Count > 0,
             "NTFS MFT parallel scan matches serial on real D: volume");
+        const string ntfsRoot = @"D:\riderprojects\DeepSeek-Harness-Sharp";
+        if (Directory.Exists(ntfsRoot))
+        {
+            var targeted = NtfsDirectoryIndex.TryBuildTargeted(ntfsRoot,
+                checked((long)AclTemplate.GetRecordNumber(ntfsRoot)), null, default);
+            var mftIndex = NtfsDirectoryIndex.BuildFromMft(ntfsRoot, null, default);
+            var same = targeted is not null
+                && targeted.Directories.Count == mftIndex.Directories.Count
+                && targeted.EntryCount == mftIndex.EntryCount
+                && targeted.Directories.All(pair => mftIndex.Directories.TryGetValue(pair.Key, out var expected)
+                    && pair.Value.Count == expected.Count
+                    && pair.Value.Zip(expected).All(item => item.First.Name == item.Second.Name
+                        && item.First.IsDirectory == item.Second.IsDirectory
+                        && item.First.FileAttributes == item.Second.FileAttributes
+                        && item.First.FileSize == item.Second.FileSize
+                        && item.First.CreationTime == item.Second.CreationTime
+                        && item.First.LastAccessTime == item.Second.LastAccessTime
+                        && item.First.LastWriteTime == item.Second.LastWriteTime
+                        && item.First.ChangeTime == item.Second.ChangeTime
+                        && item.First.FileId == item.Second.FileId
+                        && item.First.SecurityId == item.Second.SecurityId));
+            if (!same)
+            {
+                foreach (var pair in targeted?.Directories ?? [])
+                {
+                    if (!mftIndex.Directories.TryGetValue(pair.Key, out var expected))
+                    {
+                        Console.Error.WriteLine($"missing dir {pair.Key}");
+                        break;
+                    }
+                    var extra = pair.Value.Where(entry => !expected.Any(other => other.Name == entry.Name)).Take(3).ToList();
+                    var missing = expected.Where(entry => !pair.Value.Any(other => other.Name == entry.Name)).Take(3).ToList();
+                    if (extra.Count > 0 || missing.Count > 0)
+                    {
+                        Console.Error.WriteLine($"diff dir={pair.Key} extra={string.Join(',', extra.Select(e => e.Name))} "
+                            + $"missing={string.Join(',', missing.Select(e => e.Name))}");
+                        break;
+                    }
+                }
+                Console.Error.WriteLine($"targeted={targeted?.Directories.Count}/{(targeted is null ? "null" : targeted.EntryCount.ToString())} "
+                    + $"mft={mftIndex.Directories.Count}/{mftIndex.EntryCount} diagnostics={targeted?.Diagnostics} "
+                    + $"targeted_error={NtfsDirectoryIndex.LastTargetedError}");
+            }
+            Check(same, "NTFS targeted directory index matches MFT index on real D: subtree");
+        }
     }
     catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception)
     {

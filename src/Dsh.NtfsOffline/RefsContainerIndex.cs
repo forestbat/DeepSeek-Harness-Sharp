@@ -1,12 +1,23 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Text;
 
 namespace Dsh.NtfsOffline;
 
-/// <summary>Sequential metadata-container scanner that reconstructs ReFS directory B+ trees without random page reads.</summary>
+/// <summary>Targeted ReFS B+ page loader that reconstructs directory trees from only the pages reachable from the target root.</summary>
 internal static class RefsContainerIndex
 {
     internal static string LastError { get; private set; } = string.Empty;
+    private sealed class ScanCounters
+    {
+        public long ReadTicks;
+        public long ParseTicks;
+        public long BytesRead;
+        public long Reads;
+        public long PagesLoaded;
+    }
+    private readonly record struct PageRequest(string Key, long[] VirtualLcns, long[] PhysicalLcns, long ByteOffset,
+        int ByteLength);
     private sealed class ParsedNode
     {
         public bool IsInner { get; init; }
@@ -15,109 +26,171 @@ internal static class RefsContainerIndex
         public long SecurityId { get; init; }
     }
 
-    internal static RefsDirectoryIndex? TryBuild(RefsReadOnlyImage reader, string mountPoint, string rootPath,
+    internal static unsafe RefsDirectoryIndex? TryBuild(RefsReadOnlyImage reader, string mountPoint, string rootPath,
         Action<string, IReadOnlyList<DirectoryIndexEntry>>? directoryReady, CancellationToken cancellationToken)
     {
         try
         {
+            LastError = string.Empty;
             var watch = System.Diagnostics.Stopwatch.StartNew();
-            var containersById = reader.Containers.ToDictionary(container => container.Id);
             var nodes = new ConcurrentDictionary<string, ParsedNode>(StringComparer.Ordinal);
-            var scanned = new HashSet<long>();
-            var scannedContainerCount = 0;
-            long readTicks = 0, scanTicks = 0;
-            var bufferPool = new ConcurrentBag<byte[]>();
-            byte[] RentBuffer(int size)
+            var counters = new ScanCounters();
+            var containersTouched = new ConcurrentDictionary<long, byte>();
+            void LoadMissingNodes(IReadOnlyCollection<string> keys)
             {
-                while (bufferPool.TryTake(out var candidate))
-                    if (candidate.Length >= size)
-                        return candidate;
-                return new byte[size];
-            }
-            void ScanContainers(HashSet<long> requested)
-            {
-                var current = requested.Where(containerId => !scanned.Contains(containerId)
-                    && containersById.ContainsKey(containerId)).ToList();
-                if (current.Count == 0)
+                var requests = new List<PageRequest>(keys.Count);
+                var direct = new List<PageRequest>();
+                foreach (var key in keys)
+                {
+                    if (nodes.ContainsKey(key))
+                        continue;
+                    var virtualLcns = key.Split(',').Select(long.Parse).ToArray();
+                    if (virtualLcns.Length == 0)
+                        throw new InvalidDataException($"page key '{key}' is empty.");
+                    var physicalLcns = virtualLcns.Select(reader.Translate).ToArray();
+                    var contiguous = true;
+                    for (var index = 1; index < physicalLcns.Length; index++)
+                        if (physicalLcns[index] != physicalLcns[index - 1] + 1)
+                        {
+                            contiguous = false;
+                            break;
+                        }
+                    var request = new PageRequest(key, virtualLcns, physicalLcns,
+                        physicalLcns[0] * reader.ClusterSize, physicalLcns.Length * reader.ClusterSize);
+                    if (contiguous)
+                        requests.Add(request);
+                    else
+                        direct.Add(request);
+                }
+                if (requests.Count == 0 && direct.Count == 0)
                     return;
-                foreach (var containerId in current)
-                    scanned.Add(containerId);
-                var errors = new ConcurrentQueue<Exception>();
-                Parallel.ForEach(current, new ParallelOptions
+                var byContainer = new Dictionary<long, List<PageRequest>>();
+                foreach (var request in requests)
                 {
-                    MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount),
-                    CancellationToken = cancellationToken,
-                }, containerId =>
-                {
-                    try
+                    if (reader.FindContainer(request.PhysicalLcns[0]) is not { } container)
                     {
-                        if (!containersById.TryGetValue(containerId, out var container)
-                            || container.ClusterCount <= 0)
-                            return;
-                        var totalBytes = checked((int)(container.ClusterCount * reader.ClusterSize));
-                        var buffer = RentBuffer(totalBytes);
+                        direct.Add(request);
+                        continue;
+                    }
+                    if (!byContainer.TryGetValue(container.Id, out var list))
+                    {
+                        list = [];
+                        byContainer[container.Id] = list;
+                    }
+                    list.Add(request);
+                }
+                foreach (var containerId in byContainer.Keys)
+                    containersTouched.TryAdd(containerId, 0);
+                if (byContainer.Count > 0)
+                {
+                    var errors = new ConcurrentQueue<Exception>();
+                    Parallel.ForEach(byContainer, new ParallelOptions
+                    {
+                        MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount),
+                        CancellationToken = cancellationToken,
+                    }, group =>
+                    {
                         try
                         {
                             using var handle = reader.Volume.OpenReadOnlyHandle();
-                            var readWatch = System.Diagnostics.Stopwatch.GetTimestamp();
-                            const int readChunkBytes = 1 << 20;
-                            for (var offset = 0; offset < totalBytes; offset += readChunkBytes)
+                            var sorted = group.Value.OrderBy(static request => request.ByteOffset).ToList();
+                            var maxPageLength = group.Value.Max(static request => request.ByteLength);
+                            var index = 0;
+                            while (index < sorted.Count)
                             {
-                                var length = Math.Min(readChunkBytes, totalBytes - offset);
-                                RawVolume.ReadAt(handle, container.PhysicalStart * reader.ClusterSize + offset,
-                                    buffer.AsSpan(offset, length));
+                                cancellationToken.ThrowIfCancellationRequested();
+                                var first = sorted[index];
+                                var runStart = first.ByteOffset;
+                                var runEnd = first.ByteOffset + first.ByteLength;
+                                var end = index + 1;
+                                while (end < sorted.Count)
+                                {
+                                    var next = sorted[end];
+                                    if (next.ByteOffset > runEnd + maxPageLength)
+                                        break;
+                                    runEnd = Math.Max(runEnd, next.ByteOffset + next.ByteLength);
+                                    end++;
+                                }
+                                var length = checked((int)(runEnd - runStart));
+                                var buffer = ArrayPool<byte>.Shared.Rent(length);
+                                try
+                                {
+                                    var readStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                                    RawVolume.ReadAt(handle, runStart, buffer.AsSpan(0, length));
+                                    Interlocked.Add(ref counters.ReadTicks,
+                                        System.Diagnostics.Stopwatch.GetTimestamp() - readStart);
+                                    Interlocked.Add(ref counters.BytesRead, length);
+                                    Interlocked.Increment(ref counters.Reads);
+                                    fixed (byte* pointer = buffer)
+                                    {
+                                        for (var item = index; item < end; item++)
+                                        {
+                                            var request = sorted[item];
+                                            var pageOffset = checked((int)(request.ByteOffset - runStart));
+                                            var parseStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                                            ParseRequestedPage(reader, pointer, pageOffset, request, nodes);
+                                            Interlocked.Add(ref counters.ParseTicks,
+                                                System.Diagnostics.Stopwatch.GetTimestamp() - parseStart);
+                                            Interlocked.Increment(ref counters.PagesLoaded);
+                                        }
+                                    }
+                                }
+                                finally
+                                {
+                                    ArrayPool<byte>.Shared.Return(buffer);
+                                }
+                                index = end;
                             }
-                            Interlocked.Add(ref readTicks, System.Diagnostics.Stopwatch.GetTimestamp() - readWatch);
-                            var scanWatch = System.Diagnostics.Stopwatch.GetTimestamp();
-                            ScanContainer(reader, buffer, totalBytes, container, nodes);
-                            Interlocked.Add(ref scanTicks, System.Diagnostics.Stopwatch.GetTimestamp() - scanWatch);
-                            Interlocked.Increment(ref scannedContainerCount);
+                        }
+                        catch (Exception error)
+                        {
+                            errors.Enqueue(error);
+                        }
+                    });
+                    if (!errors.IsEmpty)
+                        throw new AggregateException(errors);
+                }
+                if (direct.Count > 0)
+                {
+                    using var handle = reader.Volume.OpenReadOnlyHandle();
+                    foreach (var request in direct)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var buffer = ArrayPool<byte>.Shared.Rent(request.ByteLength);
+                        try
+                        {
+                            var readStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                            for (var cluster = 0; cluster < request.PhysicalLcns.Length;)
+                            {
+                                var runEnd = cluster + 1;
+                                while (runEnd < request.PhysicalLcns.Length
+                                    && request.PhysicalLcns[runEnd] == request.PhysicalLcns[runEnd - 1] + 1)
+                                    runEnd++;
+                                var bytes = (runEnd - cluster) * reader.ClusterSize;
+                                RawVolume.ReadAt(handle, request.PhysicalLcns[cluster] * reader.ClusterSize,
+                                    buffer.AsSpan(cluster * reader.ClusterSize, bytes));
+                                cluster = runEnd;
+                            }
+                            Interlocked.Add(ref counters.ReadTicks,
+                                System.Diagnostics.Stopwatch.GetTimestamp() - readStart);
+                            Interlocked.Add(ref counters.BytesRead, request.ByteLength);
+                            fixed (byte* pointer = buffer)
+                            {
+                                var parseStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                                ParseRequestedPage(reader, pointer, 0, request, nodes);
+                                Interlocked.Add(ref counters.ParseTicks,
+                                    System.Diagnostics.Stopwatch.GetTimestamp() - parseStart);
+                            }
+                            Interlocked.Increment(ref counters.PagesLoaded);
                         }
                         finally
                         {
-                            bufferPool.Add(buffer);
+                            ArrayPool<byte>.Shared.Return(buffer);
                         }
                     }
-                    catch (Exception error)
-                    {
-                        errors.Enqueue(error);
-                    }
-                });
-                if (!errors.IsEmpty)
-                    throw new AggregateException(errors);
-            }
-            HashSet<long> ContainersForKeys(IEnumerable<string> keys)
-            {
-                var result = new HashSet<long>();
-                foreach (var key in keys)
-                {
-                    var first = key.Split(',')[0];
-                    if (!long.TryParse(first, out var virtualLcn))
-                        continue;
-                    var physical = reader.Translate(virtualLcn);
-                    if (reader.FindContainer(physical) is { } container)
-                        result.Add(container.Id);
                 }
-                return result;
             }
             var rootOid = reader.ResolveDirectory(mountPoint, rootPath);
-            var normalizedRoot = Path.GetFullPath(rootPath).TrimEnd('\\');
-            var normalizedMount = Path.GetFullPath(mountPoint).TrimEnd('\\');
-            var isTopLevel = string.Equals(normalizedRoot, normalizedMount, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(Path.GetDirectoryName(normalizedRoot)?.TrimEnd('\\'), normalizedMount,
-                    StringComparison.OrdinalIgnoreCase);
-            if (isTopLevel)
-            {
-                var initialContainers = new HashSet<long>();
-                foreach (var rootLcns in reader.ObjectRoots.Values)
-                {
-                    if (rootLcns.Length == 0)
-                        continue;
-                    if (reader.FindContainer(reader.Translate(rootLcns[0])) is { } initialContainer)
-                        initialContainers.Add(initialContainer.Id);
-                }
-                ScanContainers(initialContainers);
-            }
             var indexWatch = System.Diagnostics.Stopwatch.GetTimestamp();
             var directories = new Dictionary<string, List<DirectoryIndexEntry>>(StringComparer.OrdinalIgnoreCase);
             var directorySecurity = new Dictionary<long, long>();
@@ -168,10 +241,10 @@ internal static class RefsContainerIndex
                     if (missing.Count == 0)
                         break;
                     cancellationToken.ThrowIfCancellationRequested();
-                    ScanContainers(ContainersForKeys(missing));
+                    LoadMissingNodes(missing);
                     foreach (var key in missing)
-                        if (!nodes.ContainsKey(key) && !TryLoadMissingNode(reader, key, nodes))
-                            throw new InvalidDataException($"page {key} was not found in scanned ReFS containers.");
+                        if (!nodes.ContainsKey(key))
+                            throw new InvalidDataException($"page {key} was not found in its ReFS container.");
                 }
                 var next = new List<(long Oid, string Relative)>();
                 foreach (var (oid, relative) in candidates)
@@ -204,13 +277,14 @@ internal static class RefsContainerIndex
             var indexMs = (System.Diagnostics.Stopwatch.GetTimestamp() - indexWatch) * 1000 / frequency;
             return new RefsDirectoryIndex(directories, rootOid, entryCount)
             {
-                Diagnostics = $"container_scan containers={scannedContainerCount} nodes={nodes.Count} ms={watch.ElapsedMilliseconds} "
-                    + $"read_ms={readTicks * 1000 / frequency:F0} scan_ms={scanTicks * 1000 / frequency:F0} "
-                    + $"index_ms={indexMs:F0}",
+                Diagnostics = $"targeted_scan containers={containersTouched.Count} reads={counters.Reads} "
+                    + $"bytes={counters.BytesRead} nodes={nodes.Count} pages={counters.PagesLoaded} "
+                    + $"ms={watch.ElapsedMilliseconds} read_ms={counters.ReadTicks * 1000 / frequency:F0} "
+                    + $"parse_ms={counters.ParseTicks * 1000 / frequency:F0} index_ms={indexMs:F0}",
             };
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
-            or ArgumentException or OverflowException)
+            or ArgumentException or OverflowException or AggregateException)
         {
             LastError = $"{error.GetType().Name}: {error.Message}";
             return null;
@@ -234,11 +308,7 @@ internal static class RefsContainerIndex
             if (!visited.Add(key))
                 continue;
             if (!nodes.TryGetValue(key, out var node))
-            {
-                if (!TryLoadMissingNode(reader, key, nodes))
-                    throw new InvalidDataException($"page {key} was not found in scanned ReFS containers.");
-                node = nodes[key];
-            }
+                throw new InvalidDataException($"page {key} was not loaded for directory OID {oid:x}.");
             if (node.IsInner)
             {
                 for (var index = node.Children.Count - 1; index >= 0; index--)
@@ -267,99 +337,31 @@ internal static class RefsContainerIndex
         return string.Join(',', parts);
     }
 
-    private static unsafe bool TryLoadMissingNode(RefsReadOnlyImage reader, string key,
-        ConcurrentDictionary<string, ParsedNode> nodes)
+    private static unsafe void ParseRequestedPage(RefsReadOnlyImage reader, byte* pointer, int pageOffset,
+        PageRequest request, ConcurrentDictionary<string, ParsedNode> nodes)
     {
-        var lcns = key.Split(',').Select(long.Parse).ToArray();
-        if (lcns.Length == 0)
-            return false;
-        var physical = lcns.Select(reader.Translate).ToArray();
-        var pageBytes = physical.Length * reader.ClusterSize;
-        var buffer = new byte[pageBytes];
-        using var handle = reader.Volume.OpenReadOnlyHandle();
-        for (var index = 0; index < physical.Length;)
+        var pageEnd = pageOffset + request.ByteLength;
+        if (pointer[pageOffset] != (byte)'M' || pointer[pageOffset + 1] != (byte)'S'
+            || pointer[pageOffset + 2] != (byte)'B' || pointer[pageOffset + 3] != (byte)'+')
+            throw new InvalidDataException($"page {request.Key} does not start with MSB+.");
+        var recorded = new List<long>(4);
+        for (var index = 0; index < 4; index++)
         {
-            var runEnd = index + 1;
-            while (runEnd < physical.Length && physical[runEnd] == physical[runEnd - 1] + 1)
-                runEnd++;
-            RawVolume.ReadAt(handle, physical[index] * reader.ClusterSize,
-                buffer.AsSpan(index * reader.ClusterSize, (runEnd - index) * reader.ClusterSize));
-            index = runEnd;
+            var slot = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<long>(
+                ref pointer[pageOffset + 0x20 + index * 8]);
+            if (slot is not (0 or -1))
+                recorded.Add(slot);
         }
-        fixed (byte* pointer = buffer)
+        if (!recorded.SequenceEqual(request.VirtualLcns))
+            throw new InvalidDataException($"page {request.Key} self-address does not match its reference.");
+        for (var index = 0; index < recorded.Count; index++)
         {
-            if (pointer[0] != (byte)'M' || pointer[1] != (byte)'S' || pointer[2] != (byte)'B' || pointer[3] != (byte)'+')
-                return false;
-            return TryParseNode(reader, pointer, 0, pageBytes, lcns.ToList(), nodes);
+            if (reader.Translate(recorded[index]) != request.PhysicalLcns[index])
+                throw new InvalidDataException($"page {request.Key} physical address does not match its container.");
         }
-    }
-
-    private static unsafe void ScanContainer(RefsReadOnlyImage reader, byte[] buffer, int totalBytes,
-        RefsContainer container, ConcurrentDictionary<string, ParsedNode> nodes)
-    {
-        var clusterSize = reader.ClusterSize;
-        var clusterCount = checked((int)(container.ClusterCount));
-        fixed (byte* pointer = buffer)
-        {
-            var cluster = 0;
-            while (cluster < clusterCount)
-            {
-                var pageOffset = cluster * clusterSize;
-                if (pageOffset + 0x78 > totalBytes
-                    || pointer[pageOffset] != (byte)'M' || pointer[pageOffset + 1] != (byte)'S'
-                    || pointer[pageOffset + 2] != (byte)'B' || pointer[pageOffset + 3] != (byte)'+')
-                {
-                    cluster++;
-                    continue;
-                }
-                var slots = new long[4];
-                for (var index = 0; index < slots.Length; index++)
-                    slots[index] = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<long>(
-                        ref pointer[pageOffset + 0x20 + index * 8]);
-                var recorded = new List<long>(4);
-                foreach (var slot in slots)
-                    if (slot is not (0 or -1))
-                        recorded.Add(slot);
-                if (recorded.Count == 0 || cluster + recorded.Count > clusterCount)
-                {
-                    cluster++;
-                    continue;
-                }
-                var valid = true;
-                for (var index = 0; index < recorded.Count; index++)
-                {
-                    long translated;
-                    try
-                    {
-                        translated = reader.Translate(recorded[index]);
-                    }
-                    catch (InvalidDataException)
-                    {
-                        valid = false;
-                        break;
-                    }
-                    if (translated != container.PhysicalStart + cluster + index)
-                    {
-                        valid = false;
-                        break;
-                    }
-                }
-                if (!valid)
-                {
-                    cluster++;
-                    continue;
-                }
-                var pageBytes = recorded.Count * clusterSize;
-                var pageEnd = pageOffset + pageBytes;
-                if (pageEnd > totalBytes
-                    || !TryParseNode(reader, pointer, pageOffset, pageEnd, recorded, nodes))
-                {
-                    cluster++;
-                    continue;
-                }
-                cluster += recorded.Count;
-            }
-        }
+        if (!TryParseNode(reader, pointer, pageOffset, pageEnd, recorded, nodes)
+            || !nodes.ContainsKey(request.Key))
+            throw new InvalidDataException($"page {request.Key} has an invalid MSB+ node.");
     }
 
     private static unsafe bool TryParseNode(RefsReadOnlyImage reader, byte* pointer, int pageOffset, int pageEnd,

@@ -10,6 +10,8 @@ internal sealed class NtfsAttribute
     public const uint FileNameType = 0x30;
     public const uint SecurityDescriptorType = 0x50;
     public const uint DataType = 0x80;
+    public const uint IndexRootType = 0x90;
+    public const uint IndexAllocationType = 0xA0;
     public const uint BitmapType = 0xB0;
     public const uint EndType = 0xFFFFFFFF;
 

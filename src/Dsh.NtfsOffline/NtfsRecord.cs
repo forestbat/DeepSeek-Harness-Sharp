@@ -10,11 +10,18 @@ internal static class NtfsFixup
     private const int UsaCountField = 6;
     private const int UsaEntryBytes = 2;
     private static readonly byte[] FileSignature = Encoding.ASCII.GetBytes("FILE");
+    private static readonly byte[] IndexSignature = Encoding.ASCII.GetBytes("INDX");
 
     public static void Remove(Span<byte> record, int bytesPerSector)
+        => Remove(record, bytesPerSector, FileSignature);
+
+    public static void RemoveIndex(Span<byte> record, int bytesPerSector)
+        => Remove(record, bytesPerSector, IndexSignature);
+
+    private static void Remove(Span<byte> record, int bytesPerSector, ReadOnlySpan<byte> signature)
     {
-        if (!record.Slice(FileSignatureOffset, FileSignature.Length).SequenceEqual(FileSignature))
-            throw new InvalidDataException("The MFT record does not start with FILE.");
+        if (!record.Slice(FileSignatureOffset, signature.Length).SequenceEqual(signature))
+            throw new InvalidDataException($"The NTFS record does not start with {Encoding.ASCII.GetString(signature)}.");
         var usaOffset = BinaryPrimitives.ReadUInt16LittleEndian(record[UsaOffsetField..]);
         var usaCount = BinaryPrimitives.ReadUInt16LittleEndian(record[UsaCountField..]);
         if (usaCount < 2 || usaOffset + usaCount * UsaEntryBytes > record.Length)

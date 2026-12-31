@@ -421,7 +421,7 @@ internal static class Program
         var dirs = index.Directories.Values.Sum(entries => entries.Count(entry => entry.IsDirectory));
         await Console.Out.WriteLineAsync(
             $"ntfs-index root_record={index.RootRecord} directories={index.Directories.Count} entries={index.EntryCount} "
-            + $"files={files} dirs={dirs} ms={watch.ElapsedMilliseconds}").ConfigureAwait(false);
+            + $"files={files} dirs={dirs} ms={watch.ElapsedMilliseconds} {index.Diagnostics}").ConfigureAwait(false);
         return 0;
     }
 

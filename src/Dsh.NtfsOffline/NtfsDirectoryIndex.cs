@@ -29,7 +29,7 @@ public interface IDirectoryIndex
 }
 
 /// <summary>Builds a read-only directory tree index for a workspace subtree from the live NTFS MFT.</summary>
-public sealed class NtfsDirectoryIndex : IDirectoryIndex
+public sealed partial class NtfsDirectoryIndex : IDirectoryIndex
 {
     private readonly struct Node
     {
@@ -47,6 +47,7 @@ public sealed class NtfsDirectoryIndex : IDirectoryIndex
     public IReadOnlyDictionary<string, List<DirectoryIndexEntry>> Directories { get; }
     public ulong RootRecord { get; }
     public int EntryCount { get; }
+    internal string Diagnostics { get; set; } = string.Empty;
 
     private NtfsDirectoryIndex(IReadOnlyDictionary<string, List<DirectoryIndexEntry>> directories, ulong rootRecord, int entryCount)
     {
@@ -66,6 +67,27 @@ public sealed class NtfsDirectoryIndex : IDirectoryIndex
         var rootRecord = AclTemplate.GetRecordNumber(rootPath);
         if (TryLoadCache(rootPath, directoryReady, cancellationToken) is { } cached)
             return cached;
+        if (TryBuildTargeted(rootPath, checked((long)rootRecord), directoryReady, cancellationToken) is { } targeted)
+        {
+            if (RefsUsnJournal.TryQuery(mountPoint) is { } targetedCursor)
+                DirectoryIndexCache.TrySave(DirectoryIndexCache.GetCachePath(rootPath), rootPath, targetedCursor,
+                    targeted.Directories, checked((long)rootRecord), targeted.EntryCount);
+            return targeted;
+        }
+        var index = BuildFromMft(rootPath, directoryReady, cancellationToken);
+        if (RefsUsnJournal.TryQuery(mountPoint) is { } saveCursor)
+            DirectoryIndexCache.TrySave(DirectoryIndexCache.GetCachePath(rootPath), rootPath, saveCursor,
+                index.Directories, checked((long)rootRecord), index.EntryCount);
+        return index;
+    }
+
+    internal static NtfsDirectoryIndex BuildFromMft(string rootPath,
+        Action<string, IReadOnlyList<DirectoryIndexEntry>>? directoryReady = null,
+        CancellationToken cancellationToken = default)
+    {
+        rootPath = Path.GetFullPath(rootPath);
+        var mountPoint = Path.GetPathRoot(rootPath) ?? throw new ArgumentException("root path has no volume root", nameof(rootPath));
+        var rootRecord = AclTemplate.GetRecordNumber(rootPath);
         using var volume = RawVolume.OpenReadOnly(mountPoint);
         var mft = new NtfsMft(volume);
         var scan = NtfsMftScan.Scan(mft, cancellationToken);
@@ -127,10 +149,10 @@ public sealed class NtfsDirectoryIndex : IDirectoryIndex
             directories[relative] = entries;
             directoryReady?.Invoke(relative, entries);
         }
-        if (RefsUsnJournal.TryQuery(mountPoint) is { } saveCursor)
-            DirectoryIndexCache.TrySave(DirectoryIndexCache.GetCachePath(rootPath), rootPath, saveCursor, directories,
-                checked((long)rootRecord), entryCount);
-        return new NtfsDirectoryIndex(directories, rootRecord, entryCount);
+        return new NtfsDirectoryIndex(directories, rootRecord, entryCount)
+        {
+            Diagnostics = $"mft_scan targeted_error='{LastTargetedError}'",
+        };
     }
 
     public static IAsyncEnumerable<IndexedDirectory> StreamAsync(string rootPath,
@@ -162,7 +184,7 @@ public sealed class NtfsDirectoryIndex : IDirectoryIndex
         {
             if (cachedIndex.CachedNextUsn == cachedCursor.NextUsn)
                 return new NtfsDirectoryIndex(cachedIndex.Directories, checked((ulong)cachedIndex.RootId),
-                    cachedIndex.EntryCount);
+                    cachedIndex.EntryCount) { Diagnostics = "cache_hit" };
             var changes = RefsUsnJournal.ReadChanges(mountPoint,
                 new RefsUsnJournal.Cursor(cachedCursor.JournalId, cachedIndex.CachedNextUsn, cachedCursor.LowestValidUsn),
                 cachedCursor.NextUsn);
@@ -171,7 +193,7 @@ public sealed class NtfsDirectoryIndex : IDirectoryIndex
                 DirectoryIndexCache.TrySave(cachePath, rootPath, cachedCursor, cachedIndex.Directories,
                     cachedIndex.RootId, cachedIndex.EntryCount);
                 return new NtfsDirectoryIndex(cachedIndex.Directories, checked((ulong)cachedIndex.RootId),
-                    cachedIndex.EntryCount);
+                    cachedIndex.EntryCount) { Diagnostics = "cache_hit" };
             }
         }
         return null;
