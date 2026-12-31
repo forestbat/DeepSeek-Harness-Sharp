@@ -37,6 +37,7 @@ internal static class LspSearchTool
                     ["scope"] = LspToolSupport.StringParameter("workspace or stubs; defaults to workspace."),
                     ["expand"] = LspToolSupport.StringParameter("Stub name to expand into its symbol graph."),
                     ["index_path"] = LspToolSupport.StringParameter("Write the workspace index to this path after searching."),
+                    ["wait_ms"] = LspToolSupport.WaitParameter(),
                     ["limit"] = LspToolSupport.NumberParameter($"Page size (default {DefaultLimit})."),
                     ["cursor"] = LspToolSupport.NumberParameter("Offset to continue from, as returned by next."),
                 },
@@ -61,6 +62,19 @@ internal static class LspSearchTool
         if (path is null && !stubsOnly && LspLanguageDiscovery.FirstSourceFile(root, language) is { } anchor)
             await workspace.GetSnapshotAsync(anchor, null, call.Signal).ConfigureAwait(false);
         var matches = await MatchesAsync(workspace, args, call, language, query, stubsOnly).ConfigureAwait(false);
+        // 服务器还在加载时先答一份空结果: 给了预算就等加载结束再重问, 不把空结果当成答案。
+        var waitMs = Math.Max(0, LspToolSupport.Int(args, "wait_ms", 0));
+        if (!stubsOnly && waitMs > 0)
+        {
+            var deadline = Environment.TickCount64 + waitMs;
+            while (workspace.PendingWorkFor(language) is not null && Environment.TickCount64 < deadline)
+            {
+                await workspace.WaitForLanguagePendingAsync(language, LspToolSupport.Remaining(deadline), call.Signal)
+                    .ConfigureAwait(false);
+                matches = await MatchesAsync(workspace, args, call, language, query, stubsOnly).ConfigureAwait(false);
+            }
+        }
+
         var filtered = matches
             .Where(hit => kinds.Count == 0 || kinds.Contains(hit.Kind))
             .ToArray();

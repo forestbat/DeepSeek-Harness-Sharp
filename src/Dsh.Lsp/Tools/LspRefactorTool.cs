@@ -38,6 +38,7 @@ internal static class LspRefactorTool
                     ["new_name"] = LspToolSupport.StringParameter("Replacement name for rename."),
                     ["title"] = LspToolSupport.StringParameter("Code action title to apply."),
                     ["apply"] = LspToolSupport.BooleanParameter("Write the edit to disk; false previews only."),
+                    ["wait_ms"] = LspToolSupport.WaitParameter(),
                 },
                 "path",
                 "line"),
@@ -56,7 +57,7 @@ internal static class LspRefactorTool
             && LspToolSupport.RequireName(document, position, Name) is { Length: > 0 } unknownName)
             throw new ArgumentException(unknownName);
         var (workspace, _) = session.Resolve(args, call);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
+        var snapshot = await LspToolSupport.WaitForReadyAsync(workspace, path, args, call.Signal).ConfigureAwait(false);
         var apply = LspToolSupport.Bool(args, "apply");
         var candidates = action is "code_actions" or "apply_code_action"
             ? null
@@ -227,7 +228,7 @@ internal static class LspRefactorTool
     }
 
     /** 落盘前的诊断只作提示: 有问题的编辑照样如实报告, 由调用方决定下一步。 */
-    private static JsonObject Applied(WorkspaceEditApplyResult result, bool apply)
+    internal static JsonObject Applied(WorkspaceEditApplyResult result, bool apply)
         => new()
         {
             ["metadata"] = LspToolSupport.Metadata(
@@ -235,7 +236,7 @@ internal static class LspRefactorTool
                 result.Conflicted,
                 result.Conflicted ? "the edit conflicts with the current file contents" : null),
             ["applied"] = apply && result.IsValid,
-            ["written"] = apply,
+            ["written"] = apply && result.IsValid,
             ["documents"] = new JsonArray(result.Documents.Select(document => (JsonNode?)new JsonObject
             {
                 ["uri"] = document.Uri,
@@ -254,6 +255,9 @@ internal static class LspRefactorTool
                     ["command"] = command.Command,
                     ["error"] = command.Error,
                 }
+                : null,
+            ["pendingCommand"] = result.PendingCommand is { } pending
+                ? new JsonObject { ["command"] = pending.Command }
                 : null,
         };
 

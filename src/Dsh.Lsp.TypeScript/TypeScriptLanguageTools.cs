@@ -42,7 +42,7 @@ public sealed class TypeScriptLanguageTools(
             "flow narrowing"),
         Tool("flow",
             $"Return the control-flow graph for the {languageId} function enclosing a position: blocks, branches, loops, returns, exceptions and def-use. " + Coordinates,
-            ["path", "line", "end_line", "end_character"],
+            ["path", "line"],
             FlowAsync,
             "control flow"),
         Tool("project",
@@ -66,8 +66,10 @@ public sealed class TypeScriptLanguageTools(
             ["root"] = LspToolSupport.RootParameter(),
         };
         if (parameters.Contains("line"))
+        {
             properties["line"] = LspToolSupport.LineParameter();
-        properties["character"] = LspToolSupport.CharacterParameter();
+            properties["character"] = LspToolSupport.CharacterParameter();
+        }
         if (name == "type_members")
         {
             properties["depth"] = LspToolSupport.NumberParameter("How many member levels to expand (default 1): 1 lists this type's own members and renders member types by name only.");
@@ -243,8 +245,8 @@ public sealed class TypeScriptLanguageTools(
     private static JsonObject Metadata(string source, bool partial, string? error, string fallback)
         => LspToolSupport.Metadata(source, partial, error ?? (partial ? fallback : null));
 
-    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, LspToolCall call)
-        => LspToolSupport.LocateAsync(args, call, "typescript");
+    private Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, LspToolCall call)
+        => LspToolSupport.LocateAsync(args, call, languageId);
 
     private static JsonObject Flow(JsonElement element)
         => new()

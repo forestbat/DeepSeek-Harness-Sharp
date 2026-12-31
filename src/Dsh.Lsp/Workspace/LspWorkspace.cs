@@ -928,9 +928,12 @@ public sealed class LspWorkspace : IAsyncDisposable
         }
 
         var result = await ApplyCodeActionEditAsync(action, writeToDisk, cancellationToken).ConfigureAwait(false);
-        if (result.IsValid && action.Command is { } command)
-            result = result with { Command = await ExecuteCommandAsync(path, command, cancellationToken).ConfigureAwait(false) };
-        return result;
+        if (!result.IsValid || action.Command is not { } command)
+            return result;
+        // 预览不落盘也就不执行命令: 只把要跑的那条报出去, 由调用方决定是否 apply。
+        return writeToDisk
+            ? result with { Command = await ExecuteCommandAsync(path, command, cancellationToken).ConfigureAwait(false) }
+            : result with { PendingCommand = command };
     }
 
     public async Task<CommandExecutionResult> ExecuteCommandAsync(
@@ -1173,13 +1176,28 @@ public sealed class LspWorkspace : IAsyncDisposable
      *
      * 预算由调用方按自己的耐心给; 等不到就照实说还在加载, 不把"还在加载"说成"没有结果"。
      */
-    public async Task WaitForPendingAsync(string path, TimeSpan budget, CancellationToken cancellationToken = default)
+    public Task WaitForPendingAsync(string path, TimeSpan budget, CancellationToken cancellationToken = default)
+        => LanguageCatalog.FindByPath(Path.GetFullPath(path)) is { } profile
+            ? WaitForPendingOfAsync(profile.Id, budget, cancellationToken)
+            : Task.CompletedTask;
+
+    /** 按语言等待: search 用语言作锚点、没有文件路径时用它。 */
+    public Task WaitForLanguagePendingAsync(
+        string languageId,
+        TimeSpan budget,
+        CancellationToken cancellationToken = default)
+        => LanguageCatalog.FindByLanguageId(languageId) is { } profile
+            ? WaitForPendingOfAsync(profile.Id, budget, cancellationToken)
+            : Task.CompletedTask;
+
+    private async Task WaitForPendingOfAsync(
+        string profileId,
+        TimeSpan budget,
+        CancellationToken cancellationToken)
     {
         if (budget <= TimeSpan.Zero)
             return;
-        if (LanguageCatalog.FindByPath(Path.GetFullPath(path)) is not { } profile)
-            return;
-        if (!_sessions.TryGetValue(profile.Id, out var slot) || !slot.Lazy.IsValueCreated || !slot.Lazy.Value.IsCompletedSuccessfully)
+        if (!_sessions.TryGetValue(profileId, out var slot) || !slot.Lazy.IsValueCreated || !slot.Lazy.Value.IsCompletedSuccessfully)
             return;
         await WaitWhileWorkingAsync(slot.Lazy.Value.Result, budget, cancellationToken).ConfigureAwait(false);
     }
