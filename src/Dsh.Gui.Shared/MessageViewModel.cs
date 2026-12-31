@@ -95,6 +95,17 @@ public sealed partial class MessageViewModel : ObservableObject
     [ObservableProperty]
     private bool _isQueued;
 
+    /** MessageId in host inbox when this bubble projects a queued user message. */
+    public string? QueuedMessageId { get; init; }
+
+    [ObservableProperty]
+    private bool _isEditingQueued;
+
+    [ObservableProperty]
+    private string _queuedEditDraft = "";
+
+    public bool CanManageQueued => IsQueued && !IsEditingQueued && QueuedMessageId is { Length: > 0 };
+
     [ObservableProperty]
     private bool _isExpanded;
 
@@ -133,7 +144,7 @@ public sealed partial class MessageViewModel : ObservableObject
 
     public bool ShowMarkdown => IsAssistant && ShowBody;
 
-    public bool ShowPlainBody => ShowBody && !IsAssistant && !HasDiff && Kind != MessageKind.Tool;
+    public bool ShowPlainBody => ShowBody && !IsAssistant && !HasDiff && Kind != MessageKind.Tool && !IsEditingQueued;
 
     /** 展开的工具卡片显示命令/参数; 命中 diff 时由 diff 卡片替代。 */
     public bool ShowToolArguments => Kind == MessageKind.Tool && IsExpanded && !HasDiff && ArgumentText.Length > 0;
@@ -341,7 +352,17 @@ public sealed partial class MessageViewModel : ObservableObject
 
     partial void OnTextChanged(string value) => OnPropertyChanged(nameof(BodyText));
 
-    partial void OnIsQueuedChanged(bool value) => OnPropertyChanged(nameof(RoleLabel));
+    partial void OnIsQueuedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(RoleLabel));
+        OnPropertyChanged(nameof(CanManageQueued));
+    }
+
+    partial void OnIsEditingQueuedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(CanManageQueued));
+        OnPropertyChanged(nameof(ShowPlainBody));
+    }
 
     partial void OnDetailChanged(string value)
     {

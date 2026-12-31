@@ -25,7 +25,16 @@ public sealed class ChatPane : ITuiPane
     private int _questionIndex;
     private string? _stashedInput;
     private int _stashedCursor;
-    private IReadOnlyList<string> _mentionCandidates = [];
+    private List<ImageAttachmentRef> _stashedAttachments = [];
+    private readonly Dictionary<string, SessionDraft> _sessionDrafts = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string SessionId, string RequestKey), Dictionary<string, QuestionDraftItem>> _questionDrafts = [];
+    private readonly List<UserMessage> _queuedNextTurn = [];
+    private readonly List<UserMessage> _queuedNextStep = [];
+    private MessageId? _editingQueuedMessageId;
+    private string _draftBeforeQueueEdit = "";
+    private int _draftCursorBeforeQueueEdit;
+    private bool _suppressQueueReclaim;
+    private IReadOnlyList<MentionCandidate> _mentionCandidates = [];
     /** 会话的上下文占用(最近一次请求提示词 / 模型窗口), 显示在状态行。 */
     private readonly SessionStatistics _stats = new();
 
@@ -44,6 +53,14 @@ public sealed class ChatPane : ITuiPane
     private PopupList.Window _mentionWindow;
     private int? _mentionScrollGrab;
     private readonly List<ImageAttachmentRef> _attachments = [];
+
+    public IReadOnlyList<ImageAttachmentRef> PendingAttachments => _attachments;
+
+    public IReadOnlyList<UserMessage> QueuedMessages => [.. _queuedNextTurn, .. _queuedNextStep];
+
+    public bool IsEditingQueuedMessage => _editingQueuedMessageId is not null;
+
+    public string? EditingQueuedMessageId => _editingQueuedMessageId?.Value;
     /** Ctrl+P 唤起命令选单时暂存的提示词: 选中命令后接到命令后面。 */
     private string _promptText = "";
     private readonly ScrollWheel _wheel = new();
@@ -72,10 +89,12 @@ public sealed class ChatPane : ITuiPane
     /**
      * 折行行与视觉行里的源偏移都相对它: 前面多了一页(或裁掉一页)只改基址,
      * 已折好的行一条都不必改 —— 逐行加 delta 就是把"每补一页"变成"每次都要遍历全部已折行"。
+     * 用 long 而不是 int: 有界窗口一路裁前缀会让基址变成很大的负数, 用 int 记相对偏移会在
+     * 合成行(排队消息, 起点是 int.MaxValue)上溢出, 视觉行不再按源偏移有序, 二分定位随之错位。
      */
-    private int _sourceBase;
+    private long _sourceBase;
     /** 视觉行记的折行下标(FlatStart)相对它: 折行行插入/裁掉时只改基址, 下标不必逐条重算。 */
-    private int _flatBase;
+    private long _flatBase;
     private readonly List<(int Start, int End, bool Collapsed, int Scroll)> _foldSnapshot = [];
     /** 已被回退事件收掉的日志区间(闭区间): 这些事件还在日志里, 但不再属于会话。 */
     private readonly List<(long From, long To)> _reverted = [];
@@ -176,6 +195,7 @@ public sealed class ChatPane : ITuiPane
             AnswerApproval(ApprovalOutcome.Cancelled);
         else
             _choicePrompt.HandleKey(key);
+        SaveCurrentQuestionDraft();
     }
 
     private void HandleTimelineKey(ConsoleKeyInfo key)
@@ -342,7 +362,7 @@ public sealed class ChatPane : ITuiPane
                 high = middle;
         }
         StickToBottom = false;
-        ScrollOffset = low == 0 ? 0 : FlatIndex(rows[low - 1]);
+        ScrollOffset = low == 0 ? 0 : FlatIndexToRow(FlatIndex(rows[low - 1]));
         return true;
     }
 
@@ -699,9 +719,19 @@ public sealed class ChatPane : ITuiPane
                 InsertLineBreak();
                 break;
             case ConsoleKey.Enter:
+                if (_editingQueuedMessageId is not null)
+                {
+                    _ = CommitQueuedEditAsync();
+                    break;
+                }
                 Submit();
                 break;
             case ConsoleKey.Escape:
+                if (_editingQueuedMessageId is not null)
+                {
+                    CancelQueuedEdit();
+                    break;
+                }
                 if (Busy)
                     Agent.Cancel(new AgentCancelCause.User());
                 break;
@@ -816,6 +846,7 @@ public sealed class ChatPane : ITuiPane
         if (_choicePrompt is not null)
         {
             _choicePrompt.InsertText(text);
+            SaveCurrentQuestionDraft();
             return;
         }
         var sanitized = text.Replace('\r', ' ').Replace('\n', ' ');
@@ -833,6 +864,7 @@ public sealed class ChatPane : ITuiPane
         if (_choicePrompt is not null)
         {
             _choicePrompt.InsertText(text);
+            SaveCurrentQuestionDraft();
             return;
         }
         if (text.Length == 0)
@@ -917,6 +949,8 @@ public sealed class ChatPane : ITuiPane
 
     public void SwitchAgent(IAgent agent)
     {
+        var previousSessionId = Agent.Session.Id.Value;
+        SaveOutgoingSessionState(previousSessionId);
         UnsubscribeSessionRenamed();
         Agent = agent;
         SubscribeSessionRenamed();
@@ -936,13 +970,51 @@ public sealed class ChatPane : ITuiPane
         _anchorSeq = 0;
         _olderHistoryError = null;
         _prefetch.Reset();
+        _queuedNextTurn.Clear();
+        _queuedNextStep.Clear();
+        RestoreIncomingSessionDraft(agent.Session.Id.Value);
         InvalidateWrapCache();
         Probe = new TuiOpenProbe(agent.Session.Id.Value);
         Probe.MarkViewport();
         ReplayEvents(null, keepAnchor: false);
         SchedulePrefetch();
         Probe.MarkInteractive();
+        _window.NotifyPaneSessionChanged(this);
     }
+
+    private void SaveOutgoingSessionState(string previousSessionId)
+    {
+        if (PendingApproval is not null)
+            AnswerApproval(ApprovalOutcome.Cancelled);
+        if (PendingQuestions is not null)
+            CompleteQuestions(AskUserQuestionAnswer.Dismissed, preserveUnfinishedDraft: true);
+        if (_editingQueuedMessageId is not null)
+            CancelQueuedEdit();
+        if (Input.Length == 0 && _attachments.Count == 0)
+            _sessionDrafts.Remove(previousSessionId);
+        else
+            _sessionDrafts[previousSessionId] = new SessionDraft(Input, Cursor, [.. _attachments]);
+    }
+
+    private void RestoreIncomingSessionDraft(string nextSessionId)
+    {
+        var draft = _sessionDrafts.GetValueOrDefault(nextSessionId);
+        Input = draft?.Input ?? "";
+        Cursor = Math.Clamp(draft?.Cursor ?? 0, 0, Input.Length);
+        _attachments.Clear();
+        if (draft is not null)
+            _attachments.AddRange(draft.Attachments);
+        _historyIndex = -1;
+        _draftBeforeHistory = "";
+        _draftCursorBeforeHistory = 0;
+        CloseMentionMenu();
+        CommandMenu = null;
+    }
+
+    internal void AddPendingAttachment(ImageAttachmentRef attachment) => _attachments.Add(attachment);
+
+    private sealed record SessionDraft(string Input, int Cursor, IReadOnlyList<ImageAttachmentRef> Attachments);
+    private sealed record QuestionDraftItem(IReadOnlyList<int> SelectedIndices, string CustomText, bool HasUserEdit);
 
     /** 转录当前是从哪条事件开始重放的: 0 表示整段历史都在转录里。 */
     private long _replayFrom;
@@ -1187,22 +1259,24 @@ public sealed class ChatPane : ITuiPane
     }
 
     /**
-     * 视口没被窗口覆盖时补那一端的一页; 补不动了返回 null。
+     * 视口没被窗口覆盖时补那一端的一页; 返回是否真的补了一页(补不动了为 false)。
      *
-     * 返回非 null 表示"折行表变了, 调用方要重折再画"。先补末尾: 用户往下看时缺的是下面;
-     * 后面没有历史了再往前补, 这样"窗口只有一帧"与"刚跳到某条消息"都不会在屏幕上留白。
-     * 补的是**一屏左右的事件**而不是"一条用户消息的整段": 一段可能是巨型回合, 按段补会把一次绘制变成几十秒。
+     * 先补末尾: 用户往下看时缺的是下面; 后面没有历史了再往前补, 这样"窗口只有一帧"与"刚跳到某条消息"
+     * 都不会在屏幕上留白。补的是**一屏左右的事件**而不是"一条用户消息的整段": 一段可能是巨型回合,
+     * 按段补会把一次绘制变成几十秒。
+     *
+     * 返回"补过了"而不是折行表本身: 补页过程中重放事件可能让折行缓存失效(例如队列消息变化),
+     * 调用方不能拿一份已经过期的行表继续画。
      */
-    private List<WrapRow>? FillViewportOnce(ConsoleRect rect)
+    private bool FillViewportOnce(ConsoleRect rect)
     {
         if (_wrapRows is not { } rows || rect.Height <= 0)
-            return null;
+            return false;
         var top = Math.Clamp(ScrollOffset, 0, Math.Max(0, rows.Count - 1));
         if (top + rect.Height <= rows.Count)
-            return null;
-        // 缺的是**下面**还是**上面**, 必须按视口的位置分开判: 往前补的行落在视口上方, 一点也补不到
-        // 视口下面的空白里。两者混着来就会原地打转 —— 尾部窗口只有一行时, 每轮都往前补, 判据始终成立,
-        // 于是一次按键把整份日志从尾读到 #0。
+            return false;
+        // 缺的是下面还是上面, 按视口位置分开判: 往前补的行落在视口上方, 补不到下面的空白里;
+        // 两者混着来就会原地打转(尾部只有一行时每轮都往前补, 一路补到 #0)。
         // 补页会把跟随关掉(用户主动往上翻就是这个意思), 但这里是**绘制期**在补: 视口本来就贴在末尾,
         // 补进来的旧内容在它上面, 末尾还是末尾 —— 跟随必须留着, 否则补两轮之后就开始把视口往上锚,
         // 判据永远不成立, 一路补到 #0(一次 Home/End 读完整份日志)。
@@ -1210,18 +1284,18 @@ public sealed class ChatPane : ITuiPane
         if (HasNewerHistory && LoadNewerPage())
         {
             StickToBottom |= following;
-            return _wrapRows;
+            return true;
         }
         // 视口不在窗口顶部就说明缺的只是下面; 后面已经没有历史时, 到此为止。
         if (top > 0)
-            return null;
+            return false;
         // 视口贴在窗口顶部、整屏还没被填满: 往前补, 直到这一屏有内容。
         if (HasOlderHistory && LoadOlderPage())
         {
             StickToBottom |= following;
-            return _wrapRows;
+            return true;
         }
-        return null;
+        return false;
     }
 
     /**
@@ -1240,23 +1314,21 @@ public sealed class ChatPane : ITuiPane
         var top = Math.Clamp(ScrollOffset, 0, rows.Count - 1);
         var bottom = Math.Clamp(top + _viewportRows, 0, rows.Count - 1);
         // 视口上方/下方各留一屏: 往回翻一屏、以及"往下翻正是往下看"都不必再读。
-        TrimPrefixUpTo(top - _viewportRows);
-        TrimSuffixAfter(bottom + _viewportRows);
+        // 裁切绝不许动视口里的行: 上边只裁到视口顶行之前, 下边只从视口底行之后开始裁。
+        TrimPrefixUpTo(top - _viewportRows, top);
+        TrimSuffixAfter(bottom + _viewportRows, Math.Min(rows.Count, top + _viewportRows));
         _maxScrollOffset = Math.Max(0, _wrapRows.Count - _viewportRows);
         _wrapCacheVersion = Renderer.Version;
     }
 
-    /** 裁掉 `keepRow` 之前的正文; 刚补进来的那一页(用户还没翻到)不裁。 */
-    private void TrimPrefixUpTo(int keepRow)
+    /** 裁掉 `keepRow` 之前的正文; `maxDroppedRows` 是视口顶行之前的视觉行数上限(视口里的行一行都不能裁)。 */
+    private void TrimPrefixUpTo(int keepRow, int maxDroppedRows)
     {
-        if (keepRow <= 0 || SourceOffsetAt(keepRow) is not { } offset)
+        if (keepRow <= 0 || maxDroppedRows <= 0 || SourceOffsetAt(keepRow) is not { } offset)
             return;
-        if (RowStartBoundary(offset, forward: true) is not { } boundary)
+        if (ChoosePrefixCut(offset, maxDroppedRows) is not { } cut)
             return;
-        var visualIndex = VisualIndexOf(boundary);
-        var droppedRows = visualIndex is { } index ? FlatIndex(_visualRows[index]) : 0;
-        if (droppedRows <= 0)
-            return;
+        var (boundary, visualIndex, droppedRows) = cut;
         // 折行进度记的是**逻辑行**: 裁掉的视觉行数不等于裁掉的逻辑行数(一行可能折成好几行),
         // 拿视觉行去减会把它算成一个越界的行号, 下一次增量折行就从那里取行并直接抛异常。
         var linesBefore = Renderer.LineCount;
@@ -1265,7 +1337,7 @@ public sealed class ChatPane : ITuiPane
         _sourceBase -= boundary;
         _flatBase -= droppedRows;
         _wrapRows!.RemoveRange(0, droppedRows);
-        _visualRows.RemoveRange(0, visualIndex!.Value);
+        _visualRows.RemoveRange(0, visualIndex);
         SnapshotFolds(Renderer.Folds);
         if (Renderer.LineCount > 0)
             _replayFrom = Renderer.SeqAt(0);
@@ -1286,21 +1358,16 @@ public sealed class ChatPane : ITuiPane
         }
     }
 
-    /** 裁掉 `keepRow` 之后的正文。 */
-    private void TrimSuffixAfter(int keepRow)
+    /** 裁掉 `keepRow` 之后的正文; 只从 `minFlatIndex`(视口底行之后的第一个视觉行)及其后才能开始裁。 */
+    private void TrimSuffixAfter(int keepRow, int minFlatIndex)
     {
         if (_wrapRows is not { } rows || keepRow <= 0 || keepRow >= rows.Count)
             return;
         if (SourceOffsetAt(keepRow) is not { } offset)
             return;
-        // 往后裁: 边界挪到卡片之前, 卡片要么整张留下、要么整张裁掉。
-        if (RowStartBoundary(offset, forward: false) is not { } boundary)
+        if (ChooseSuffixCut(offset, minFlatIndex) is not { } cut)
             return;
-        if (VisualIndexOf(boundary) is not { } visualIndex || visualIndex <= 0)
-            return;
-        var flatIndex = FlatIndex(_visualRows[visualIndex]);
-        if (flatIndex <= 0 || flatIndex >= rows.Count)
-            return;
+        var (boundary, visualIndex, flatIndex) = cut;
         var droppedSeq = Renderer.SeqAt(boundary);
         var droppedRows = rows.Count - flatIndex;
         var linesBefore = Renderer.LineCount;
@@ -1316,28 +1383,75 @@ public sealed class ChatPane : ITuiPane
     }
 
     /**
-     * 裁切边界: 行首, 且不落在任何折叠卡片内部 —— 卡片要么整张留着, 要么整张裁掉。
+     * 前缀裁切候选: 边界必须落在行首, 且不切进折叠卡片(卡片要么整张留着, 要么整张裁掉)。
      *
-     * 只按行切会把一张工具卡片/代码折叠切成两半(屏幕上一头有折叠头没内容, 另一头有内容没头)。
-     * forward=false 表示"裁掉这一行之前的"(向前挪是安全的); forward=true 表示"裁掉这一行之后的"
-     * (只能往后挪, 否则会把屏幕上还看得到的卡片裁掉)。
+     * 只能裁掉 `maxDroppedRows` 行以内 —— 视口里还看得见的行一行都不能少, 否则视口会突然跳到别处。
+     * 卡片跨过上限时先试"整张丢"(边界在卡片之后), 越界就改"整张留"(边界在卡片之前); 都越界就不裁。
      */
-    private int? RowStartBoundary(int offset, bool forward)
+    private (int Boundary, int VisualIndex, int DroppedRows)? ChoosePrefixCut(int offset, int maxDroppedRows)
     {
         var index = LineIndexOf(offset);
         if (index <= 0)
-            return index == 0 ? 0 : null;
-        var line = Renderer.LineCount > index - 1 ? Renderer.LineAt(index - 1) : default;
+            return null;
+        if (Renderer.LineCount <= index - 1)
+            return null;
+        var line = Renderer.LineAt(index - 1);
         if (line.Start <= 0)
             return null;
+        var fold = FoldCovering(line.Start);
+        if (fold is null)
+            return AcceptPrefixCut(line.Start, maxDroppedRows);
+        return AcceptPrefixCut(fold.End, maxDroppedRows) ?? AcceptPrefixCut(fold.Start, maxDroppedRows);
+    }
+
+    private (int Boundary, int VisualIndex, int DroppedRows)? AcceptPrefixCut(int boundary, int maxDroppedRows)
+    {
+        if (boundary <= 0 || VisualIndexOf(boundary) is not { } visualIndex || visualIndex <= 0)
+            return null;
+        var droppedRows = FlatIndex(_visualRows[visualIndex]);
+        return droppedRows > 0 && droppedRows <= maxDroppedRows ? (boundary, visualIndex, FlatIndexToRow(droppedRows)) : null;
+    }
+
+    /**
+     * 后缀裁切候选: 边界必须落在行首, 且不切进折叠卡片; 视口底行之后的第一个视觉行是下限,
+     * 低于它的边界会把屏幕上看得到的行一并裁掉 —— 那就宁可这一侧不裁。
+     * 卡片跨过下限时优先"整张丢"(裁到卡片头), 不行再"整张留"(裁到卡片尾之后)。
+     */
+    private (int Boundary, int VisualIndex, int FlatIndex)? ChooseSuffixCut(int offset, int minFlatIndex)
+    {
+        var index = LineIndexOf(offset);
+        if (index <= 0)
+            return null;
+        if (Renderer.LineCount <= index - 1)
+            return null;
+        var line = Renderer.LineAt(index - 1);
+        if (line.Start <= 0)
+            return null;
+        var fold = FoldCovering(line.Start);
+        if (fold is null)
+            return AcceptSuffixCut(line.Start, minFlatIndex);
+        return AcceptSuffixCut(fold.Start, minFlatIndex) ?? AcceptSuffixCut(fold.End, minFlatIndex);
+    }
+
+    private (int Boundary, int VisualIndex, int FlatIndex)? AcceptSuffixCut(int boundary, int minFlatIndex)
+    {
+        if (boundary <= 0 || VisualIndexOf(boundary) is not { } visualIndex || visualIndex <= 0)
+            return null;
+        var flatIndex = FlatIndex(_visualRows[visualIndex]);
+        if (flatIndex < minFlatIndex || flatIndex >= _wrapRows!.Count)
+            return null;
+        return (boundary, visualIndex, FlatIndexToRow(flatIndex));
+    }
+
+    /** 覆盖这段正文(行首)的折叠卡片: 裁切边界在卡片内部时只能按卡片两头取。 */
+    private TranscriptFold? FoldCovering(int textPosition)
+    {
         foreach (var fold in Renderer.Folds)
         {
-            if (fold.Start >= line.Start || fold.End <= line.Start)
-                continue;
-            var boundary = forward ? fold.End : fold.Start;
-            return boundary > 0 ? boundary : null;
+            if (fold.Start < textPosition && textPosition < fold.End)
+                return fold;
         }
-        return line.Start;
+        return null;
     }
     /** 起点不早于 offset 的第一条视觉行; 没有就返回 null(说明 offset 已在末尾之后)。 */
     private int? VisualIndexOf(int offset)
@@ -1424,6 +1538,8 @@ public sealed class ChatPane : ITuiPane
         var anchor = keepAnchor ? _anchorSourceOffset : null;
         var anchorSeq = _anchorSeq;
         SyncRevertedRanges();
+        _queuedNextTurn.Clear();
+        _queuedNextStep.Clear();
         _displayTurn = 0;
         _currentDisplayTurn = 0;
         // 只回放窗口内的事件: 窗口之外的更早/更新历史由补页带进来, 打开时一段都不多解。
@@ -1440,13 +1556,16 @@ public sealed class ChatPane : ITuiPane
             foreach (var sessionEvent in session.SnapshotEvents(tailFrom, _blockTo))
                 ProcessSessionEvent(sessionEvent, replay: true);
         }
-        // 还在 inbox 里排队、尚未被回合取用的消息不是事件, 回放不会画出来; 这里按当前排队状态补上,
-        // 否则切走会话再切回来, 用户会以为自己那条提示丢了。
-        if (Agent is AgentLoopAgent loop && loop.Inbox.HasPending)
+        // 队列以当前 Inbox 为准: 分叉前缀切在回合边界, 可能只复制到"入队"而没复制到随后的"取走";
+        // 另外还在 inbox 里排队的消息也要补画出来, 否则切走会话再切回来用户会以为提示丢了。
+        if (Agent is AgentLoopAgent loop)
         {
-            foreach (var queued in loop.Inbox.SnapshotPending())
-                Renderer.AppendQueuedUserMessage(queued);
+            _queuedNextTurn.Clear();
+            _queuedNextTurn.AddRange(loop.Inbox.NextTurn);
+            _queuedNextStep.Clear();
+            _queuedNextStep.AddRange(loop.Inbox.NextStep);
         }
+        RefreshQueuedTranscript();
         if (keepAnchor)
             RestoreAnchor(anchor, anchorSeq);
     }
@@ -1477,8 +1596,10 @@ public sealed class ChatPane : ITuiPane
         foreach (var row in _visualRows)
         {
             var offset = VisualStart(row);
-            if (Renderer.SeqAt(offset) >= seq)
-                return offset;
+            if (offset is < 0 or > int.MaxValue)
+                continue;
+            if (Renderer.SeqAt((int)offset) >= seq)
+                return (int)offset;
         }
         return null;
     }
@@ -1763,6 +1884,13 @@ public sealed class ChatPane : ITuiPane
         }
         if (IsReverted(sessionEvent.Seq))
             return;
+        if (type == SessionEventTypes.AgentInboxSpliced && sessionEvent.Data is InboxSplicePayload splice)
+        {
+            // 继承的 splice 属于父会话, 分叉点之后的取走不在种子里, 不能拿来决定当前队列。
+            if (sessionEvent.Seq >= Agent.Session.InheritedEventCount)
+                ApplyInboxSplice(splice, replay);
+            return;
+        }
         if (type == SessionEventTypes.TurnStart)
         {
             // 回合号按"回合起点在日志里的先后"编: payload 里的 turn 只用于配对, 多宿主驱动时会重复(方案 §8.1)。
@@ -1774,6 +1902,8 @@ public sealed class ChatPane : ITuiPane
         else if (type == SessionEventTypes.TurnEnd)
         {
             SetBusy(false);
+            if (!replay && sessionEvent.Data is TurnEndPayload ended)
+                _window.NotifyTurnCompleted(this, ended.Reason is TurnEndReason.Error);
         }
         TrackContextUsage(sessionEvent, _currentDisplayTurn);
 
@@ -1956,13 +2086,15 @@ public sealed class ChatPane : ITuiPane
         var wrapped = _wrapRows!;
         // 视口里露出来的每一行都必须真的渲染过: 窗口只有一帧(重切过的日志尾巴)、刚跳进历史、
         // 或者某一段完全不产字时, 屏幕上都会缺一块。缺哪边就补哪边, 补到"视口被覆盖"或"那一端没有历史"为止。
-        while (FillViewportOnce(rect) is { } refreshed)
+        while (FillViewportOnce(rect))
         {
             transcriptVersion = Renderer.Version;
-            RebuildWrapCache(rect.Width);
+            // 补页重放的事件可能改了队列消息(合成行), 折行缓存会被作废: 不能直接复用失效前的行表。
+            if (_wrapRows is null || _wrapCacheWidth != rect.Width || _wrapCacheVersion != transcriptVersion)
+                RebuildWrapCache(rect.Width);
             _wrapCacheVersion = transcriptVersion;
             _wrapCacheWidth = rect.Width;
-            wrapped = refreshed;
+            wrapped = _wrapRows!;
         }
         if (wrapped.Count == 0)
             wrapped.Add(new WrapRow(0, 0, ""));
@@ -2050,7 +2182,11 @@ public sealed class ChatPane : ITuiPane
         if (_mentionActive)
         {
             _mentionWindow = PopupList.WindowOf(rect, 0, _mentionCandidates.Count, _mentionIndex);
-            PopupList.Draw(grid, rect, $"@ {_mentionCandidates.Count} candidates", [], _mentionCandidates, _mentionIndex, null, scrollbar: true);
+            var items = _mentionCandidates.Select(candidate => candidate.Label).ToList();
+            var descriptions = _mentionCandidates.Any(candidate => !string.IsNullOrEmpty(candidate.Description))
+                ? _mentionCandidates.Select(candidate => candidate.Description).ToList()
+                : null;
+            PopupList.Draw(grid, rect, $"@ {_mentionCandidates.Count} candidates", [], items, _mentionIndex, descriptions, scrollbar: true);
         }
     }
 
@@ -2214,6 +2350,7 @@ public sealed class ChatPane : ITuiPane
             keys.Line(new("新会话", TuiAction.NewSession), new("会话", TuiAction.SessionMenu)),
             keys.Line(new("detach", TuiAction.Detach), new("删会话", TuiAction.DeleteSessionMenu)),
             keys.Line(new("总览", TuiAction.Overview), new("分屏", TuiAction.SplitPane), new("关闭", TuiAction.ClosePane)),
+            keys.Line(new("左右分屏", TuiAction.SplitPaneVertical), new("上下分屏", TuiAction.SplitPaneHorizontal)),
             keys.Line(new KeyHint("切窗格", ChatWindow.FocusActions)),
         ]);
         return lines;
@@ -2238,10 +2375,17 @@ public sealed class ChatPane : ITuiPane
         // 面板自带标题/选项/脚注, 给足行数; 上限由布局按屏幕高度夹取。
         if (_choicePrompt is not null)
             return 14;
-        var prompt = PendingApproval is not null ? "approval (y/n/c) " : InputPrompt;
+        var prompt = ActiveInputPrompt();
         var rows = InputLayout.Wrap(Input, Math.Max(1, width - prompt.Length)).Count;
         return rows + 1;
     }
+
+    private string ActiveInputPrompt()
+        => PendingApproval is not null
+            ? "approval (y/n/c) "
+            : _editingQueuedMessageId is not null
+                ? "edit-queue> "
+                : InputPrompt;
 
     public void DrawInput(CellGrid grid, ConsoleRect rect)
     {
@@ -2253,7 +2397,7 @@ public sealed class ChatPane : ITuiPane
             return;
         }
 
-        var prompt = PendingApproval is not null ? "approval (y/n/c) " : InputPrompt;
+        var prompt = ActiveInputPrompt();
         var availableWidth = Math.Max(1, rect.Width - prompt.Length);
         _lastInputWidth = availableWidth;
         var rows = InputLayout.Wrap(Input, availableWidth);
@@ -2288,7 +2432,9 @@ public sealed class ChatPane : ITuiPane
         var infoY = rect.Bottom - 1;
         if (infoY >= grid.Height)
             return;
-        var hint = $"Enter 发送 - / 命令 - @ 引用 - Tab 下一个参数 - {_window.KeyBindings.Leader(TuiAction.SessionMenu)} 会话";
+        var hint = _editingQueuedMessageId is not null
+            ? "Enter 保存排队消息 - Esc 取消编辑"
+            : $"Enter 发送 - / 命令 - @ 引用 - Tab 下一个参数 - {_window.KeyBindings.Leader(TuiAction.SessionMenu)} 会话";
         CellText.Draw(grid, rect.X, infoY, hint, AnsiColor.Default, AnsiColor.Default, CellStyle.Dim);
         var (currentProvider, currentModel) = CurrentModel(Agent);
         var profile = CurrentReasoningEffort(Agent) is { } effort
@@ -2312,18 +2458,41 @@ public sealed class ChatPane : ITuiPane
     }
 
     public bool HandleChoicePointer(int x, int y, bool click)
-        => _choicePrompt?.HandlePointer(x, y, click) ?? false;
+    {
+        if (_choicePrompt is null)
+            return false;
+        var handled = _choicePrompt.HandlePointer(x, y, click);
+        if (handled)
+            SaveCurrentQuestionDraft();
+        return handled;
+    }
 
     public bool SynchronizeChoicePrompt()
     {
         if (_choicePrompt is null || PendingApproval?.Task.IsCompleted != true && PendingQuestions?.Task.IsCompleted != true)
             return false;
+        var summary = BuildIncompleteQuestionSummary(PendingQuestions);
+        var key = _questionRequest is { } request ? (Agent.Session.Id.Value, QuestionRequestKey(request)) : default;
+        if (_questionRequest is not null)
+            _questionDrafts.Remove(key);
         PendingApproval = null;
         PendingQuestions = null;
         _questionRequest = null;
         _questionAnswers.Clear();
         CloseChoicePrompt();
+        if (summary is { Length: > 0 })
+            AppendToComposerDraft(summary);
         return true;
+    }
+
+    private string? BuildIncompleteQuestionSummary(TaskCompletionSource<object?>? pendingQuestions)
+    {
+        if (pendingQuestions is not { } pending || _questionRequest is null)
+            return null;
+        if (pending.Task.IsCompletedSuccessfully && pending.Task.Result is AskUserQuestionAnswer { IsDismissed: false })
+            return null;
+        SaveCurrentQuestionDraft();
+        return FormatQuestionDraftSummary(_questionRequest, _questionAnswers, Agent.Session.Id.Value);
     }
 
     private void StashDraft()
@@ -2333,8 +2502,10 @@ public sealed class ChatPane : ITuiPane
             return;
         _stashedInput = Input;
         _stashedCursor = Cursor;
+        _stashedAttachments = [.. _attachments];
         Input = "";
         Cursor = 0;
+        _attachments.Clear();
         CloseMentionMenu();
         CommandMenu = null;
     }
@@ -2345,8 +2516,11 @@ public sealed class ChatPane : ITuiPane
         if (_stashedInput is not null)
         {
             Input = _stashedInput;
-            Cursor = _stashedCursor;
+            Cursor = Math.Clamp(_stashedCursor, 0, Input.Length);
             _stashedInput = null;
+            _attachments.Clear();
+            _attachments.AddRange(_stashedAttachments);
+            _stashedAttachments = [];
         }
         SetStatusReady();
     }
@@ -2356,7 +2530,7 @@ public sealed class ChatPane : ITuiPane
         if (PendingApproval is not null)
             AnswerApproval(ApprovalOutcome.Cancelled);
         if (PendingQuestions is not null)
-            CompleteQuestions(AskUserQuestionAnswer.Dismissed);
+            CompleteQuestions(AskUserQuestionAnswer.Dismissed, preserveUnfinishedDraft: true);
         StashDraft();
         PendingApproval = answer;
         _choicePrompt = new ChoicePromptControl(ChoicePrompt.ForApproval(request.ToolName, request.Arguments, request.Reason));
@@ -2389,7 +2563,7 @@ public sealed class ChatPane : ITuiPane
         if (PendingApproval is not null)
             AnswerApproval(ApprovalOutcome.Cancelled);
         if (PendingQuestions is not null)
-            CompleteQuestions(AskUserQuestionAnswer.Dismissed);
+            CompleteQuestions(AskUserQuestionAnswer.Dismissed, preserveUnfinishedDraft: true);
         StashDraft();
         PendingQuestions = answer;
         _questionRequest = request;
@@ -2403,11 +2577,13 @@ public sealed class ChatPane : ITuiPane
     {
         var question = _questionRequest!.Questions[_questionIndex];
         _choicePrompt = new ChoicePromptControl(ChoicePrompt.FromQuestion(question));
+        RestoreQuestionDraft(Agent.Session.Id.Value, _questionRequest, question, _choicePrompt.State);
         _choicePrompt.Completed += dismissed =>
         {
+            SaveCurrentQuestionDraft();
             if (dismissed)
             {
-                CompleteQuestions(AskUserQuestionAnswer.Dismissed);
+                CompleteQuestions(AskUserQuestionAnswer.Dismissed, preserveUnfinishedDraft: false);
                 return;
             }
             _questionAnswers.Add(_choicePrompt!.State.BuildAnswer(question.Id));
@@ -2415,19 +2591,93 @@ public sealed class ChatPane : ITuiPane
             if (_questionIndex < _questionRequest!.Questions.Count)
                 ShowCurrentQuestion();
             else
-                CompleteQuestions(new AskUserQuestionAnswer([.. _questionAnswers]));
+                CompleteQuestions(new AskUserQuestionAnswer([.. _questionAnswers]), preserveUnfinishedDraft: false);
         };
         StatusText = $"question {_questionIndex + 1}/{_questionRequest.Questions.Count} - Tab custom - Enter submit - Esc dismiss all";
     }
 
-    private void CompleteQuestions(AskUserQuestionAnswer result)
+    private void CompleteQuestions(AskUserQuestionAnswer result, bool preserveUnfinishedDraft)
     {
+        var request = _questionRequest;
+        // Flush partial AskUser answers only when interrupted externally or switching sessions.
+        var summary = preserveUnfinishedDraft && result.IsDismissed && request is not null
+            ? FormatQuestionDraftSummary(request, _questionAnswers, Agent.Session.Id.Value)
+            : null;
+        if (request is not null)
+            _questionDrafts.Remove((Agent.Session.Id.Value, QuestionRequestKey(request)));
         var pending = PendingQuestions;
         PendingQuestions = null;
         _questionRequest = null;
         _questionAnswers.Clear();
         CloseChoicePrompt();
+        if (summary is { Length: > 0 })
+            AppendToComposerDraft(summary);
         pending?.TrySetResult(result);
+    }
+
+    private static string QuestionRequestKey(AskUserQuestionRequest request)
+        => string.Join("|", request.Questions.Select(question => question.Id));
+
+    private void SaveCurrentQuestionDraft()
+    {
+        if (_questionRequest is null || _choicePrompt is null || _questionIndex < 0 || _questionIndex >= _questionRequest.Questions.Count)
+            return;
+        var question = _questionRequest.Questions[_questionIndex];
+        var key = (Agent.Session.Id.Value, QuestionRequestKey(_questionRequest));
+        if (!_questionDrafts.TryGetValue(key, out var answers))
+            _questionDrafts[key] = answers = new Dictionary<string, QuestionDraftItem>(StringComparer.Ordinal);
+        var state = _choicePrompt.State;
+        answers[question.Id] = new QuestionDraftItem(state.SelectedIndices(), state.CustomText, state.HasUserEdit);
+    }
+
+    private void RestoreQuestionDraft(string sessionId, AskUserQuestionRequest request, AskUserQuestionItem question, ChoicePromptState state)
+    {
+        if (_questionDrafts.TryGetValue((sessionId, QuestionRequestKey(request)), out var answers)
+            && answers.TryGetValue(question.Id, out var saved))
+        {
+            state.RestoreDraft(saved.SelectedIndices, saved.CustomText, saved.HasUserEdit);
+        }
+    }
+
+    private string? FormatQuestionDraftSummary(AskUserQuestionRequest request, List<AskUserQuestionAnswerItem> completedAnswers, string sessionId)
+    {
+        var key = (sessionId, QuestionRequestKey(request));
+        var saved = _questionDrafts.GetValueOrDefault(key);
+        var byQuestionId = completedAnswers.ToDictionary(item => item.Id, StringComparer.Ordinal);
+        var entries = new List<(string Label, IReadOnlyList<string> SelectedLabels, string? CustomText, bool HasDraft)>();
+        foreach (var question in request.Questions)
+        {
+            var options = question.Options ?? [];
+            var label = string.IsNullOrWhiteSpace(question.Header) ? question.Question : question.Header;
+            if (byQuestionId.TryGetValue(question.Id, out var answered))
+            {
+                var optionLabels = options
+                    .Where(option => answered.Selected.Contains(option.Value ?? option.Label, StringComparer.Ordinal))
+                    .Select(option => option.Label)
+                    .ToList();
+                entries.Add((label, optionLabels, answered.Custom, true));
+                continue;
+            }
+            if (saved is not null && saved.TryGetValue(question.Id, out var draft))
+            {
+                var optionLabels = draft.SelectedIndices
+                    .Where(index => index >= 0 && index < options.Count)
+                    .Select(index => options[index].Label)
+                    .ToList();
+                var hasDraft = !string.IsNullOrWhiteSpace(draft.CustomText) || (draft.HasUserEdit && optionLabels.Count > 0);
+                entries.Add((label, optionLabels, draft.CustomText, hasDraft));
+            }
+        }
+        return ChoicePromptState.FormatUnfinishedSummary(entries);
+    }
+
+    private void AppendToComposerDraft(string text)
+    {
+        var trimmed = text.Trim();
+        if (trimmed.Length == 0)
+            return;
+        Input = Input.Length == 0 ? trimmed : $"{Input.TrimEnd()}\n{trimmed}";
+        Cursor = Input.Length;
     }
 
     internal void RefreshMenus()
@@ -2452,7 +2702,8 @@ public sealed class ChatPane : ITuiPane
                 _mentionActive = true;
                 _mentionStart = start;
                 _mentionEnd = end;
-                _mentionCandidates = MentionResolver.ResolveCandidates(text[(start + 1)..end], CurrentCwd(), _window.CurrentSessions());
+                _mentionCandidates = MentionResolver.ResolveCandidateItems(
+                    text[(start + 1)..end], CurrentCwd(), _window.CurrentSessions(), _window.CurrentPlugins());
                 _mentionIndex = Math.Clamp(_mentionIndex, 0, Math.Max(0, _mentionCandidates.Count - 1));
             }
             else
@@ -2778,7 +3029,7 @@ public sealed class ChatPane : ITuiPane
 
     private void InsertMentionCandidate()
     {
-        var (inserted, cursor) = MentionResolver.ReplaceActiveToken(Input, _mentionStart, _mentionEnd, _mentionCandidates[_mentionIndex]);
+        var (inserted, cursor) = MentionResolver.ReplaceActiveToken(Input, _mentionStart, _mentionEnd, _mentionCandidates[_mentionIndex].InsertText);
         Cursor = cursor;
         Input = inserted;
         CloseMentionMenu();
@@ -2935,14 +3186,159 @@ public sealed class ChatPane : ITuiPane
         if (displayBlocks.Count == 0)
             displayBlocks.Add(new TextBlock("[image]"));
         // 忙碌时这一条只是排进 inbox: 标成"已排队", 别让它看起来已经发出去了。
-        if (Busy || _maintaining)
-            Renderer.AppendQueuedUserMessage(MessageFactory.CreateUserMessage(displayBlocks));
-        else
+        if (!Busy && !_maintaining)
             Renderer.AppendUserMessage(MessageFactory.CreateUserMessage(displayBlocks));
         RequestStickToBottom();
 
         SendUserText(text);
     }
+
+    public bool BeginEditQueuedMessage(string? messageId = null)
+    {
+        var target = messageId is { Length: > 0 }
+            ? QueuedMessages.FirstOrDefault(message => string.Equals(message.Id.Value, messageId, StringComparison.Ordinal))
+            : QueuedMessages.LastOrDefault();
+        if (target is null)
+            return false;
+        if (_editingQueuedMessageId is null)
+        {
+            _draftBeforeQueueEdit = Input;
+            _draftCursorBeforeQueueEdit = Cursor;
+        }
+        _editingQueuedMessageId = target.Id;
+        Input = QueuedTextOf(target);
+        Cursor = Input.Length;
+        CloseMentionMenu();
+        CommandMenu = null;
+        StatusText = "正在编辑排队消息 - Enter 保存 - Esc 取消";
+        return true;
+    }
+
+    public void CancelQueuedEdit()
+    {
+        if (_editingQueuedMessageId is null)
+            return;
+        _editingQueuedMessageId = null;
+        Input = _draftBeforeQueueEdit;
+        Cursor = Math.Clamp(_draftCursorBeforeQueueEdit, 0, Input.Length);
+        _draftBeforeQueueEdit = "";
+        _draftCursorBeforeQueueEdit = 0;
+        SetStatusReady();
+    }
+
+    public async Task<bool> CommitQueuedEditAsync(CancellationToken cancellationToken = default)
+    {
+        if (_editingQueuedMessageId is not { } messageId)
+            return false;
+        var editedText = Input.Trim();
+        if (editedText.Length == 0)
+        {
+            StatusText = "排队消息不能为空";
+            return false;
+        }
+        _editingQueuedMessageId = null;
+        var priorDraft = _draftBeforeQueueEdit;
+        var priorCursor = _draftCursorBeforeQueueEdit;
+        _draftBeforeQueueEdit = "";
+        _draftCursorBeforeQueueEdit = 0;
+        Input = priorDraft;
+        Cursor = Math.Clamp(priorCursor, 0, Input.Length);
+        _suppressQueueReclaim = true;
+        try
+        {
+            var result = await _window.EditQueuedMessageAsync(Agent.Session.Id.Value, messageId.Value, editedText, cancellationToken).ConfigureAwait(false);
+            if (result is { Changed: true })
+            {
+                _window.QueueAction(() => StatusText = "已更新排队消息");
+                return true;
+            }
+            _window.QueueAction(() =>
+            {
+                AppendToComposerDraft(editedText);
+                StatusText = "排队消息已被读取，未提交修改已保留到草稿";
+            });
+            return false;
+        }
+        catch (Exception error)
+        {
+            _window.QueueAction(() =>
+            {
+                AppendToComposerDraft(editedText);
+                StatusText = $"更新排队消息失败: {error.Message}";
+            });
+            return false;
+        }
+        finally
+        {
+            _suppressQueueReclaim = false;
+        }
+    }
+
+    public async Task<bool> CancelQueuedMessageAsync(string? messageId = null, CancellationToken cancellationToken = default)
+    {
+        var target = messageId is { Length: > 0 }
+            ? QueuedMessages.FirstOrDefault(message => string.Equals(message.Id.Value, messageId, StringComparison.Ordinal))
+            : QueuedMessages.LastOrDefault();
+        if (target is null)
+            return false;
+        if (_editingQueuedMessageId == target.Id)
+            CancelQueuedEdit();
+        _suppressQueueReclaim = true;
+        try
+        {
+            var result = await _window.CancelQueuedMessageAsync(Agent.Session.Id.Value, target.Id.Value, cancellationToken).ConfigureAwait(false);
+            if (result is { Changed: true })
+            {
+                _window.QueueAction(() => StatusText = "已取消排队消息");
+                return true;
+            }
+            return false;
+        }
+        finally
+        {
+            _suppressQueueReclaim = false;
+        }
+    }
+
+    private void ApplyInboxSplice(InboxSplicePayload splice, bool replay)
+    {
+        var pending = splice.Target switch
+        {
+            InboxTargets.NextTurn => _queuedNextTurn,
+            InboxTargets.NextStep => _queuedNextStep,
+            _ => null,
+        };
+        if (pending is null)
+            return;
+        var start = splice.Start >= pending.Count ? pending.Count : (int)Math.Max(splice.Start, 0);
+        var removedCount = (int)Math.Clamp(splice.RemovedCount ?? 0, 0, pending.Count - start);
+        var removed = removedCount > 0 ? pending.GetRange(start, removedCount) : [];
+        pending.RemoveRange(start, removedCount);
+        pending.InsertRange(start, splice.Inserted);
+        if (!replay && !_suppressQueueReclaim && _editingQueuedMessageId is { } editingId
+            && removed.Any(item => item.Id == editingId)
+            && !splice.Inserted.Any(item => item.Id == editingId))
+        {
+            var unsubmittedEdit = Input;
+            _editingQueuedMessageId = null;
+            Input = _draftBeforeQueueEdit;
+            Cursor = Math.Clamp(_draftCursorBeforeQueueEdit, 0, Input.Length);
+            _draftBeforeQueueEdit = "";
+            _draftCursorBeforeQueueEdit = 0;
+            AppendToComposerDraft(unsubmittedEdit);
+            StatusText = "排队消息已被读取，未提交修改已保留到草稿";
+        }
+        RefreshQueuedTranscript();
+    }
+
+    private void RefreshQueuedTranscript()
+    {
+        InvalidateWrapCache();
+        Renderer.BumpVersion();
+    }
+
+    private static string QueuedTextOf(UserMessage message)
+        => UserFacingText.StripSystemReminders(string.Concat(message.Content.OfType<TextBlock>().Select(block => block.Text)));
 
     /**
      * 消息里可作为附件抽取的图片路径: 要么 `@<相对或绝对路径>`(按会话工作区解析), 要么独立的绝对路径(盘符或 / 开头)。
@@ -3074,6 +3470,7 @@ public sealed class ChatPane : ITuiPane
         _attachments.Clear();
         SetBusy(true);
         Agent.Followup(MessageFactory.CreateUserMessage(content));
+        _window.NotifyUserMessageSent(this);
     }
 
     /**
@@ -3299,8 +3696,8 @@ public sealed class ChatPane : ITuiPane
     }
 
     /**
-     * 折叠头行点击 = 切换折叠(展开↔收起), 展开的分页折叠正文行点击 = 翻下一页。
-     * 分开的理由: 头行点击若也参与翻页, 用户必须翻完所有页才能收起(很折磨人)。
+     * 折叠头行点击 = 切换折叠(展开↔收起)。展开的折叠正文不拦截点击:
+     * 正文要能拖动选择复制, 分页交给滚轮与键盘(Tab 选中折叠后 Enter 翻页)。
      */
     public bool TryToggleFoldAt(int cellY, ConsoleRect rect)
     {
@@ -3314,12 +3711,7 @@ public sealed class ChatPane : ITuiPane
             SetFoldCollapsed(header, !header.Collapsed);
             return true;
         }
-        var body = Renderer.Folds.FirstOrDefault(candidate =>
-            !candidate.Collapsed && candidate.Paged && candidate.Start < offset.Value && offset.Value < candidate.End);
-        if (body is null)
-            return false;
-        PageFold(body);
-        return true;
+        return false;
     }
 
     /** 只改折叠态(不动滚动位置): 展开从头开始看, 收起清掉页码。 */
@@ -3331,16 +3723,7 @@ public sealed class ChatPane : ITuiPane
         Renderer.BumpVersion();
     }
 
-    /** 翻到下一页; 已在最后一页时回到第一页(循环, 不会卡在末页)。 */
-    private void PageFold(TranscriptFold fold)
-    {
-        var step = DiffCardDisplay.PageLines;
-        var next = fold.Scroll + step;
-        fold.Scroll = next + step > fold.Lines ? 0 : next;
-        Renderer.BumpVersion();
-    }
-
-    /** 键盘(Enter)与鼠标点击共用同一切换入口: 展开 → 逐页翻 → 收起。 */
+    /** 键盘(Tab 选中折叠后 Enter)切换: 展开 → 逐页翻 → 收起。 */
     public void ToggleFold(TranscriptFold fold)
     {
         if (fold.Collapsed)
@@ -3406,7 +3789,7 @@ public sealed class ChatPane : ITuiPane
                 high = middle - 1;
             }
         }
-        return found < 0 ? null : VisualStart(rows[found]);
+        return found < 0 ? null : VisualStart(rows[found]) is var start and >= 0 and <= int.MaxValue ? (int)start : null;
     }
 
     private TranscriptFold? FindSelectedFold()
@@ -3438,27 +3821,40 @@ public sealed class ChatPane : ITuiPane
     private static string FoldKey(TranscriptFold fold)
         => $"{fold.Start}:{fold.Label}";
 
-    /** 视觉行(值类型): 源偏移 + 它在折行列表里的下标。 */
-    private readonly record struct VisualRow(int SourceStart, int FlatStart);
+    /** 视觉行(值类型): 源偏移 + 它在折行列表里的下标; 用 long 记相对偏移, 基址一路变大也不会溢出。 */
+    private readonly record struct VisualRow(long SourceStart, long FlatStart);
+
+    /** 合成行(排队消息)没有对应的源正文: 排在所有正文行之后, 不参与正文定位与裁剪。 */
+    private const long SyntheticSourceStart = long.MaxValue;
 
     /**
      * 折行行: 文本按 [Start + `_sourceBase`, Start + Length + `_sourceBase`) 从转录正文取一份切片,
      * 只有折叠头/页码这类合成内容才自带字符串。
      * 逐行存 string 会把同一段文字再抄一份 —— 用户往上滚过的页越多, 这份重复越大。
      */
-    private readonly record struct WrapRow(int Start, int Length, string? Literal);
+    private readonly record struct WrapRow(long Start, int Length, string? Literal);
 
     /** 折行行在转录正文里的绝对起点。 */
-    private int RowStart(WrapRow row) => row.Start + _sourceBase;
+    private long RowStart(WrapRow row) => row.Start + _sourceBase;
 
     /** 视觉行的绝对源偏移。 */
-    private int VisualStart(VisualRow row) => row.SourceStart + _sourceBase;
+    private long VisualStart(VisualRow row) => row.SourceStart + _sourceBase;
 
     /** 视觉行指向的折行在 `_wrapRows` 里的下标。 */
-    private int FlatIndex(VisualRow row) => row.FlatStart + _flatBase;
+    private long FlatIndex(VisualRow row) => row.FlatStart + _flatBase;
+
+    /** 折行下标夹回 int 范围: 下标要当下标用, 越界只可能来自损坏的记账, 夹取后仍落在表内。 */
+    private int FlatIndexToRow(long flatIndex) => (int)Math.Clamp(flatIndex, 0, int.MaxValue);
 
     private ReadOnlySpan<char> RowSpan(WrapRow row)
-        => row.Literal is { } literal ? literal.AsSpan() : Renderer.TextSpan(RowStart(row), row.Length);
+    {
+        if (row.Literal is { } literal)
+            return literal.AsSpan();
+        var start = RowStart(row);
+        return start is < 0 or > int.MaxValue
+            ? ReadOnlySpan<char>.Empty
+            : Renderer.TextSpan((int)start, row.Length);
+    }
 
     private void RebuildWrapCache(int width)
     {
@@ -3494,9 +3890,48 @@ public sealed class ChatPane : ITuiPane
         var flatIndex = rowIndex < rows.Count ? FlatIndex(rows[rowIndex]) : wrapped.Count;
         if (rowIndex < rows.Count)
             rows.RemoveRange(rowIndex, rows.Count - rowIndex);
-        wrapped.RemoveRange(flatIndex, wrapped.Count - flatIndex);
+        var cut = (int)Math.Clamp(flatIndex, 0, wrapped.Count);
+        wrapped.RemoveRange(cut, wrapped.Count - cut);
         WrapInto(Renderer, folds, width, fromLine, lineCount + 1);
+        AppendQueuedWrapRows(width);
         _wrapProcessedLine = lineCount;
+    }
+
+    /**
+     * 排队消息作为尾部合成行画在转录末尾: 不写进 Renderer 正文, 因此流式事件追加内容时
+     * 无需清空再重建整段排队文本, 画面也不会在 chunk 之间闪动/丢失。
+     *
+     * 只有窗口停在会话末尾时才画: 翻到历史里时窗口末尾不是"现在", 那里重放出来的 splice 是当年的队列,
+     * 画在转录末尾会顶住视口, 新补进来的正文全落在它上面, 屏幕看着就是卡住不动。
+     */
+    private void AppendQueuedWrapRows(int width)
+    {
+        if (_blockTo < Session.Seq)
+            return;
+        foreach (var message in _queuedNextTurn.Concat(_queuedNextStep))
+        {
+            var line = QueuedLineOf(message);
+            if (line.Length > 0)
+                // 合成行不对应正文偏移: 用哨兵偏移标记, 正文增量重排时它总被当成"从末尾起需要重建"的部分。
+                AddLiteralRow(SyntheticSourceStart, line, width);
+        }
+    }
+
+    /**
+     * 队列里一条消息的一行提示: 压成单行并截到预览长度。
+     * 排队提示只说明"这条在排队", 正文会在被取走后的 user/message 里完整出现; 原文是多行报告时逐行铺开会把转录末尾撑成几百行。
+     */
+    private static string QueuedLineOf(UserMessage message)
+    {
+        var text = QueuedTextOf(message);
+        var images = message.Content.OfType<ImageBlock>()
+            .Select(block => string.IsNullOrWhiteSpace(block.Attachment.Name) ? "image" : block.Attachment.Name)
+            .ToList();
+        if (text.Length == 0 && images.Count == 0)
+            return "";
+        var suffix = images.Count == 0 ? "" : $" [图片: {string.Join(", ", images)}]";
+        var body = text.Length == 0 ? suffix.TrimStart() : suffix.Length == 0 ? text : $"{text}{suffix}";
+        return $"⏸ 已排队: {TranscriptRenderer.Preview(body, TranscriptRenderer.SystemMessageFoldChars)}";
     }
 
     /**
@@ -3543,7 +3978,7 @@ public sealed class ChatPane : ITuiPane
                 {
                     var last = Math.Min(foldLines, expanded.Scroll + DiffCardDisplay.PageLines);
                     AddLiteralRow(expanded.Start,
-                        $"{FoldHeader(expanded)} [第 {expanded.Scroll + 1}-{last} 行 / 共 {foldLines} 行]  (滚轮滚动, 点正文翻页)",
+                        $"{FoldHeader(expanded)} [第 {expanded.Scroll + 1}-{last} 行 / 共 {foldLines} 行]  (滚轮滚动, Tab 选中后 Enter 翻页)",
                         width);
                 }
                 var bodyStart = expanded.Paged ? lineIndex + expanded.Scroll : lineIndex;
@@ -3682,7 +4117,7 @@ public sealed class ChatPane : ITuiPane
         return map;
     }
 
-    private int LowerBoundRow(List<VisualRow> rows, int sourceStart)
+    private int LowerBoundRow(List<VisualRow> rows, long sourceStart)
     {
         var low = 0;
         var high = rows.Count;
@@ -3728,8 +4163,8 @@ public sealed class ChatPane : ITuiPane
             _wrapRows.Add(new WrapRow(sourceStart - _sourceBase, 0, null));
     }
 
-    /** 合成内容的视觉行(折叠头/页码): 它不来自转录正文, 只能自己带字符串。 */
-    private void AddLiteralRow(int sourceStart, string content, int width)
+    /** 合成内容的视觉行(折叠头/页码/排队消息): 它不来自转录正文, 只能自己带字符串。 */
+    private void AddLiteralRow(long sourceStart, string content, int width)
     {
         _visualRows.Add(new VisualRow(sourceStart - _sourceBase, _wrapRows!.Count - _flatBase));
         var pieces = new List<string>();

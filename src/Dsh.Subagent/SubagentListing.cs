@@ -109,6 +109,12 @@ public sealed partial class SubagentRuntime
                 if (run.LocalAgent is { } agent && agent.Session.Header.ParentSession is not null)
                     byId.TryAdd(agent.Session.Id, new Candidate(agent.Session.Header, agent.Session));
             }
+            // 已停止但仍可续跑的无头子会话不进 SessionStore，只能从 runtime 保留的引用里看见。
+            foreach (var record in _children.Values)
+            {
+                if (record.Detached is { } detached)
+                    byId.TryAdd(detached.Id, new Candidate(detached.Header, detached));
+            }
         }
         foreach (var header in PersistedHeaders())
             byId.TryAdd(header.Id, new Candidate(header, null));

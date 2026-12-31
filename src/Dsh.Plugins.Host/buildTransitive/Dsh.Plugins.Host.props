@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <DshGuardOwner>true</DshGuardOwner>
+  </PropertyGroup>
+  <Import Project="$(MSBuildThisFileDirectory)guard\PluginGuard.props" />
+</Project>

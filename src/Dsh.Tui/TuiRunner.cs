@@ -15,9 +15,6 @@ public static class TuiRunner
     private const int DefaultColumns = 80;
     private const int DefaultRows = 25;
 
-    /** detach 交接时携带"未发送的输入"的变量名: 旧 TUI 写, 新 TUI 读一次后立即清除。 */
-    internal const string DetachDraftVariable = "DSH_DETACH_DRAFT";
-
     /** 空闲时复查会话尺寸的间隔: 终端(尤其 ConPTY)被 resize 不会打断阻塞读, 只能定期醒来对比。 */
     private const int ResizePollMilliseconds = 1000;
 
@@ -172,12 +169,6 @@ public static class TuiRunner
         // 宿主侧的 pane_* 工具要能看到这里的窗格: 目录推上去, 输入拖下来。
         using var panes = PanePublisher.Mount(terminalHost, chat);
 
-        var draft = Environment.GetEnvironmentVariable(DetachDraftVariable);
-        if (!string.IsNullOrEmpty(draft))
-        {
-            Environment.SetEnvironmentVariable(DetachDraftVariable, null);
-            chat.SeedDraft(draft);
-        }
         if (startShell)
             chat.AddShellPane();
         if (inputSource is not null)
@@ -221,13 +212,6 @@ public static class TuiRunner
                     chat.Draw(grid, layout);
                     await Console.Out.WriteAsync(renderer.RenderToBuffer(grid, chat.CursorScreenX, chat.CursorScreenY, forceFull));
                     await Console.Out.FlushAsync();
-                    if (chat.DetachRequested)
-                    {
-                        // 常驻会话: 只通知 proxy 离开, 自己接着跑(标记是 OSC, 不会污染画面)。
-                        chat.ClearDetachRequest();
-
-                        await Console.Out.FlushAsync();
-                    }
                     forceFull = false;
                     seenVersion = chat.RenderVersion;
                     nextFrameAt = Environment.TickCount64 + FrameIntervalMs;

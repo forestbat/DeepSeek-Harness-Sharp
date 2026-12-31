@@ -158,6 +158,24 @@ public sealed class Inbox : IDisposable
         }
     }
 
+    public IReadOnlyList<UserMessage> NextTurn
+    {
+        get
+        {
+            lock (_gate)
+                return [.. _nextTurn];
+        }
+    }
+
+    public IReadOnlyList<UserMessage> NextStep
+    {
+        get
+        {
+            lock (_gate)
+                return [.. _nextStep];
+        }
+    }
+
     public bool HasPending
     {
         get
@@ -275,6 +293,40 @@ public sealed class Inbox : IDisposable
             if (location is null)
                 return false;
             MutateLocked(location.Value.Target, location.Value.Index, 1, [newMessage], attributions, discardRemoved: true, events);
+        }
+        EmitSpliceEvents(events);
+        return true;
+    }
+
+    /** Replaces only the text content of a pending message while preserving non-text blocks, message identity, and attribution. */
+    public bool ReplaceText(MessageId messageId, string text)
+    {
+        List<(bool Discarded, UserMessage Message)> events = [];
+        lock (_gate)
+        {
+            var location = LocateLocked(messageId);
+            if (location is null)
+                return false;
+            var existing = ListFor(location.Value.Target)[location.Value.Index];
+            var updatedContent = new List<ContentBlock>();
+            if (text.Length > 0)
+                updatedContent.Add(new TextBlock(text));
+            foreach (var block in existing.Content)
+            {
+                if (block is not TextBlock)
+                    updatedContent.Add(block);
+            }
+            if (updatedContent.Count == 0)
+                return false;
+            var attributions = CollectAttributionsLocked([existing]);
+            MutateLocked(
+                location.Value.Target,
+                location.Value.Index,
+                1,
+                [existing with { Content = updatedContent }],
+                attributions,
+                discardRemoved: true,
+                events);
         }
         EmitSpliceEvents(events);
         return true;

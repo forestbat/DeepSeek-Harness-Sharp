@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <Import Project="..\..\src\Dsh.Plugins.Generator\DshPluginPackage.props" />
   <PropertyGroup>
+    <IsPackable>false</IsPackable>
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>

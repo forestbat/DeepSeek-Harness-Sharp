@@ -54,6 +54,7 @@ public sealed class ChoicePromptState
     public int FocusedIndex { get; private set; }
     public bool CustomFocused { get; private set; }
     public int CustomCursor { get; set; }
+    public bool HasUserEdit { get; private set; }
     public string CustomText
     {
         get;
@@ -61,9 +62,12 @@ public sealed class ChoicePromptState
         {
             field = Prompt.AllowCustom ? value : "";
             CustomCursor = Math.Clamp(CustomCursor, 0, field.Length);
+            if (!string.IsNullOrWhiteSpace(field))
+                HasUserEdit = true;
         }
     } = "";
     public bool CanSubmit => _selected.Count > 0 || Prompt.AllowCustom && !string.IsNullOrWhiteSpace(CustomText);
+    public bool HasDraft => !string.IsNullOrWhiteSpace(CustomText) || (HasUserEdit && _selected.Count > 0);
     public bool IsSelected(int index) => _selected.Contains(index);
 
     public void Focus(int index)
@@ -113,6 +117,7 @@ public sealed class ChoicePromptState
         if (index < 0 || index >= Prompt.Options.Count || Prompt.Options[index].Disabled)
             return;
         Focus(index);
+        HasUserEdit = true;
         if (!Prompt.MultiSelect)
         {
             _selected.Clear();
@@ -120,6 +125,46 @@ public sealed class ChoicePromptState
         }
         else if (!_selected.Remove(index))
             _selected.Add(index);
+    }
+
+    public IReadOnlyList<int> SelectedIndices() => [.. _selected.Order()];
+
+    public IReadOnlyList<string> SelectedLabels()
+        => [.. _selected.Order().Select(index => Prompt.Options[index].Label)];
+
+    public void RestoreDraft(IReadOnlyList<int> selectedIndices, string? customText, bool hasUserEdit = true)
+    {
+        _selected.Clear();
+        foreach (var index in selectedIndices)
+        {
+            if (index >= 0 && index < Prompt.Options.Count && !Prompt.Options[index].Disabled)
+            {
+                _selected.Add(index);
+                FocusedIndex = index;
+            }
+        }
+        CustomText = customText ?? "";
+        HasUserEdit = hasUserEdit || _selected.Count > 0 || !string.IsNullOrWhiteSpace(CustomText);
+    }
+
+    public static string? FormatUnfinishedSummary(
+        IEnumerable<(string Label, IReadOnlyList<string> SelectedLabels, string? CustomText, bool HasDraft)> items)
+    {
+        var lines = new List<string>();
+        foreach (var (label, selectedLabels, customText, hasDraft) in items)
+        {
+            if (!hasDraft)
+                continue;
+            var parts = new List<string>(selectedLabels.Count + 1);
+            parts.AddRange(selectedLabels.Where(static text => !string.IsNullOrWhiteSpace(text)));
+            if (!string.IsNullOrWhiteSpace(customText))
+                parts.Add(customText.Trim());
+            if (parts.Count == 0)
+                continue;
+            var title = string.IsNullOrWhiteSpace(label) ? "待决问题" : label.Trim();
+            lines.Add($"- {title}: {string.Join(", ", parts)}");
+        }
+        return lines.Count == 0 ? null : string.Join('\n', lines);
     }
 
     public IReadOnlyList<string> SelectedValues()

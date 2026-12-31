@@ -76,6 +76,22 @@ public sealed class UserFacingRenderingTests
     }
 
     [Fact]
+    public void FormatArguments_ShowsMultilineStringFieldsVerbatim()
+    {
+        const string Code = "var p = await tools.pwsh(new JsonObject { [\"command\"] = \"dir c:\\\\tmp\" });\nConsole.WriteLine(p);";
+        var raw = JsonSerializer.Serialize(new JsonObject
+        {
+            ["code"] = Code,
+            ["description"] = "List files",
+            ["limit"] = 120,
+        });
+
+        var formatted = ToolPresentation.FormatArguments(raw);
+
+        Assert.Equal($"code:\n{Code}\ndescription: List files\nlimit: 120", formatted);
+    }
+
+    [Fact]
     public void FormatResult_ToleratesDuplicateKeys()
     {
         var formatted = ToolPresentation.FormatResult("""{"name":"\u4F1A\u8BDD","name":"\u5217\u8868"}""");

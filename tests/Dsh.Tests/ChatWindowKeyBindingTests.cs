@@ -14,8 +14,8 @@ namespace Dsh.Tests;
 [Collection("TuiTheme")]
 public sealed class ChatWindowKeyBindingTests : IDisposable
 {
-    private const string ChatPrefixHint = "Ctrl+X: N 新会话 - S 会话 - D detach - K 删会话 - A 子代理 - W 总览 - T 开 shell - + 分屏 - - 关窗格 - 方向键/O 切窗格 - ,/. 切会话 - Q 退出";
-    private const string ShellPrefixHint = "Ctrl+X: N 新会话 - S 会话 - D detach - A 子代理 - W 总览 - T 开 shell - + 分屏 - - 关窗格 - ,/. 切会话 - Q 退出";
+    private const string ChatPrefixHint = "Ctrl+X: N 新会话 - S 会话 - D detach - K 删会话 - A 子代理 - W 总览 - T 开 shell - + 分屏 - H 上下分屏 - V 左右分屏 - - 关窗格 - 方向键/O 切窗格 - ,/. 切会话 - Q 退出";
+    private const string ShellPrefixHint = "Ctrl+X: N 新会话 - S 会话 - D detach - A 子代理 - W 总览 - T 开 shell - + 分屏 - H 上下分屏 - V 左右分屏 - - 关窗格 - ,/. 切会话 - Q 退出";
     private const string ReadyStatus = "ready - Enter to send, ^ history, Esc cancels a running turn, Ctrl+C×2 quits";
     private const string OverviewTitle = "总览 Pty";
 
@@ -65,6 +65,7 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
         Assert.Contains("Ctrl+X N 新会话 - S 会话", frame);
         Assert.Contains("Ctrl+X D detach - K 删会话", frame);
         Assert.Contains("Ctrl+X W 总览 - + 分屏 - - 关闭", frame);
+        Assert.Contains("Ctrl+X V 左右分屏 - H 上下分屏", frame);
         Assert.Contains("Ctrl+X 方向键/O 切窗格", frame);
         PressCtrl(chat, ConsoleKey.C);
         Assert.Equal("再按一次 Ctrl+C 退出", chat.InputPane.StatusText);
@@ -116,6 +117,31 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
 
         PressCtrl(chat, ConsoleKey.X);
         Press(chat, ConsoleKey.Q);
+
+        Assert.True(chat.ExitRequested);
+        chat.Dispose();
+    }
+
+    [Fact]
+    public async Task CtrlX_D_Requests_DetachExit()
+    {
+        var chat = await CreateChat();
+
+        PressCtrl(chat, ConsoleKey.X);
+        Press(chat, ConsoleKey.D);
+
+        Assert.True(chat.ExitRequested);
+        chat.Dispose();
+    }
+
+    [Fact]
+    public async Task SlashDetach_Requests_DetachExit()
+    {
+        var chat = await CreateChat();
+
+        chat.RunSlashCommand(chat.InputPane, "/detach");
+        for (var attempt = 0; attempt < 200 && !chat.ExitRequested; attempt++)
+            await Task.Delay(5, TestContext.Current.CancellationToken);
 
         Assert.True(chat.ExitRequested);
         chat.Dispose();
@@ -212,7 +238,7 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
             """));
 
         PressCtrl(chat, ConsoleKey.X);
-        Assert.Equal("Ctrl+X: W 新会话 - S 会话 - D detach - K 删会话 - A 子代理 - T 开 shell - + 分屏 - - 关窗格 - 方向键/O 切窗格 - ,/. 切会话 - Q 退出", chat.InputPane.StatusText);
+        Assert.Equal("Ctrl+X: W 新会话 - S 会话 - D detach - K 删会话 - A 子代理 - T 开 shell - + 分屏 - H 上下分屏 - V 左右分屏 - - 关窗格 - 方向键/O 切窗格 - ,/. 切会话 - Q 退出", chat.InputPane.StatusText);
         Press(chat, ConsoleKey.Escape);
         Press(chat, ConsoleKey.F5);
         Assert.Contains(OverviewTitle, DrawFrame(chat));
@@ -222,10 +248,14 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
         Assert.Contains("Ctrl+X W 新会话 - S 会话", frame);
         Assert.Contains("F5 总览 - Ctrl+X + 分屏 - Ctrl+X - 关闭", frame);
         chat.RunSlashCommand(chat.InputPane, "/keys");
-        frame = DrawFrame(chat, 140, 100);
-        Assert.Contains("overview           F5  (自定义)", frame);
-        Assert.Contains("newSession         Ctrl+X W  (自定义)", frame);
-        Assert.Contains("quit               Ctrl+X Q", frame);
+        frame = DrawFrame(chat, 140, 120);
+        var lines = frame.Split('\n');
+        Assert.Contains(lines, line => line.TrimStart().StartsWith("overview ", StringComparison.Ordinal)
+            && line.Contains("F5", StringComparison.Ordinal) && line.Contains("(自定义)", StringComparison.Ordinal));
+        Assert.Contains(lines, line => line.TrimStart().StartsWith("newSession ", StringComparison.Ordinal)
+            && line.Contains("Ctrl+X W", StringComparison.Ordinal) && line.Contains("(自定义)", StringComparison.Ordinal));
+        Assert.Contains(lines, line => line.TrimStart().StartsWith("quit ", StringComparison.Ordinal)
+            && line.Contains("Ctrl+X Q", StringComparison.Ordinal));
         chat.Dispose();
     }
 
@@ -243,6 +273,32 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
 
         Assert.Contains(OverviewTitle, DrawFrame(chat));
         Assert.Empty(backing.Written);
+        chat.Dispose();
+    }
+
+    /** 上下分屏的快捷键可配置: F6 绑定 splitPaneHorizontal 后, 按下就在正文区画出横向分隔线。 */
+    [Fact]
+    public async Task Configured_Horizontal_Split_Key_Splits_TopBottom()
+    {
+        var chat = await CreateChat(WriteSettings("""
+            keys:
+              splitPaneHorizontal: F6
+            """));
+        var layout = LayoutEngine.Calculate(120, 40);
+        _ = DrawFrame(chat);
+
+        Press(chat, ConsoleKey.F6);
+        for (var attempt = 0; attempt < 500 && chat.PaneCount < 2; attempt++)
+        {
+            chat.DrainUi();
+            await Task.Delay(5, TestContext.Current.CancellationToken);
+        }
+
+        Assert.Equal(2, chat.PaneCount);
+        var frame = DrawFrame(chat);
+        var rows = frame.Split('\n');
+        Assert.Contains(Enumerable.Range(0, layout.Main.Height), y =>
+            rows[y].StartsWith('─') && rows[y][layout.Main.Width - 1] == '─');
         chat.Dispose();
     }
 

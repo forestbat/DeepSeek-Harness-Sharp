@@ -116,6 +116,40 @@ public sealed class LspMcpServerTests
             .WaitAsync(TestContext.Current.CancellationToken);
     }
 
+    /** UI 等非会话归属进程组合插件时不监听端点: 否则它一关闭, 还在跑的宿主就只剩连接被拒。 */
+    [Fact(Timeout = 60000)]
+    public async Task NonOwnerProcess_ComposesWithoutListeningOnTheEndpoint()
+    {
+        var port = FreePort();
+        var context = new Context();
+        context.SetOwn(SessionOwnership.PropName, false);
+        using var registration = new Dsh.Lsp.Plugin().Apply(context, Endpoint(port, enabled: true));
+        await Assert.ThrowsAnyAsync<Exception>(() => ClientAsync(port))
+            .WaitAsync(TestContext.Current.CancellationToken);
+    }
+
+    /** 端口被旧进程暂占时端点不放弃: 对方让出端口后自动重新监听, 不再留下连接被拒。 */
+    [Fact(Timeout = 180000)]
+    public async Task Endpoint_TakesOverThePortOnceThePreviousListenerReleasesIt()
+    {
+        var port = FreePort();
+        var blocker = new HttpListener();
+        blocker.Prefixes.Add($"{LspMcpServer.Url("127.0.0.1", port)}/");
+        blocker.Start();
+        try
+        {
+            var context = new Context();
+            using var registration = new Dsh.Lsp.Plugin().Apply(context, Endpoint(port, enabled: true));
+            blocker.Close();
+            await using var client = await ClientUntilReadyAsync(port, TestContext.Current.CancellationToken);
+            Assert.Contains("outline", await NamesAsync(client));
+        }
+        finally
+        {
+            blocker.Close();
+        }
+    }
+
     /**
      * 端点开着时插件必须经调度器真的激活。
      *
@@ -245,6 +279,23 @@ public sealed class LspMcpServerTests
         new McpClientOptions(),
         NullLoggerFactory.Instance,
         TestContext.Current.CancellationToken);
+
+    private static async Task<McpClient> ClientUntilReadyAsync(int port, CancellationToken cancellationToken)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (true)
+        {
+            try
+            {
+                return await ClientAsync(port);
+            }
+            catch (Exception error) when (DateTime.UtcNow < deadline)
+            {
+                _ = error;
+                await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken);
+            }
+        }
+    }
 
     /** 让内核挑一个空闲端口: 先绑 0 再放开, 避免用例之间抢固定端口。 */
     private static int FreePort()
