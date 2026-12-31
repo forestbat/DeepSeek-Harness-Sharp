@@ -377,22 +377,32 @@ public sealed partial class MainWindow : Window
         };
         if (settings.Backdrop == GuiSettings.BackdropNone && settings.WallpaperPath is null)
         {
-            if (this.TryFindResource("Brush.Bg.Window", ActualThemeVariant, out var brush) && brush is IBrush windowBrush)
-                Background = windowBrush;
+            if (this.TryFindResource("Brush.Bg.Aurora", ActualThemeVariant, out var brush) && brush is IBrush auroraBrush)
+                Background = auroraBrush;
         }
         else
         {
             Background = Brushes.Transparent;
         }
+        var previous = WallpaperLayer.Source as IDisposable;
+        WallpaperLayer.Source = null;
+        previous?.Dispose();
         if (settings.WallpaperPath is { } path && File.Exists(path))
         {
-            WallpaperLayer.Source = new Avalonia.Media.Imaging.Bitmap(path);
-            WallpaperLayer.Opacity = settings.WallpaperOpacity;
-            WallpaperLayer.IsVisible = true;
+            try
+            {
+                WallpaperLayer.Source = new Avalonia.Media.Imaging.Bitmap(path);
+                WallpaperLayer.Opacity = settings.WallpaperOpacity;
+                WallpaperLayer.IsVisible = true;
+            }
+            catch
+            {
+                // 壁纸损坏/非图片不能带崩 GUI: 忽略壁纸, 用户仍可进设置页改回。
+                WallpaperLayer.IsVisible = false;
+            }
         }
         else
         {
-            WallpaperLayer.Source = null;
             WallpaperLayer.IsVisible = false;
         }
     }

@@ -6,7 +6,7 @@
              x:CompileBindings="True"
              FontFamily="{DynamicResource Font.Ui}">
 
-  <Grid RowDefinitions="Auto,Auto,*" Background="{DynamicResource Brush.Bg.Chat}">
+  <Grid RowDefinitions="Auto,Auto,*" Background="Transparent">
 
     <StackPanel Grid.Row="0" Margin="20,8,20,8" Spacing="10">
       <WrapPanel Name="SummaryTiles">

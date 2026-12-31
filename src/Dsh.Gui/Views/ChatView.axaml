@@ -13,7 +13,7 @@
     <views:PngToBitmapConverter x:Key="PngToBitmap" />
   </UserControl.Resources>
 
-  <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" Background="{DynamicResource Brush.Bg.Chat}">
+  <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" Background="Transparent">
 
     <Grid x:Name="ChatHeader" Grid.Row="0" ColumnDefinitions="*,Auto,Auto,Auto,Auto"
           Classes="chatHeader" Classes.collapsed="{Binding !IsSidebarVisible}">

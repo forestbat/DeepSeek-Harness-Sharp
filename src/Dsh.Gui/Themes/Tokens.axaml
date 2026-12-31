@@ -28,9 +28,9 @@
       <SolidColorBrush x:Key="Brush.Status.Warning" Color="#F5B544" />
       <SolidColorBrush x:Key="Brush.Status.Error" Color="#FF6B7A" />
       <LinearGradientBrush x:Key="Brush.Accent.Gradient" StartPoint="0%,0%" EndPoint="100%,100%">
-        <GradientStop Offset="0" Color="#4D6BFE" />
-        <GradientStop Offset="0.55" Color="#8B5CF6" />
-        <GradientStop Offset="1" Color="#22D3EE" />
+        <GradientStop Offset="0" Color="#3B55D6" />
+        <GradientStop Offset="0.55" Color="#6D3BD1" />
+        <GradientStop Offset="1" Color="#0E7490" />
       </LinearGradientBrush>
       <LinearGradientBrush x:Key="Brush.Bg.Aurora" StartPoint="0%,0%" EndPoint="100%,100%">
         <GradientStop Offset="0" Color="#101736" />
@@ -49,7 +49,7 @@
       <SolidColorBrush x:Key="Brush.Border.Subtle" Color="#D8DFF2" />
       <SolidColorBrush x:Key="Brush.Text.Primary" Color="#161C36" />
       <SolidColorBrush x:Key="Brush.Text.Secondary" Color="#4E587F" />
-      <SolidColorBrush x:Key="Brush.Text.Tertiary" Color="#828DB4" />
+      <SolidColorBrush x:Key="Brush.Text.Tertiary" Color="#5E6A94" />
       <SolidColorBrush x:Key="Brush.Text.OnAccent" Color="#FFFFFF" />
       <SolidColorBrush x:Key="Brush.Accent" Color="#3F5AEB" />
       <SolidColorBrush x:Key="Brush.Accent.Hover" Color="#2F49D6" />

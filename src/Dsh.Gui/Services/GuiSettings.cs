@@ -55,6 +55,7 @@ public sealed class GuiSettings(HarnessHome home)
 /**
  * 参数快照: 默认值即「零配置可用」的形态。
  * 标了 [DshPluginSettings]: 属性即 settings.yaml 里 plugins."@deepseek-ai/dsh-gui" 的参数面,
+ * 默认值用字面量是因为源生成器要据此生成模板(常量引用无法静态求值), 与 GuiSettings 常量保持同值。
  * 构建时据此生成 settings.yaml 模板的参考段, 属性上方的说明会成为模板注释。
  */
 [global::Dsh.Plugins.DshPluginSettings]
@@ -73,7 +74,7 @@ public sealed record GuiSettingsSnapshot
     [global::Dsh.Plugins.DshPluginSettings(Name = "wallpaper")]
     public string? WallpaperPath { get; init; }
 
-    /** 壁纸不透明度 0..1, 越低越透出主题底色 */
+    /** 壁纸不透明度 0..1, 越低越透出窗口材质/桌面 */
     public double WallpaperOpacity { get; init; } = 0.35;
 
     /** 界面字号, 取值 11..18 */

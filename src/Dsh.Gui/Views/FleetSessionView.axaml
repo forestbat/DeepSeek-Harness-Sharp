@@ -7,7 +7,7 @@
              x:CompileBindings="True"
              FontFamily="{DynamicResource Font.Ui}">
 
-  <Grid RowDefinitions="Auto,Auto,Auto,*" Background="{DynamicResource Brush.Bg.Chat}">
+  <Grid RowDefinitions="Auto,Auto,Auto,*" Background="Transparent">
 
     <Grid Grid.Row="0" ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="10" Margin="16,8,20,6">
       <Button Classes="Icon" Width="30" Height="30" Command="{Binding BackCommand}" ToolTip.Tip="返回工作台 (Esc)"
