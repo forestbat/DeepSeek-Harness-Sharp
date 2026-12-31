@@ -9,14 +9,14 @@
   -->
   <ResourceDictionary.ThemeDictionaries>
     <ResourceDictionary x:Key="Dark">
-      <SolidColorBrush x:Key="Brush.Bg.Window" Color="#0B0E1A" />
+      <SolidColorBrush x:Key="Brush.Bg.Window" Color="#141414" />
       <SolidColorBrush x:Key="Brush.Bg.Sidebar" Color="#D90E1224" />
-      <SolidColorBrush x:Key="Brush.Bg.Chat" Color="#0B0E1A" />
+      <SolidColorBrush x:Key="Brush.Bg.Chat" Color="#141414" />
       <SolidColorBrush x:Key="Brush.Bg.Card" Color="#E0171E38" />
       <SolidColorBrush x:Key="Brush.Bg.Inset" Color="#1A2038" />
       <SolidColorBrush x:Key="Brush.Bg.Hover" Color="#1F2745" />
       <SolidColorBrush x:Key="Brush.Bg.Selected" Color="#28325C" />
-      <SolidColorBrush x:Key="Brush.Border.Subtle" Color="#2C3766" />
+      <SolidColorBrush x:Key="Brush.Border.Subtle" Color="#333333" />
       <SolidColorBrush x:Key="Brush.Text.Primary" Color="#EDF0FF" />
       <SolidColorBrush x:Key="Brush.Text.Secondary" Color="#A6AED6" />
       <SolidColorBrush x:Key="Brush.Text.Tertiary" Color="#6E78A6" />
@@ -32,11 +32,9 @@
         <GradientStop Offset="0.55" Color="#6D3BD1" />
         <GradientStop Offset="1" Color="#0E7490" />
       </LinearGradientBrush>
-      <LinearGradientBrush x:Key="Brush.Bg.Aurora" StartPoint="0%,0%" EndPoint="100%,100%">
-        <GradientStop Offset="0" Color="#141B42" />
-        <GradientStop Offset="0.4" Color="#0B0E1A" />
-        <GradientStop Offset="0.75" Color="#0D1230" />
-        <GradientStop Offset="1" Color="#081826" />
+      <LinearGradientBrush x:Key="Brush.Bg.Aurora" StartPoint="0%,0%" EndPoint="0%,100%">
+        <GradientStop Offset="0" Color="#181818" />
+        <GradientStop Offset="1" Color="#101010" />
       </LinearGradientBrush>
       <RadialGradientBrush x:Key="Brush.Glow.Violet" Center="50%,50%" RadiusX="50%" RadiusY="50%">
         <GradientStop Offset="0" Color="#668B5CF6" />

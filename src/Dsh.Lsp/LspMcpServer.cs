@@ -171,6 +171,9 @@ public static class LspMcpServer
         private const int ErrorSharingViolation = 32;
         private const int ErrorAlreadyExists = 183;
 
+        /** Unix 上托管 HttpListener 的前缀冲突错误码: 同一前缀已被注册时抛 400, 与 Windows 的 32/183 是同一类暂占。 */
+        private const int ErrorPrefixConflictUnix = 400;
+
         private readonly LspToolSurface _surface;
         private readonly string _host;
         private readonly int _port;
@@ -295,6 +298,7 @@ public static class LspMcpServer
                 switch (current)
                 {
                     case HttpListenerException { ErrorCode: ErrorSharingViolation or ErrorAlreadyExists }:
+                    case HttpListenerException { ErrorCode: ErrorPrefixConflictUnix } when !OperatingSystem.IsWindows():
                     case System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.AddressAlreadyInUse }:
                         return true;
                 }

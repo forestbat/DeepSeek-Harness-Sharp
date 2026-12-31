@@ -409,24 +409,22 @@ public sealed class CollabRoomsTests
         Assert.Equal(MessageTrustLevel.DelegatedHuman, envelopes[1].TrustLevel);
     }
 
-    [Fact(Timeout = 30000)]
+    [Fact(Timeout = 120000)]
     public async Task Rooms_ExtractReplyText_IsTurnScopedAndTruncatesLongRepliesSafely()
     {
         var ct = TestContext.Current.CancellationToken;
         var longText = string.Concat(Enumerable.Repeat("🚀协作", 1200));
         Assert.True(Encoding.UTF8.GetByteCount(longText) > CollaborationRoomService.MaxMessageBytes);
 
-        var turnIndex = 0;
-        await using var server = await V050MockDeepSeekServer.StartAsync(_ =>
-        {
-            var current = Interlocked.Increment(ref turnIndex);
-            return current switch
-            {
-                1 => V050TestHelpers.TextSse("turn 1 reply"),
-                2 => V050TestHelpers.TextSse("   "),
-                _ => V050TestHelpers.TextSse(longText),
-            };
-        }, ct);
+        // 按请求内容区分回合而不是按请求序号: 空白回复会触发 EMPTY_RESPONSE 重试,
+        // 同一回合的重试请求必须继续返回空白, 否则重试会拿到下一回合的脚本回复。
+        // 历史里同时含前几回合的提示, 所以先判最新回合的标记。
+        await using var server = await V050MockDeepSeekServer.StartAsync(body =>
+            body.Contains("send long report", StringComparison.Ordinal)
+                ? V050TestHelpers.TextSse(longText)
+                : body.Contains("run turn 2", StringComparison.Ordinal)
+                    ? V050TestHelpers.TextSse("   ")
+                    : V050TestHelpers.TextSse("turn 1 reply"), ct);
 
         using var home = new TempHome();
         using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
@@ -449,21 +447,25 @@ public sealed class CollabRoomsTests
         await rooms.AddAgentAsync(room.Id, owner, agentId, "Scoped", ct);
 
         // Turn 1 produces a real assistant reply.
+        var requestsBefore = server.RequestBodies.Count;
         await rooms.PostMessageAsync(room.Id, owner, "@Scoped run turn 1", cancellationToken: ct);
-        await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 1, ct, timeoutMs: 5000);
-        await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count > requestsBefore, ct, timeoutMs: 30000);
+        await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(30), ct);
         Assert.Single(rooms.ReadMessagesFor(room.Id, owner.Id), m => m.SenderKind == PrincipalKind.Agent && m.Body == "turn 1 reply");
 
         // Turn 2 produces whitespace-only assistant text -> must NOT reuse Turn 1 text or Summary fallback.
+        // 空白回复按 EMPTY_RESPONSE 重试到耗尽(默认退避合计约 15 秒)后回合失败, 仍不应有新回复落房。
+        requestsBefore = server.RequestBodies.Count;
         await rooms.PostMessageAsync(room.Id, owner, "@Scoped run turn 2", cancellationToken: ct);
-        await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 2, ct, timeoutMs: 5000);
-        await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count > requestsBefore, ct, timeoutMs: 30000);
+        await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(60), ct);
         Assert.Single(rooms.ReadMessagesFor(room.Id, owner.Id), m => m.SenderKind == PrincipalKind.Agent);
 
         // Turn 3 produces a multi-byte reply exceeding MaxMessageBytes -> truncated safely on UTF-8 boundary.
+        requestsBefore = server.RequestBodies.Count;
         var prompt3 = await rooms.PostMessageAsync(room.Id, owner, "@Scoped send long report", cancellationToken: ct);
-        await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 3, ct, timeoutMs: 5000);
-        await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count > requestsBefore, ct, timeoutMs: 30000);
+        await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(30), ct);
 
         var replies = rooms.ReadMessagesFor(room.Id, owner.Id).Where(m => m.SenderKind == PrincipalKind.Agent).ToList();
         Assert.Equal(2, replies.Count);

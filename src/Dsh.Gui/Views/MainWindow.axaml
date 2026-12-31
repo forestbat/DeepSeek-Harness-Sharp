@@ -19,15 +19,6 @@
     <!-- 自定义壁纸层: 铺满窗口垫在所有内容之下, 由代码按 gui.wallpaper 设置图片与不透明度。 -->
     <Image Name="WallpaperLayer" Grid.Row="0" Grid.RowSpan="2" Stretch="UniformToFill"
            IsHitTestVisible="False" IsVisible="False" />
-    <!-- 极光光晕层: 三团径向辉光营造深空氛围, 不拦截输入。 -->
-    <Panel Grid.Row="0" Grid.RowSpan="2" IsHitTestVisible="False">
-      <Ellipse Width="720" Height="720" Margin="-220,-320,0,0" HorizontalAlignment="Left" VerticalAlignment="Top"
-               Fill="{DynamicResource Brush.Glow.Violet}" />
-      <Ellipse Width="640" Height="640" Margin="0,-260,-200,0" HorizontalAlignment="Right" VerticalAlignment="Top"
-               Fill="{DynamicResource Brush.Glow.Cyan}" />
-      <Ellipse Width="820" Height="820" Margin="0,0,-300,-420" HorizontalAlignment="Right" VerticalAlignment="Bottom"
-               Fill="{DynamicResource Brush.Glow.Blue}" />
-    </Panel>
     <Grid Name="TitleBar" Grid.Row="0" ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto"
           Height="40" Background="Transparent" IsVisible="False"
           chrome:WindowDecorationProperties.ElementRole="TitleBar">
