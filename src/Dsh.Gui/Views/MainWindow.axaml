@@ -60,13 +60,33 @@
     </Grid>
 
     <Grid Grid.Row="1" ColumnDefinitions="Auto,*">
-      <!-- 浮动侧栏: 独立圆角卡片悬浮于极光背景之上, 不再与窗口边缘硬贴。 -->
-      <Border Grid.Column="0" Margin="14,6,0,14" CornerRadius="22" ClipToBounds="True"
+      <!-- 图标导航轨: 76px 玻璃轨, 会话列表改为浮动抽屉(见下方覆盖层)。 -->
+      <Border Grid.Column="0" Width="76" Margin="14,6,0,14" CornerRadius="24"
               Background="{DynamicResource Brush.Bg.Sidebar}"
               BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1"
-              BoxShadow="0 16 44 0 #33000000"
-              IsVisible="{Binding IsSidebarVisible}">
-        <views:SidebarView Width="{DynamicResource Layout.SidebarWidth}" />
+              BoxShadow="0 16 44 0 #33000000">
+        <StackPanel Margin="0,16" Spacing="10" HorizontalAlignment="Center">
+          <Border Width="44" Height="44" CornerRadius="14" Background="{DynamicResource Brush.Accent.Gradient}"
+                  BoxShadow="0 8 22 0 #664D6BFE">
+            <Image Source="avares://Dsh.Gui/Assets/icon.png" Width="28" Height="28"
+                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+          </Border>
+          <Button Classes="Icon" Width="46" Height="46" Command="{Binding NewSessionCommand}" ToolTip.Tip="新会话">
+            <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Plus}" />
+          </Button>
+          <Button Classes="Icon" Width="46" Height="46" Command="{Binding ToggleSidebarCommand}" ToolTip.Tip="会话列表">
+            <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Chat}" />
+          </Button>
+          <Button Classes="Icon" Width="46" Height="46" Command="{Binding ShowDashboardCommand}" ToolTip.Tip="工作台">
+            <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Dashboard}" />
+          </Button>
+          <Button Classes="Icon" Width="46" Height="46" Command="{Binding ShowMarketCommand}" ToolTip.Tip="插件市场">
+            <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Plugin}" />
+          </Button>
+          <Button Classes="Icon" Width="46" Height="46" Command="{Binding ShowSettingsCommand}" ToolTip.Tip="设置">
+            <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Settings}" />
+          </Button>
+        </StackPanel>
       </Border>
 
       <!-- 主内容浮动玻璃面板: 与侧栏同为悬浮卡片, 极光背景在四周透出。 -->
@@ -177,6 +197,16 @@
       </Grid>
       </Border>
     </Grid>
+
+    <!-- 会话抽屉: 浮动覆盖在内容之上, 由导航轨开关。 -->
+    <Border Grid.Row="1" Margin="104,6,0,14" CornerRadius="24" ClipToBounds="True"
+            HorizontalAlignment="Left" ZIndex="20"
+            Background="{DynamicResource Brush.Bg.Sidebar}"
+            BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1"
+            BoxShadow="0 24 64 0 #55000000"
+            IsVisible="{Binding IsSidebarVisible}">
+      <views:SidebarView Width="{DynamicResource Layout.SidebarWidth}" />
+    </Border>
 
     <views:CommandPaletteView Grid.Row="0" Grid.RowSpan="2" Name="Palette" DataContext="{Binding Workspace.Palette}"
                               IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).Workspace.Palette.IsOpen}" ZIndex="30" />
