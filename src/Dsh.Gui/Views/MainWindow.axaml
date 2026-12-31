@@ -12,7 +12,7 @@
         WindowStartupLocation="CenterScreen"
         FontFamily="{DynamicResource Font.Ui}"
         FontSize="{DynamicResource FontSize.Body}"
-        Background="{DynamicResource Brush.Bg.Window}">
+        Background="{DynamicResource Brush.Bg.Aurora}">
 
 
   <Grid RowDefinitions="Auto,*">
@@ -20,7 +20,7 @@
     <Image Name="WallpaperLayer" Grid.Row="0" Grid.RowSpan="2" Stretch="UniformToFill"
            IsHitTestVisible="False" IsVisible="False" />
     <Grid Name="TitleBar" Grid.Row="0" ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto"
-          Height="34" Background="{DynamicResource Brush.Bg.Sidebar}" IsVisible="False"
+          Height="40" Background="Transparent" IsVisible="False"
           chrome:WindowDecorationProperties.ElementRole="TitleBar">
       <Image Grid.Column="0" Source="avares://Dsh.Gui/Assets/icon.png" Width="18" Height="18"
              Margin="10,0,8,0" VerticalAlignment="Center" />

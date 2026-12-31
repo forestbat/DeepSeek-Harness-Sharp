@@ -8,10 +8,10 @@
 
   <DockPanel Background="{DynamicResource Brush.Bg.Sidebar}">
 
-    <StackPanel DockPanel.Dock="Top" Margin="12,12,12,4" Spacing="10">
+    <StackPanel DockPanel.Dock="Top" Margin="16,16,16,6" Spacing="14">
       <Grid ColumnDefinitions="Auto,*,Auto">
-        <Border Width="30" Height="30" CornerRadius="9" Background="{DynamicResource Brush.Accent}">
-          <Image Source="avares://Dsh.Gui/Assets/icon.png" Width="22" Height="22" />
+        <Border Width="38" Height="38" CornerRadius="12" Background="{DynamicResource Brush.Accent.Gradient}" BoxShadow="0 6 18 0 #4D4D6BFE">
+          <Image Source="avares://Dsh.Gui/Assets/icon.png" Width="26" Height="26" HorizontalAlignment="Center" VerticalAlignment="Center" />
         </Border>
         <StackPanel Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center">
           <TextBlock Text="deepseek" FontSize="{DynamicResource FontSize.Brand}" FontWeight="SemiBold"

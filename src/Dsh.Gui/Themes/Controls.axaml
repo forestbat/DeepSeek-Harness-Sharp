@@ -81,11 +81,11 @@
   </Style>
 
   <Style Selector="Button.Primary">
-    <Setter Property="Background" Value="{DynamicResource Brush.Accent}" />
+    <Setter Property="Background" Value="{DynamicResource Brush.Accent.Gradient}" />
     <Setter Property="Foreground" Value="{DynamicResource Brush.Text.OnAccent}" />
     <Setter Property="BorderThickness" Value="0" />
     <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Control}" />
-    <Setter Property="Padding" Value="12,8" />
+    <Setter Property="Padding" Value="16,9" />
     <Setter Property="FontSize" Value="{DynamicResource FontSize.List}" />
     <Setter Property="HorizontalContentAlignment" Value="Center" />
   </Style>
@@ -117,8 +117,8 @@
   </Style>
 
   <Style Selector="ListBox.SidebarList ListBoxItem">
-    <Setter Property="Padding" Value="8,6" />
-    <Setter Property="Margin" Value="0,1" />
+    <Setter Property="Padding" Value="11,8" />
+    <Setter Property="Margin" Value="0,2" />
     <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Control}" />
     <Setter Property="Background" Value="Transparent" />
   </Style>
@@ -220,11 +220,11 @@
   </Style>
 
   <Style Selector="Button.Send">
-    <Setter Property="Width" Value="34" />
-    <Setter Property="Height" Value="34" />
+    <Setter Property="Width" Value="38" />
+    <Setter Property="Height" Value="38" />
     <Setter Property="Padding" Value="0" />
     <Setter Property="CornerRadius" Value="999" />
-    <Setter Property="Background" Value="{DynamicResource Brush.Accent}" />
+    <Setter Property="Background" Value="{DynamicResource Brush.Accent.Gradient}" />
     <Setter Property="BorderThickness" Value="0" />
     <Setter Property="HorizontalContentAlignment" Value="Center" />
     <Setter Property="VerticalContentAlignment" Value="Center" />
@@ -248,7 +248,7 @@
     <Setter Property="BorderBrush" Value="{DynamicResource Brush.Border.Subtle}" />
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Card}" />
-    <Setter Property="Padding" Value="12,8" />
+    <Setter Property="Padding" Value="16,9" />
   </Style>
 
   <Style Selector="Border.TabUnderline">
@@ -258,11 +258,11 @@
   </Style>
 
   <Style Selector="Button.Chip">
-    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Background" Value="{DynamicResource Brush.Bg.Card}" />
     <Setter Property="BorderBrush" Value="{DynamicResource Brush.Border.Subtle}" />
     <Setter Property="BorderThickness" Value="1" />
-    <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Control}" />
-    <Setter Property="Padding" Value="10,5" />
+    <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Pill}" />
+    <Setter Property="Padding" Value="13,6" />
     <Setter Property="FontSize" Value="{DynamicResource FontSize.List}" />
     <Setter Property="Foreground" Value="{DynamicResource Brush.Text.Secondary}" />
   </Style>
@@ -306,11 +306,11 @@
 
   <!-- 标题栏里带文字的按钮(如账号按钮): 与最小化/关闭同高, 宽度随内容, 文字垂直居中。 -->
   <Style Selector="Button.TitleAction">
-    <Setter Property="Height" Value="24" />
+    <Setter Property="Height" Value="26" />
     <Setter Property="Margin" Value="0,0,6,0" />
-    <Setter Property="Padding" Value="10,0" />
-    <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Control}" />
-    <Setter Property="Background" Value="{DynamicResource Brush.Accent}" />
+    <Setter Property="Padding" Value="13,0" />
+    <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Pill}" />
+    <Setter Property="Background" Value="{DynamicResource Brush.Accent.Gradient}" />
     <Setter Property="Foreground" Value="{DynamicResource Brush.Text.OnAccent}" />
     <Setter Property="BorderThickness" Value="0" />
     <Setter Property="FontSize" Value="{DynamicResource FontSize.List}" />
