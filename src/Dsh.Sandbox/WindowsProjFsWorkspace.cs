@@ -254,19 +254,19 @@ internal sealed class WindowsProjFsWorkspace : IDisposable
                 OwnerOnlyFiles.EnsureDirectory(privateRoot);
                 return StartWorkspace(working, privateRoot, readOnly, retainView, denied);
             }
-            ProjFsViewManifest.PruneStaleViews(cachedRoot);
             var manifest = ProjFsViewManifest.TryLoad(manifestPath, working, volumeSerial, rootFileId);
             var reuse = manifest is not null && Directory.Exists(cachedRoot)
                 && ProjFsViewManifest.Validate(working, manifest);
             if (!reuse)
             {
                 if (Directory.Exists(cachedRoot))
-                    ProjFsViewManifest.DeleteView(cachedRoot, manifest?.Entries);
-                if (File.Exists(manifestPath))
+                    ProjFsViewManifest.RetireView(cachedRoot, manifestPath);
+                else if (File.Exists(manifestPath))
                     File.Delete(manifestPath);
                 manifest = null;
                 OwnerOnlyFiles.EnsureDirectory(cachedRoot);
             }
+            StartBackgroundCleanup(cachedRoot, cacheDirectory);
             for (var attempt = 0; attempt < (reuse ? 2 : 1); attempt++)
             {
                 var usingReuse = reuse && attempt == 0;
@@ -287,11 +287,13 @@ internal sealed class WindowsProjFsWorkspace : IDisposable
                         ProjFsViewManifest.DeleteView(cachedRoot, null);
                         throw;
                     }
-                    ProjFsViewManifest.DeleteView(cachedRoot, manifest?.Entries);
-                    if (File.Exists(manifestPath))
+                    if (Directory.Exists(cachedRoot))
+                        ProjFsViewManifest.RetireView(cachedRoot, manifestPath);
+                    else if (File.Exists(manifestPath))
                         File.Delete(manifestPath);
                     manifest = null;
                     OwnerOnlyFiles.EnsureDirectory(cachedRoot);
+                    StartBackgroundCleanup(cachedRoot, cacheDirectory);
                 }
             }
             return null;
@@ -303,6 +305,22 @@ internal sealed class WindowsProjFsWorkspace : IDisposable
             Trace.WriteLine($"ProjFS workspace fallback: {error.Message}");
             return null;
         }
+    }
+
+    private static void StartBackgroundCleanup(string activeViewRoot, string cacheDirectory)
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                ProjFsViewManifest.PruneStaleViews(activeViewRoot);
+                ProjFsViewManifest.DeleteRetiredViews(cacheDirectory);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                Trace.WriteLine($"ProjFS background cleanup failed: {error.Message}");
+            }
+        });
     }
 
     private static WindowsProjFsWorkspace? StartWorkspace(string working, string viewRoot, bool readOnly,

@@ -206,11 +206,7 @@ internal sealed class WindowsAclLease : IDisposable
             return;
         _disposed = true;
         List<Exception>? failures = null;
-        for (var index = _batchEntries.Count - 1; index >= 0; index--)
-        {
-            try { WindowsAclBatchPlanner.Restore(_batchEntries[index]); }
-            catch (Exception exception) { (failures ??= []).Add(exception); }
-        }
+        RestoreBatchResults(_batchEntries.AsEnumerable().Reverse(), ref failures);
         for (var index = _entries.Count - 1; index >= 0; index--)
         {
             try { _entries[index].Remove(_sid); }
@@ -235,11 +231,7 @@ internal sealed class WindowsAclLease : IDisposable
         lock (AclGate)
         {
             List<Exception>? removeFailures = null;
-            for (var index = _batchEntries.Count - 1; index >= 0; index--)
-            {
-                try { WindowsAclBatchPlanner.Restore(_batchEntries[index]); }
-                catch (Exception exception) { (removeFailures ??= []).Add(exception); }
-            }
+            RestoreBatchResults(_batchEntries.AsEnumerable().Reverse(), ref removeFailures);
             for (var index = _entries.Count - 1; index >= 0; index--)
             {
                 try { _entries[index].Remove(_sid); }
@@ -257,6 +249,7 @@ internal sealed class WindowsAclLease : IDisposable
                 try { record.Entry.RemoveUnderLock(record.Entry.GrantedSid); }
                 catch (Exception exception) { (failures ??= []).Add(exception); }
             }
+            var persistentBatchResults = new List<WindowsAclBatchResult>();
             for (var index = _persistentBatchesUsed.Count - 1; index >= 0; index--)
             {
                 var record = _persistentBatchesUsed[index];
@@ -264,9 +257,9 @@ internal sealed class WindowsAclLease : IDisposable
                     continue;
                 PersistentBatchGrants.Remove(record.Key);
                 PersistentBatches.Remove(record);
-                try { WindowsAclBatchPlanner.Restore(record.Result); }
-                catch (Exception exception) { (failures ??= []).Add(exception); }
+                persistentBatchResults.Add(record.Result);
             }
+            RestoreBatchResults(persistentBatchResults, ref failures);
             _persistentBatchesUsed.Clear();
             _persistentUsed.Clear();
             if (removeFailures is not null)
@@ -287,17 +280,28 @@ internal sealed class WindowsAclLease : IDisposable
                 try { PersistentEntries[index].Entry.RemoveUnderLock(PersistentEntries[index].Entry.GrantedSid); }
                 catch (Exception exception) { (failures ??= []).Add(exception); }
             }
-            for (var index = PersistentBatches.Count - 1; index >= 0; index--)
-            {
-                try { WindowsAclBatchPlanner.Restore(PersistentBatches[index].Result); }
-                catch (Exception exception) { (failures ??= []).Add(exception); }
-            }
+            RestoreBatchResults(PersistentBatches.AsEnumerable().Reverse().Select(record => record.Result), ref failures);
             PersistentEntries.Clear();
             PersistentGrants.Clear();
             PersistentBatches.Clear();
             PersistentBatchGrants.Clear();
             if (failures is not null)
                 throw new AggregateException("Removing the persistent AppContainer filesystem grants failed.", failures);
+        }
+    }
+
+    private static void RestoreBatchResults(IEnumerable<WindowsAclBatchResult> results, ref List<Exception>? failures)
+    {
+        var batches = results.ToArray();
+        if (batches.Length == 0)
+            return;
+        try
+        {
+            WindowsAclBatchPlanner.RestoreMany(batches);
+        }
+        catch (Exception exception)
+        {
+            (failures ??= []).Add(exception);
         }
     }
 

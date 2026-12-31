@@ -100,6 +100,7 @@ internal sealed class ProjFsViewManifest
             FileStream? viewLock = null;
             try
             {
+                DeleteRetiredViews(directory);
                 try
                 {
                     viewLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
@@ -136,6 +137,41 @@ internal sealed class ProjFsViewManifest
                 viewLock?.Dispose();
             }
         }
+    }
+
+    internal static void DeleteRetiredViews(string keyDirectory)
+    {
+        if (!Directory.Exists(keyDirectory))
+            return;
+        foreach (var retired in Directory.EnumerateDirectories(keyDirectory, "retired-*"))
+        {
+            var manifestPath = retired + ".bin";
+            ProjFsViewManifest? manifest = File.Exists(manifestPath)
+                ? TryLoad(manifestPath, null, 0, 0)
+                : null;
+            try
+            {
+                DeleteView(retired, manifest?.Entries);
+                try { File.Delete(manifestPath); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                Trace.WriteLine($"ProjFS retired view cleanup failed: {error.Message}");
+            }
+        }
+    }
+
+    internal static void RetireView(string viewRoot, string manifestPath)
+    {
+        var keyDirectory = Path.GetDirectoryName(Path.GetFullPath(viewRoot))!;
+        var retired = Path.Combine(keyDirectory, "retired-" + Guid.NewGuid().ToString("N"));
+        Directory.Move(viewRoot, retired);
+        var retiredManifest = retired + ".bin";
+        if (File.Exists(manifestPath))
+            File.Move(manifestPath, retiredManifest, overwrite: true);
     }
 
     internal static ProjFsViewManifest? TryLoad(string manifestPath, string? realRoot, ulong volumeSerial, ulong fileId)
@@ -240,38 +276,27 @@ internal sealed class ProjFsViewManifest
         if (!TryReadRealBasicInfo(realRoot, out var rootIsDirectory, out var rootBasic) || !rootIsDirectory
             || !Matches(manifest.RootInfo, rootIsDirectory, rootBasic))
             return false;
+        if (!manifest.HasJournalCursor)
+            return false;
         try
         {
             var mountPoint = Path.GetPathRoot(realRoot)!;
-            if (manifest.HasJournalCursor && RefsUsnJournal.TryQuery(mountPoint) is { } cursor
-                && cursor.JournalId == manifest.JournalId
-                && manifest.NextUsn >= cursor.LowestValidUsn
-                && manifest.NextUsn <= cursor.NextUsn)
-            {
-                if (manifest.NextUsn == cursor.NextUsn)
-                    return true;
-                var changes = RefsUsnJournal.ReadChanges(mountPoint,
-                    new RefsUsnJournal.Cursor(manifest.JournalId, manifest.NextUsn, cursor.LowestValidUsn),
-                    cursor.NextUsn);
-                if (changes is not null)
-                    return changes.Count == 0;
-            }
+            if (RefsUsnJournal.TryQuery(mountPoint) is not { } cursor
+                || cursor.JournalId != manifest.JournalId
+                || manifest.NextUsn < cursor.LowestValidUsn
+                || manifest.NextUsn > cursor.NextUsn)
+                return false;
+            if (manifest.NextUsn == cursor.NextUsn)
+                return true;
+            var changes = RefsUsnJournal.ReadChanges(mountPoint,
+                new RefsUsnJournal.Cursor(manifest.JournalId, manifest.NextUsn, cursor.LowestValidUsn),
+                cursor.NextUsn);
+            return changes is not null && changes.Count == 0;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
+            return false;
         }
-        var valid = true;
-        Parallel.ForEach(manifest.Entries, entry =>
-        {
-            if (!Volatile.Read(ref valid))
-                return;
-            var path = entry.Key == "." ? realRoot : Path.Combine(realRoot, entry.Key);
-            if (!TryReadRealBasicInfo(path, out var isDirectory, out var basic)
-                || isDirectory != entry.Value.IsDirectory
-                || !Matches(entry.Value.Basic, isDirectory, basic))
-                Volatile.Write(ref valid, false);
-        });
-        return valid;
     }
 
     private static bool TryReadRealBasicInfo(string path, out bool isDirectory, out WindowsProjFsNative.FileBasicInfo basic)

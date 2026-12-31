@@ -171,24 +171,93 @@ internal static class WindowsAclBatchPlanner
     }
 
     public static void Restore(WindowsAclBatchResult result)
+        => RestoreCoreAsync(result, CancellationToken.None, Environment.ProcessorCount).GetAwaiter().GetResult();
+
+    internal static void RestoreMany(IReadOnlyList<WindowsAclBatchResult> results)
+        => RestoreManyAsync(results, CancellationToken.None).GetAwaiter().GetResult();
+
+    internal static async Task RestoreManyAsync(IReadOnlyList<WindowsAclBatchResult> results,
+        CancellationToken cancellationToken = default)
+    {
+        if (results.Count == 0)
+            return;
+        var groups = PartitionOverlapping(results);
+        var degree = Math.Max(1, Environment.ProcessorCount / Math.Max(1, groups.Count));
+        var failures = new ConcurrentBag<Exception>();
+        await Parallel.ForEachAsync(groups, new ParallelOptions
+        {
+            CancellationToken = cancellationToken,
+            MaxDegreeOfParallelism = Math.Max(1, Math.Min(groups.Count, Environment.ProcessorCount)),
+        }, async (group, token) =>
+        {
+            foreach (var result in group)
+            {
+                try
+                {
+                    await RestoreCoreAsync(result, token, degree).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception error)
+                {
+                    failures.Add(error);
+                }
+            }
+        }).ConfigureAwait(false);
+        if (!failures.IsEmpty)
+            throw new AggregateException("Restoring AppContainer batch grants failed.", failures);
+    }
+
+    private static List<List<WindowsAclBatchResult>> PartitionOverlapping(IReadOnlyList<WindowsAclBatchResult> results)
+    {
+        var groups = new List<List<WindowsAclBatchResult>>();
+        foreach (var result in results)
+        {
+            var group = groups.FirstOrDefault(existing => existing.Any(other =>
+                SandboxPolicy.Contains(other.RootPath, result.RootPath)
+                || SandboxPolicy.Contains(result.RootPath, other.RootPath)));
+            if (group is null)
+                groups.Add([result]);
+            else
+                group.Add(result);
+        }
+        return groups;
+    }
+
+    private static async Task RestoreCoreAsync(WindowsAclBatchResult result, CancellationToken cancellationToken,
+        int maxDegree)
     {
         if (!Directory.Exists(result.RootPath) && !File.Exists(result.RootPath))
             return;
-        RestoreChanges(result.RootPath, result.Changes, result.IsRefs);
+        await RestoreChangesAsync(result.RootPath, result.Changes, result.IsRefs, maxDegree, cancellationToken)
+            .ConfigureAwait(false);
         if (!result.LabelModified)
             return;
+        cancellationToken.ThrowIfCancellationRequested();
         using var hint = OpenVolumeHint(result.RootPath);
         using var handle = OpenById(hint, result.RootFileId, true, result.IsRefs);
         RestoreLowLabel(handle, result.OldRootLabel);
     }
 
     private static void RestoreChanges(string rootPath, IReadOnlyList<WindowsAclBatchChange> changes, bool isRefs)
+        => RestoreChangesAsync(rootPath, changes, isRefs, Environment.ProcessorCount, CancellationToken.None)
+            .GetAwaiter().GetResult();
+
+    private static async Task RestoreChangesAsync(string rootPath, IReadOnlyList<WindowsAclBatchChange> changes,
+        bool isRefs, int maxDegree, CancellationToken cancellationToken)
     {
         if (!Directory.Exists(rootPath) && !File.Exists(rootPath))
             return;
         using var hint = OpenVolumeHint(rootPath);
-        foreach (var change in changes)
+        await Parallel.ForEachAsync(changes, new ParallelOptions
         {
+            CancellationToken = cancellationToken,
+            MaxDegreeOfParallelism = maxDegree,
+        }, (change, token) =>
+        {
+            token.ThrowIfCancellationRequested();
             try
             {
                 using var handle = OpenById(hint, change.FileId, change.IsDirectory, isRefs);
@@ -202,34 +271,43 @@ internal static class WindowsAclBatchPlanner
             {
                 // objects deleted during the sandbox lifetime no longer need restoration
             }
-        }
+            return ValueTask.CompletedTask;
+        }).ConfigureAwait(false);
     }
 
     public static int RepairFromUsn(string rootPath, SecurityIdentifier sid, int accessMask,
+        WindowsAclUsnCursor cursor, CancellationToken cancellationToken)
+        => RepairFromUsnAsync(rootPath, sid, accessMask, cursor, cancellationToken).GetAwaiter().GetResult();
+
+    private static async Task<int> RepairFromUsnAsync(string rootPath, SecurityIdentifier sid, int accessMask,
         WindowsAclUsnCursor cursor, CancellationToken cancellationToken)
     {
         rootPath = Path.GetFullPath(rootPath);
         var changes = WindowsAclUsnJournal.Read(rootPath, cursor);
         var repaired = 0;
         using var hint = OpenVolumeHint(rootPath);
-        foreach (var change in changes)
+        await Parallel.ForEachAsync(changes, new ParallelOptions
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            CancellationToken = cancellationToken,
+            MaxDegreeOfParallelism = Environment.ProcessorCount,
+        }, (change, token) =>
+        {
+            token.ThrowIfCancellationRequested();
             var reason = change.Reason & ~0x80000000u;
             if (reason == 0 || (reason & ~0x00000800u) == 0)
-                continue;
+                return ValueTask.CompletedTask;
             var record = unchecked((ulong)change.FileReferenceNumber);
             if (record == 0)
-                continue;
+                return ValueTask.CompletedTask;
             try
             {
                 var isDirectory = (change.FileAttributes & 0x10u) != 0;
                 using var handle = OpenById(hint, FileIdentity.FromNtfs(record), isDirectory, isRefs: false);
                 var path = FinalPath(handle);
                 if (path is null || !SandboxPolicy.Contains(rootPath, path))
-                    continue;
+                    return ValueTask.CompletedTask;
                 ApplyToHandle(handle, isDirectory, sid, accessMask, out _, out _);
-                repaired++;
+                Interlocked.Increment(ref repaired);
             }
             catch (Win32Exception)
             {
@@ -239,7 +317,8 @@ internal static class WindowsAclBatchPlanner
             {
                 // deleted between the journal read and the open
             }
-        }
+            return ValueTask.CompletedTask;
+        }).ConfigureAwait(false);
         return repaired;
     }
 
