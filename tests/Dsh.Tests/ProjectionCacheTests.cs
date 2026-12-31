@@ -320,6 +320,7 @@ public sealed class ProjectionCacheTests
         var first = await environment.OpenChatAsync(id, cache);
         Assert.Null(first.CachedProjection);
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         var expected = Dump(fresh);
         Assert.NotEmpty(fresh.Messages);
         await fresh.SaveProjectionAsync();
@@ -329,6 +330,7 @@ public sealed class ProjectionCacheTests
         // 命中缓存意味着整段历史没有取回来: 增量正好是空的。
         Assert.Empty(second.Events);
         await using var restored = new MainViewModel(environment.App, second);
+        await restored.ProjectionCompleted;
         Assert.Equal(expected, Dump(restored));
     });
 
@@ -344,6 +346,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         await fresh.SaveProjectionAsync();
         first.Dispose();
 
@@ -361,10 +364,12 @@ public sealed class ProjectionCacheTests
         Assert.NotEmpty(second.Events);
         Assert.All(second.Events, sessionEvent => Assert.True(sessionEvent.Seq >= second.CachedProjection.NextSeq));
         var delta = new MainViewModel(environment.App, second);
+        await delta.ProjectionCompleted;
 
         var whole = await environment.OpenChatAsync(id);
         Assert.Null(whole.CachedProjection);
         await using var reference = new MainViewModel(environment.App, whole);
+        await reference.ProjectionCompleted;
         Assert.Equal(Dump(reference), Dump(delta));
     });
 
@@ -379,7 +384,9 @@ public sealed class ProjectionCacheTests
         var id = environment.Agent.Id;
 
         var first = await environment.OpenChatAsync(id, cache);
-        await new MainViewModel(environment.App, first).SaveProjectionAsync();
+        var saveFirst = new MainViewModel(environment.App, first);
+        await saveFirst.ProjectionCompleted;
+        await saveFirst.SaveProjectionAsync();
         first.Dispose();
 
         var second = await environment.OpenChatAsync(id, cache);
@@ -425,6 +432,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         await fresh.SaveProjectionAsync();
         first.Dispose();
 
@@ -434,6 +442,7 @@ public sealed class ProjectionCacheTests
         var second = await environment.OpenChatAsync(id, cache);
         Assert.Null(second.CachedProjection);
         await using var replayed = new MainViewModel(environment.App, second);
+        await replayed.ProjectionCompleted;
         Assert.DoesNotContain(replayed.Messages, message => message.Text.Contains("看完了", StringComparison.Ordinal));
     });
 
@@ -463,6 +472,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         var expected = Dump(fresh);
         await fresh.SaveProjectionAsync();
         first.Dispose();
@@ -477,6 +487,7 @@ public sealed class ProjectionCacheTests
         var second = await environment.OpenChatAsync(id, cache);
         Assert.Null(second.CachedProjection);
         await using var replayed = new MainViewModel(environment.App, second);
+        await replayed.ProjectionCompleted;
         Assert.Equal(expected, Dump(replayed));
     });
 
@@ -491,6 +502,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var viewModel = new MainViewModel(environment.App, first);
+        await viewModel.ProjectionCompleted;
         {
             var assistant = viewModel.Messages.First(message => message.Kind == MessageKind.Assistant && message.Text.Length > 0);
             assistant.Feedback = MessageFeedback.Disliked;
@@ -505,6 +517,7 @@ public sealed class ProjectionCacheTests
         var second = await environment.OpenChatAsync(id, cache);
         Assert.NotNull(second.CachedProjection);
         await using var restored = new MainViewModel(environment.App, second);
+        await restored.ProjectionCompleted;
         var restoredAssistant = restored.Messages.First(message => message.Kind == MessageKind.Assistant && message.Text.Length > 0);
         Assert.Equal(MessageFeedback.Disliked, restoredAssistant.Feedback);
         var restoredTool = restored.Messages.First(message => message.Kind == MessageKind.Tool);
@@ -651,6 +664,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var busy = new MainViewModel(environment.App, first);
+        await busy.ProjectionCompleted;
         Assert.True(busy.IsBusy, "precondition: 打开之后界面应当处于忙碌态");
         var expected = Dump(busy);
         await busy.SaveProjectionAsync();
@@ -662,6 +676,7 @@ public sealed class ProjectionCacheTests
         var second = await environment.OpenChatAsync(id, cache);
         Assert.NotNull(second.CachedProjection);
         await using var restored = new MainViewModel(environment.App, second);
+        await restored.ProjectionCompleted;
         Assert.Equal(expected, Dump(restored));
     });
 
@@ -870,6 +885,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         Assert.Equal(DiffTranscriptLines, Assert.Single(fresh.Messages, message => message.HasDiff).Diff!.Lines.Count);
         await fresh.SaveProjectionAsync();
         first.Dispose();
@@ -885,6 +901,7 @@ public sealed class ProjectionCacheTests
         var second = await environment.OpenChatAsync(id, cache);
         Assert.NotNull(second.CachedProjection);
         await using var restored = new MainViewModel(environment.App, second);
+        await restored.ProjectionCompleted;
         var tool = restored.Messages.First(message => message.HasDiff);
         var preview = Assert.IsType<DiffCard>(tool.Diff);
         Assert.Equal(DiffTranscriptLines, preview.TotalLines);

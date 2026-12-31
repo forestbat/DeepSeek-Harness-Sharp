@@ -295,6 +295,7 @@ public sealed class RealSessionValidationTests
         }
         await using (var viewModel = new MainViewModel(gui.App, chat))
         {
+            await viewModel.ProjectionCompleted;
             Assert.NotEmpty(viewModel.Messages);
             Assert.DoesNotContain("不完整", viewModel.StatusText ?? "", StringComparison.Ordinal);
             Assert.All(seqs, seq => Assert.InRange(seq, 0L, total - 1));
