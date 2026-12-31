@@ -3,23 +3,23 @@
                     xmlns:sys="using:System">
 
   <!--
-    视觉语言「深海极光」: 深色为带蓝紫色偏的墨色基底, 强调色为蓝→紫→青的极光渐变;
-    浅色为带蓝灰色偏的雾白基底, 同一渐变压暗以保证对比度。
+    默认配色「深海珊瑚」: 深色为深蓝绿基底 + 珊瑚橙强调, 浅色为暖白基底 + 压暗珊瑚。
+    其余配色套装(深海极光/石墨蓝/松林绿)由 ThemeService 按同一组语义键覆盖, 见 Services/ThemeService.cs。
     表面层级靠明度与描边拉开, 而不是纯黑/纯白硬切。
   -->
   <ResourceDictionary.ThemeDictionaries>
     <ResourceDictionary x:Key="Dark">
-      <SolidColorBrush x:Key="Brush.Bg.Window" Color="#141414" />
+      <SolidColorBrush x:Key="Brush.Bg.Window" Color="#0A1622" />
       <SolidColorBrush x:Key="Brush.Bg.Sidebar" Color="#E610202F" />
-      <SolidColorBrush x:Key="Brush.Bg.Chat" Color="#141414" />
+      <SolidColorBrush x:Key="Brush.Bg.Chat" Color="#0A1622" />
       <SolidColorBrush x:Key="Brush.Bg.Card" Color="#F016293C" />
       <SolidColorBrush x:Key="Brush.Bg.Inset" Color="#0D1C2A" />
-      <SolidColorBrush x:Key="Brush.Bg.Hover" Color="#1F2745" />
-      <SolidColorBrush x:Key="Brush.Bg.Selected" Color="#28325C" />
+      <SolidColorBrush x:Key="Brush.Bg.Hover" Color="#1B3049" />
+      <SolidColorBrush x:Key="Brush.Bg.Selected" Color="#243A56" />
       <SolidColorBrush x:Key="Brush.Border.Subtle" Color="#23405A" />
       <SolidColorBrush x:Key="Brush.Text.Primary" Color="#E8F1F5" />
-      <SolidColorBrush x:Key="Brush.Text.Secondary" Color="#A6AED6" />
-      <SolidColorBrush x:Key="Brush.Text.Tertiary" Color="#6E78A6" />
+      <SolidColorBrush x:Key="Brush.Text.Secondary" Color="#A9BCCB" />
+      <SolidColorBrush x:Key="Brush.Text.Tertiary" Color="#71879A" />
       <SolidColorBrush x:Key="Brush.Text.OnAccent" Color="#FFFFFF" />
       <SolidColorBrush x:Key="Brush.Accent" Color="#FF7A59" />
       <SolidColorBrush x:Key="Brush.Accent.Hover" Color="#FF9273" />
@@ -54,33 +54,33 @@
       </RadialGradientBrush>
     </ResourceDictionary>
     <ResourceDictionary x:Key="Light">
-      <SolidColorBrush x:Key="Brush.Bg.Window" Color="#F4F6FD" />
-      <SolidColorBrush x:Key="Brush.Bg.Sidebar" Color="#EAEEFA" />
-      <SolidColorBrush x:Key="Brush.Bg.Chat" Color="#F4F6FD" />
+      <SolidColorBrush x:Key="Brush.Bg.Window" Color="#FAF3EF" />
+      <SolidColorBrush x:Key="Brush.Bg.Sidebar" Color="#F3E7DF" />
+      <SolidColorBrush x:Key="Brush.Bg.Chat" Color="#FAF3EF" />
       <SolidColorBrush x:Key="Brush.Bg.Card" Color="#FFFFFF" />
-      <SolidColorBrush x:Key="Brush.Bg.Inset" Color="#E6EBF9" />
-      <SolidColorBrush x:Key="Brush.Bg.Hover" Color="#DFE6F7" />
-      <SolidColorBrush x:Key="Brush.Bg.Selected" Color="#D2DCF6" />
-      <SolidColorBrush x:Key="Brush.Border.Subtle" Color="#D8DFF2" />
-      <SolidColorBrush x:Key="Brush.Text.Primary" Color="#161C36" />
-      <SolidColorBrush x:Key="Brush.Text.Secondary" Color="#4E587F" />
-      <SolidColorBrush x:Key="Brush.Text.Tertiary" Color="#5E6A94" />
+      <SolidColorBrush x:Key="Brush.Bg.Inset" Color="#F6E9E1" />
+      <SolidColorBrush x:Key="Brush.Bg.Hover" Color="#F1DFD3" />
+      <SolidColorBrush x:Key="Brush.Bg.Selected" Color="#F5D5C6" />
+      <SolidColorBrush x:Key="Brush.Border.Subtle" Color="#EAD5C8" />
+      <SolidColorBrush x:Key="Brush.Text.Primary" Color="#2B1B14" />
+      <SolidColorBrush x:Key="Brush.Text.Secondary" Color="#6B4A3A" />
+      <SolidColorBrush x:Key="Brush.Text.Tertiary" Color="#97755F" />
       <SolidColorBrush x:Key="Brush.Text.OnAccent" Color="#FFFFFF" />
-      <SolidColorBrush x:Key="Brush.Accent" Color="#3F5AEB" />
-      <SolidColorBrush x:Key="Brush.Accent.Hover" Color="#2F49D6" />
-      <SolidColorBrush x:Key="Brush.Accent.Soft" Color="#DCE4FF" />
+      <SolidColorBrush x:Key="Brush.Accent" Color="#D94F30" />
+      <SolidColorBrush x:Key="Brush.Accent.Hover" Color="#C24327" />
+      <SolidColorBrush x:Key="Brush.Accent.Soft" Color="#FBE3D8" />
       <SolidColorBrush x:Key="Brush.Status.Success" Color="#0E9F6E" />
       <SolidColorBrush x:Key="Brush.Status.Warning" Color="#B7791F" />
       <SolidColorBrush x:Key="Brush.Status.Error" Color="#E02424" />
       <LinearGradientBrush x:Key="Brush.Accent.Gradient" StartPoint="0%,0%" EndPoint="100%,100%">
-        <GradientStop Offset="0" Color="#3F5AEB" />
-        <GradientStop Offset="0.55" Color="#7C3AED" />
-        <GradientStop Offset="1" Color="#0891B2" />
+        <GradientStop Offset="0" Color="#D94F30" />
+        <GradientStop Offset="0.55" Color="#F0704A" />
+        <GradientStop Offset="1" Color="#F59B78" />
       </LinearGradientBrush>
       <LinearGradientBrush x:Key="Brush.Bg.Aurora" StartPoint="0%,0%" EndPoint="100%,100%">
-        <GradientStop Offset="0" Color="#E2E9FC" />
-        <GradientStop Offset="0.45" Color="#F4F6FD" />
-        <GradientStop Offset="1" Color="#E2F2FA" />
+        <GradientStop Offset="0" Color="#F9E8DD" />
+        <GradientStop Offset="0.45" Color="#FAF3EF" />
+        <GradientStop Offset="1" Color="#F3E4D8" />
       </LinearGradientBrush>
       <RadialGradientBrush x:Key="Brush.Glow.Violet" Center="50%,50%" RadiusX="50%" RadiusY="50%">
         <GradientStop Offset="0" Color="#448B5CF6" />

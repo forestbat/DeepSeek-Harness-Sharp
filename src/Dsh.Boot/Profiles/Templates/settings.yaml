@@ -870,6 +870,8 @@ plugins:
 # @deepseek-ai/dsh-gui:
 #   主题: dark 深色, light 浅色, system 跟随系统
 #   theme: "dark"
+#   主题配色: coral 深海珊瑚, aurora 深海极光, graphite 石墨蓝, forest 松林绿; 与深浅主题正交组合
+#   themePalette: "coral"
 #   界面语言标签, 例如 zh-CN
 #   language: "zh-CN"
 #   窗口背景材质: none 纯色, acrylic 毛玻璃, mica 云母; 平台不支持时自动回退纯色
@@ -902,6 +904,8 @@ plugins:
 #   sidebarNavigationCollapsed:
 #   侧边栏宽度(像素), 取值 200..480
 #   sidebarWidth: 308
+#   输入区最小高度(像素), 取值 40..320; 内容更长时输入区仍会自动增高
+#   composerHeight: 56
 #   GPU 渲染设置, 重启生效
 #   gpu:
 #     是否启用 GPU 渲染; 关闭则用软件渲染

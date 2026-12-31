@@ -44,8 +44,47 @@ public sealed partial class MainWindow : Window
 
     private string? _wallpaperPath;
 
+    private double _sidebarDragStartX;
+    private double _sidebarDragStartWidth;
+    private bool _sidebarDragging;
+
     /** XAML 编译器要求存在无参构造, 实际启动路径走下面的带参构造。 */
-    public MainWindow() => InitializeComponent();
+    public MainWindow()
+    {
+        InitializeComponent();
+        SidebarResizeHandle.PointerPressed += OnSidebarResizePressed;
+        SidebarResizeHandle.PointerMoved += OnSidebarResizeMoved;
+        SidebarResizeHandle.PointerReleased += OnSidebarResizeReleased;
+    }
+
+    private void OnSidebarResizePressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ViewModel is null || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+            return;
+        _sidebarDragging = true;
+        _sidebarDragStartX = e.GetPosition(this).X;
+        _sidebarDragStartWidth = ViewModel.SidebarWidth;
+        e.Pointer.Capture(SidebarResizeHandle);
+        e.Handled = true;
+    }
+
+    private void OnSidebarResizeMoved(object? sender, PointerEventArgs e)
+    {
+        if (!_sidebarDragging || ViewModel is null)
+            return;
+        ViewModel.ResizeSidebar(_sidebarDragStartWidth + e.GetPosition(this).X - _sidebarDragStartX, persist: false);
+        e.Handled = true;
+    }
+
+    private void OnSidebarResizeReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (!_sidebarDragging || ViewModel is null)
+            return;
+        _sidebarDragging = false;
+        ViewModel.ResizeSidebar(ViewModel.SidebarWidth, persist: true);
+        e.Pointer.Capture(null);
+        e.Handled = true;
+    }
 
     public MainWindow(HarnessApp app, HostChatSession chat) : this()
     {
@@ -69,7 +108,7 @@ public sealed partial class MainWindow : Window
         Dispatcher.UIThread.UnhandledException += OnDispatcherUnhandledException;
         SetUpTitleBar();
         // 主题变体变化(含 system 跟随 OS)后背景画刷快照需重取, 否则深浅错位。
-        ActualThemeVariantChanged += (_, _) => ApplyBackdrop();
+        ActualThemeVariantChanged += (_, _) => ApplyAppearance();
         ApplyBackdrop();
         SetUpTray();
     }

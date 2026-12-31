@@ -83,6 +83,24 @@ public sealed class GuiSettingsTests : IDisposable
     }
 
     [Fact]
+    public void ThemePaletteAndComposerHeight_RoundtripAndClamp()
+    {
+        var settings = new GuiSettings(new HarnessHome(_home));
+        Assert.Equal(GuiSettings.PaletteCoral, settings.Load().ThemePalette);
+
+        settings.Save(settings.Load() with { ThemePalette = GuiSettings.PaletteForest, ComposerHeight = 999, SidebarWidth = 360 });
+        var reloaded = settings.Load();
+        Assert.Equal(GuiSettings.PaletteForest, reloaded.ThemePalette);
+        Assert.Equal(320, reloaded.ComposerHeight);
+        Assert.Equal(360, reloaded.SidebarWidth);
+
+        settings.Save(settings.Load() with { ThemePalette = "bogus", ComposerHeight = 1 });
+        reloaded = settings.Load();
+        Assert.Equal(GuiSettings.PaletteCoral, reloaded.ThemePalette);
+        Assert.Equal(40, reloaded.ComposerHeight);
+    }
+
+    [Fact]
     public void RecentSessionCount_IsClampedAndUnknownLayoutFallsBackToCards()
     {
         var settings = new GuiSettings(new HarnessHome(_home));

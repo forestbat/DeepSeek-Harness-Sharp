@@ -50,9 +50,9 @@
       </Button>
     </Grid>
 
-    <Grid Grid.Row="1" ColumnDefinitions="Auto,*">
-      <!-- 图标导航轨: 76px 玻璃轨, 会话列表改为浮动抽屉(见下方覆盖层)。 -->
-      <Border Grid.Column="0" Width="76" Margin="14,6,0,14" CornerRadius="24"
+    <Grid Grid.Row="1" ColumnDefinitions="Auto,Auto,Auto,*">
+      <!-- 图标导航轨: 76px 玻璃轨; 会话侧栏在流内常驻(不覆盖内容), 宽度可拖拽。 -->
+      <Border Grid.Column="0" Width="76" Margin="14,6,14,14" CornerRadius="24"
               Background="{DynamicResource Brush.Bg.Sidebar}"
               BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1"
               BoxShadow="0 16 44 0 #33000000">
@@ -69,7 +69,13 @@
             <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Chat}" />
           </Button>
           <Button Classes="Icon" Width="46" Height="46" Command="{Binding ShowDashboardCommand}" ToolTip.Tip="工作台">
-            <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Dashboard}" />
+            <Panel>
+              <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Dashboard}" />
+              <Border Classes="AttentionBadge" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-6,-10,0"
+                      IsVisible="{Binding Workspace.Dashboard.HasAttention}">
+                <TextBlock Text="{Binding Workspace.Dashboard.AttentionCount}" />
+              </Border>
+            </Panel>
           </Button>
           <Button Classes="Icon" Width="46" Height="46" Command="{Binding ShowMarketCommand}" ToolTip.Tip="插件市场">
             <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Plugin}" />
@@ -80,8 +86,24 @@
         </StackPanel>
       </Border>
 
+      <!-- 会话侧栏: 流内常驻, 保留全部会话操作(停止/恢复/标记未读/重命名)与工作区信息; 右缘可拖拽调宽。 -->
+      <Border Grid.Column="1" Margin="0,6,0,14" CornerRadius="24" ClipToBounds="True"
+              Background="{DynamicResource Brush.Bg.Sidebar}"
+              BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1"
+              BoxShadow="0 16 44 0 #33000000"
+              IsVisible="{Binding IsSidebarVisible}">
+        <views:SidebarView Width="{Binding SidebarWidth}" />
+      </Border>
+      <Border Grid.Column="2" Name="SidebarResizeHandle" Width="10" Margin="2,6,2,14"
+              Background="Transparent" Cursor="SizeWestEast"
+              IsVisible="{Binding IsSidebarVisible}"
+              ToolTip.Tip="拖拽调整侧边栏宽度">
+        <Border Width="3" CornerRadius="2" HorizontalAlignment="Center"
+                Background="{DynamicResource Brush.Border.Subtle}" />
+      </Border>
+
       <!-- 主内容浮动玻璃面板: 与侧栏同为悬浮卡片, 极光背景在四周透出。 -->
-      <Border Grid.Column="1" Margin="14,6,14,14" CornerRadius="26" ClipToBounds="True"
+      <Border Grid.Column="3" Margin="0,6,14,14" CornerRadius="26" ClipToBounds="True"
               Background="{DynamicResource Brush.Bg.Card}"
               BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1"
               BoxShadow="0 20 54 0 #40000000">
@@ -188,16 +210,6 @@
       </Grid>
       </Border>
     </Grid>
-
-    <!-- 会话抽屉: 浮动覆盖在内容之上, 由导航轨开关。 -->
-    <Border Grid.Row="1" Margin="104,6,0,14" CornerRadius="24" ClipToBounds="True"
-            HorizontalAlignment="Left" ZIndex="20"
-            Background="{DynamicResource Brush.Bg.Sidebar}"
-            BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1"
-            BoxShadow="0 24 64 0 #55000000"
-            IsVisible="{Binding IsSidebarVisible}">
-      <views:SidebarView Width="{DynamicResource Layout.SidebarWidth}" />
-    </Border>
 
     <views:CommandPaletteView Grid.Row="0" Grid.RowSpan="2" Name="Palette" DataContext="{Binding Workspace.Palette}"
                               IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).Workspace.Palette.IsOpen}" ZIndex="30" />

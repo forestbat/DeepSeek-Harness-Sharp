@@ -186,6 +186,9 @@ public sealed partial class SettingsViewModel : ObservableObject
     private string _theme = GuiSettings.ThemeDark;
 
     [ObservableProperty]
+    private string _themePalette = GuiSettings.PaletteCoral;
+
+    [ObservableProperty]
     private string _backdrop = GuiSettings.BackdropNone;
 
     [ObservableProperty]
@@ -358,6 +361,7 @@ public sealed partial class SettingsViewModel : ObservableObject
     public void Reload()
     {        var snapshot = _gui.Load();
         Theme = snapshot.Theme;
+        ThemePalette = snapshot.ThemePalette;
         Backdrop = snapshot.Backdrop;
         WallpaperPath = snapshot.WallpaperPath ?? "";
         WallpaperOpacity = snapshot.WallpaperOpacity;
@@ -434,6 +438,14 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     public bool IsSystemTheme => Theme == GuiSettings.ThemeSystem;
 
+    public bool IsCoralPalette => ThemePalette == GuiSettings.PaletteCoral;
+
+    public bool IsAuroraPalette => ThemePalette == GuiSettings.PaletteAurora;
+
+    public bool IsGraphitePalette => ThemePalette == GuiSettings.PaletteGraphite;
+
+    public bool IsForestPalette => ThemePalette == GuiSettings.PaletteForest;
+
     public bool IsBackdropNone => Backdrop == GuiSettings.BackdropNone;
 
     public bool IsBackdropAcrylic => Backdrop == GuiSettings.BackdropAcrylic;
@@ -453,6 +465,21 @@ public sealed partial class SettingsViewModel : ObservableObject
     });
 
     [RelayCommand]
+    private void SelectThemePalette(string palette)
+    {
+        ThemePalette = palette switch
+        {
+            GuiSettings.PaletteAurora => GuiSettings.PaletteAurora,
+            GuiSettings.PaletteGraphite => GuiSettings.PaletteGraphite,
+            GuiSettings.PaletteForest => GuiSettings.PaletteForest,
+            _ => GuiSettings.PaletteCoral,
+        };
+        _gui.Save(_gui.Load() with { ThemePalette = ThemePalette });
+        RefreshThemeFlags();
+        Applied?.Invoke();
+    }
+
+    [RelayCommand]
     private void SelectWorkspaceView(string view)
         => ApplyWorkspaceView(view == GuiSettings.ViewFilesystem ? GuiSettings.ViewFilesystem : GuiSettings.ViewSolution);
 
@@ -461,6 +488,10 @@ public sealed partial class SettingsViewModel : ObservableObject
         OnPropertyChanged(nameof(IsDarkTheme));
         OnPropertyChanged(nameof(IsLightTheme));
         OnPropertyChanged(nameof(IsSystemTheme));
+        OnPropertyChanged(nameof(IsCoralPalette));
+        OnPropertyChanged(nameof(IsAuroraPalette));
+        OnPropertyChanged(nameof(IsGraphitePalette));
+        OnPropertyChanged(nameof(IsForestPalette));
         OnPropertyChanged(nameof(IsBackdropNone));
         OnPropertyChanged(nameof(IsBackdropAcrylic));
         OnPropertyChanged(nameof(IsBackdropMica));

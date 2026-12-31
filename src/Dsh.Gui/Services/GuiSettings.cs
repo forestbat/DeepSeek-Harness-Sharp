@@ -14,6 +14,10 @@ public sealed class GuiSettings(HarnessHome home)
     public const string ThemeDark = "dark";
     public const string ThemeLight = "light";
     public const string ThemeSystem = "system";
+    public const string PaletteCoral = "coral";
+    public const string PaletteAurora = "aurora";
+    public const string PaletteGraphite = "graphite";
+    public const string PaletteForest = "forest";
     public const string CloseTray = "tray";
     public const string CloseQuit = "quit";
     public const string CloseAsk = "ask";
@@ -63,6 +67,9 @@ public sealed record GuiSettingsSnapshot
 {
     /** 主题: dark 深色, light 浅色, system 跟随系统 */
     public string Theme { get; init; } = "dark";
+
+    /** 主题配色: coral 深海珊瑚, aurora 深海极光, graphite 石墨蓝, forest 松林绿; 与深浅主题正交组合 */
+    public string ThemePalette { get; init; } = "coral";
 
     /** 界面语言标签, 例如 zh-CN */
     public string Language { get; init; } = "zh-CN";
@@ -114,6 +121,9 @@ public sealed record GuiSettingsSnapshot
     /** 侧边栏宽度(像素), 取值 200..480 */
     public double SidebarWidth { get; init; } = 308;
 
+    /** 输入区最小高度(像素), 取值 40..320; 内容更长时输入区仍会自动增高 */
+    public double ComposerHeight { get; init; } = 56;
+
     /** GPU 渲染设置, 重启生效 */
     public GuiGpuSettings Gpu { get; init; } = new();
 
@@ -145,6 +155,13 @@ public sealed record GuiSettingsSnapshot
         return new GuiSettingsSnapshot
         {
             Theme = Text(parameters, "theme") ?? GuiSettings.ThemeDark,
+            ThemePalette = Text(parameters, "themePalette") switch
+            {
+                GuiSettings.PaletteAurora => GuiSettings.PaletteAurora,
+                GuiSettings.PaletteGraphite => GuiSettings.PaletteGraphite,
+                GuiSettings.PaletteForest => GuiSettings.PaletteForest,
+                _ => GuiSettings.PaletteCoral,
+            },
             Language = Text(parameters, "language") ?? "zh-CN",
             Backdrop = Text(parameters, "backdrop") switch
             {
@@ -166,6 +183,7 @@ public sealed record GuiSettingsSnapshot
             SidebarVisible = Flag(parameters, "sidebarVisible") ?? true,
             SidebarNavigationCollapsed = Flag(parameters, "sidebarNavigationCollapsed") ?? false,
             SidebarWidth = Clamp(Number(parameters, "sidebarWidth") ?? 308, 200, 480),
+            ComposerHeight = Clamp(Number(parameters, "composerHeight") ?? 56, 40, 320),
             Gpu = new GuiGpuSettings
             {
                 Enabled = Flag(gpu, "enabled") ?? true,
@@ -187,6 +205,7 @@ public sealed record GuiSettingsSnapshot
     public Dictionary<string, object?> ToParameters() => new(StringComparer.Ordinal)
     {
         ["theme"] = Theme,
+        ["themePalette"] = ThemePalette,
         ["language"] = Language,
         ["backdrop"] = Backdrop,
         ["wallpaper"] = WallpaperPath,
@@ -203,6 +222,7 @@ public sealed record GuiSettingsSnapshot
         ["sidebarVisible"] = SidebarVisible,
         ["sidebarNavigationCollapsed"] = SidebarNavigationCollapsed,
         ["sidebarWidth"] = SidebarWidth,
+        ["composerHeight"] = ComposerHeight,
         ["gpu"] = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["enabled"] = GpuEnabled,

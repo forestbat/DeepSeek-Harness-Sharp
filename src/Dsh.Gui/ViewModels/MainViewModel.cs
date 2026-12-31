@@ -173,6 +173,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _onlyWithSessions = snapshot.ShowOnlyWithSessions;
         _isSidebarVisible = snapshot.SidebarVisible;
         _isSidebarNavigationCollapsed = snapshot.SidebarNavigationCollapsed;
+        _sidebarWidth = snapshot.SidebarWidth;
+        _composerHeight = snapshot.ComposerHeight;
         Preferences = new SettingsViewModel(
             _ctx, app.Home, _pluginCoordinator.RunAsync, Gui, _settings,
             async () => (await chat.ClientAsync()).Plugins);
@@ -344,6 +346,28 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     [ObservableProperty]
     private bool _isSidebarNavigationCollapsed;
+
+    [ObservableProperty]
+    private double _sidebarWidth;
+
+    [ObservableProperty]
+    private double _composerHeight;
+
+    /** 拖拽调整侧边栏宽度: 拖动中只改界面, 松手(persist)才落盘, 避免拖动过程反复写 settings.yaml。 */
+    public void ResizeSidebar(double width, bool persist)
+    {
+        SidebarWidth = Math.Clamp(width, 200, 480);
+        if (persist)
+            Gui.Save(Gui.Load() with { SidebarWidth = SidebarWidth });
+    }
+
+    /** 拖拽调整输入区最小高度: 同上, 松手才落盘。 */
+    public void ResizeComposer(double height, bool persist)
+    {
+        ComposerHeight = Math.Clamp(height, 40, 320);
+        if (persist)
+            Gui.Save(Gui.Load() with { ComposerHeight = ComposerHeight });
+    }
 
     [ObservableProperty]
     private string _workspaceView;
