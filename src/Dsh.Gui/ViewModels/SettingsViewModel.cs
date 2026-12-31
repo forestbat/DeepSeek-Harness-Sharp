@@ -478,7 +478,9 @@ public sealed partial class SettingsViewModel : ObservableObject
             _ => GuiSettings.BackdropNone,
         };
         RefreshThemeFlags();
-        PersistAppearance();
+        // 材质即时生效, 只落盘材质本身, 不连带保存未确认的壁纸/字号输入。
+        _gui.Save(_gui.Load() with { Backdrop = Backdrop });
+        Applied?.Invoke();
     }
 
     [RelayCommand]

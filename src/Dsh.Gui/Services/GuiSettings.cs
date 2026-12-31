@@ -112,7 +112,7 @@ public sealed record GuiSettingsSnapshot
     public bool SidebarNavigationCollapsed { get; init; }
 
     /** 侧边栏宽度(像素), 取值 200..480 */
-    public double SidebarWidth { get; init; } = 300;
+    public double SidebarWidth { get; init; } = 308;
 
     /** GPU 渲染设置, 重启生效 */
     public GuiGpuSettings Gpu { get; init; } = new();
@@ -165,7 +165,7 @@ public sealed record GuiSettingsSnapshot
             CloseAction = Text(parameters, "closeAction") ?? GuiSettings.CloseTray,
             SidebarVisible = Flag(parameters, "sidebarVisible") ?? true,
             SidebarNavigationCollapsed = Flag(parameters, "sidebarNavigationCollapsed") ?? false,
-            SidebarWidth = Clamp(Number(parameters, "sidebarWidth") ?? 300, 200, 480),
+            SidebarWidth = Clamp(Number(parameters, "sidebarWidth") ?? 308, 200, 480),
             Gpu = new GuiGpuSettings
             {
                 Enabled = Flag(gpu, "enabled") ?? true,

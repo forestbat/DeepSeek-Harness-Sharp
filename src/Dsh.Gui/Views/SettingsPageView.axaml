@@ -71,7 +71,7 @@
                   <TextBlock Grid.Column="1" Text="壁纸不透明度" Classes="Tertiary"
                              Margin="10,0,0,0" VerticalAlignment="Center" />
                 </Grid>
-                <TextBlock Text="写入 settings.yaml 的 gui 参数 backdrop / wallpaper / wallpaperOpacity；材质不支持的平台自动回退纯色，点「保存外观」生效。" Classes="Tertiary" TextWrapping="Wrap" />
+                <TextBlock Text="写入 settings.yaml 的 gui 参数 backdrop / wallpaper / wallpaperOpacity；材质即时生效且不支持的平台自动回退纯色；壁纸点「保存外观」生效。" Classes="Tertiary" TextWrapping="Wrap" />
               </StackPanel>
             </Border>
 

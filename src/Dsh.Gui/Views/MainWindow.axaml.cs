@@ -43,6 +43,8 @@ public sealed partial class MainWindow : Window
     private ClosePromptDialog? _closePrompt;
 
     /** XAML 编译器要求存在无参构造, 实际启动路径走下面的带参构造。 */
+    private string? _wallpaperPath;
+
     public MainWindow() => InitializeComponent();
 
     public MainWindow(HarnessApp app, HostChatSession chat) : this()
@@ -387,6 +389,12 @@ public sealed partial class MainWindow : Window
         {
             Background = Brushes.Transparent;
         }
+        if (settings.WallpaperPath == _wallpaperPath && WallpaperLayer.Source is not null)
+        {
+            WallpaperLayer.Opacity = settings.WallpaperOpacity;
+            return;
+        }
+        _wallpaperPath = settings.WallpaperPath;
         var previous = WallpaperLayer.Source as IDisposable;
         WallpaperLayer.Source = null;
         previous?.Dispose();
