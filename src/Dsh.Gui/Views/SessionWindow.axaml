@@ -10,6 +10,6 @@
         WindowStartupLocation="CenterOwner"
         FontFamily="{DynamicResource Font.Ui}"
         FontSize="{DynamicResource FontSize.Body}"
-        Background="{DynamicResource Brush.Bg.Window}">
+        Background="{DynamicResource Brush.Bg.Aurora}">
   <views:FleetSessionView />
 </Window>

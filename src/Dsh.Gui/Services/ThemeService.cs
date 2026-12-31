@@ -10,8 +10,8 @@ public static class ThemeService
     private const double StatusFontSize = 11;
     private const double ListFontSize = 12.5;
     private const double BodyFontSize = 13.5;
-    private const double TitleFontSize = 15;
-    private const double BrandFontSize = 17;
+    private const double TitleFontSize = 16;
+    private const double BrandFontSize = 19;
     private const string StatusKey = "FontSize.Status";
     private const string ListKey = "FontSize.List";
     private const string BodyKey = "FontSize.Body";

@@ -543,7 +543,7 @@
     </StackPanel>
 
     <Grid Grid.Row="0" Grid.RowSpan="5" IsVisible="{Binding Subagents.IsViewing}"
-          Background="{DynamicResource Brush.Bg.Chat}">
+          Background="Transparent">
       <Grid RowDefinitions="Auto,*,Auto">
         <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" Margin="20,14,20,0">
           <Button Classes="Ghost" VerticalAlignment="Center" Command="{Binding Subagents.CloseCommand}"

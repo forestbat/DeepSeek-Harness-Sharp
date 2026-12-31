@@ -66,6 +66,8 @@ public sealed partial class MainWindow : Window
         AddHandler(KeyDownEvent, OnWorkspaceKeyDown, RoutingStrategies.Bubble);
         Dispatcher.UIThread.UnhandledException += OnDispatcherUnhandledException;
         SetUpTitleBar();
+        // 主题变体变化(含 system 跟随 OS)后背景画刷快照需重取, 否则深浅错位。
+        ActualThemeVariantChanged += (_, _) => ApplyBackdrop();
         ApplyBackdrop();
         SetUpTray();
     }
@@ -375,8 +377,9 @@ public sealed partial class MainWindow : Window
             GuiSettings.BackdropMica => [WindowTransparencyLevel.Mica, WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Transparent],
             _ => [WindowTransparencyLevel.None],
         };
-        if (settings.Backdrop == GuiSettings.BackdropNone && settings.WallpaperPath is null)
+        if (settings.Backdrop == GuiSettings.BackdropNone)
         {
+            // 纯色模式(含仅壁纸): 极光渐变垫底, 壁纸半透明叠在其上, 文字对比度有保障。
             if (this.TryFindResource("Brush.Bg.Aurora", ActualThemeVariant, out var brush) && brush is IBrush auroraBrush)
                 Background = auroraBrush;
         }
