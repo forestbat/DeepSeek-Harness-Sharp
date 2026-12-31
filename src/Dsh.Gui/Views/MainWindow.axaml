@@ -69,8 +69,16 @@
         <views:SidebarView Width="{DynamicResource Layout.SidebarWidth}" />
       </Border>
 
-      <Grid Grid.Column="1" RowDefinitions="Auto,*">
-        <Grid Grid.Row="0" Name="WorkspaceBar" ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="8" Margin="56,8,16,0">
+      <!-- 主内容浮动玻璃面板: 与侧栏同为悬浮卡片, 极光背景在四周透出。 -->
+      <Border Grid.Column="1" Margin="14,6,14,14" CornerRadius="26" ClipToBounds="True"
+              Background="{DynamicResource Brush.Bg.Card}"
+              BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1"
+              BoxShadow="0 20 54 0 #40000000">
+      <Grid RowDefinitions="Auto,*">
+        <Border Grid.Row="0" Margin="18,14,18,0" Padding="14,8" CornerRadius="999"
+                Background="{DynamicResource Brush.Bg.Inset}"
+                BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1">
+        <Grid Name="WorkspaceBar" ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="8">
           <TextBlock Text="工作台" Classes="Title" VerticalAlignment="Center" IsVisible="{Binding IsDashboardPage}" />
           <ItemsControl Grid.Column="1" Name="PluginToolbarHost" ItemsSource="{Binding Workbench.ToolbarItems}"
                         IsVisible="{Binding Workbench.HasToolbarItems}" VerticalAlignment="Center">
@@ -116,6 +124,7 @@
             </Button.Flyout>
           </Button>
         </Grid>
+        </Border>
         <ContentControl Grid.Row="1" Name="FleetSessionHost" Content="{Binding Workspace.ActiveSession}" IsVisible="{Binding IsFleetSessionPage}">
           <ContentControl.ContentTemplate>
             <DataTemplate x:DataType="vm:FleetSessionViewModel">
@@ -166,6 +175,7 @@
           <Path Classes="Icon" Data="{StaticResource Icon.Menu}" />
         </Button>
       </Grid>
+      </Border>
     </Grid>
 
     <views:CommandPaletteView Grid.Row="0" Grid.RowSpan="2" Name="Palette" DataContext="{Binding Workspace.Palette}"
