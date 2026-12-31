@@ -54,6 +54,29 @@
 
             <Border Background="{DynamicResource Brush.Bg.Card}" CornerRadius="{DynamicResource CornerRadius.Card}" Padding="14">
               <StackPanel Spacing="8">
+                <TextBlock Text="窗口材质与壁纸" Classes="Secondary" />
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <Button Classes="Chip" Classes.selected="{Binding Preferences.IsBackdropNone}" Content="纯色"
+                          Command="{Binding Preferences.SelectBackdropCommand}" CommandParameter="none" />
+                  <Button Classes="Chip" Classes.selected="{Binding Preferences.IsBackdropAcrylic}" Content="毛玻璃"
+                          Command="{Binding Preferences.SelectBackdropCommand}" CommandParameter="acrylic" />
+                  <Button Classes="Chip" Classes.selected="{Binding Preferences.IsBackdropMica}" Content="云母"
+                          Command="{Binding Preferences.SelectBackdropCommand}" CommandParameter="mica" />
+                </StackPanel>
+                <TextBlock Text="壁纸图片路径（留空不用壁纸）" Classes="Tertiary" />
+                <TextBox Text="{Binding Preferences.WallpaperPath, Mode=TwoWay}" Watermark="/path/to/wallpaper.png" />
+                <Grid ColumnDefinitions="*,Auto">
+                  <Slider Minimum="0" Maximum="1" TickFrequency="0.05" VerticalAlignment="Center"
+                          Value="{Binding Preferences.WallpaperOpacity, Mode=TwoWay}" />
+                  <TextBlock Grid.Column="1" Text="壁纸不透明度" Classes="Tertiary"
+                             Margin="10,0,0,0" VerticalAlignment="Center" />
+                </Grid>
+                <TextBlock Text="写入 settings.yaml 的 gui 参数 backdrop / wallpaper / wallpaperOpacity；材质不支持的平台自动回退纯色，点「保存外观」生效。" Classes="Tertiary" TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
+
+            <Border Background="{DynamicResource Brush.Bg.Card}" CornerRadius="{DynamicResource CornerRadius.Card}" Padding="14">
+              <StackPanel Spacing="8">
                 <TextBlock Text="字号" Classes="Secondary" />
                 <Grid ColumnDefinitions="*,Auto">
                   <Slider Minimum="11" Maximum="18" TickFrequency="0.5" VerticalAlignment="Center"

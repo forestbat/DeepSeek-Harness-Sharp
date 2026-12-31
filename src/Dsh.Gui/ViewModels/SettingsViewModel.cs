@@ -186,6 +186,15 @@ public sealed partial class SettingsViewModel : ObservableObject
     private string _theme = GuiSettings.ThemeDark;
 
     [ObservableProperty]
+    private string _backdrop = GuiSettings.BackdropNone;
+
+    [ObservableProperty]
+    private string _wallpaperPath = "";
+
+    [ObservableProperty]
+    private double _wallpaperOpacity = 0.35;
+
+    [ObservableProperty]
     private double _fontSize = 13.5;
 
     [ObservableProperty]
@@ -349,6 +358,9 @@ public sealed partial class SettingsViewModel : ObservableObject
     public void Reload()
     {        var snapshot = _gui.Load();
         Theme = snapshot.Theme;
+        Backdrop = snapshot.Backdrop;
+        WallpaperPath = snapshot.WallpaperPath ?? "";
+        WallpaperOpacity = snapshot.WallpaperOpacity;
         FontSize = snapshot.FontSize;
         WorkspaceView = snapshot.WorkspaceView;
         GpuEnabled = snapshot.GpuEnabled;
@@ -422,6 +434,12 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     public bool IsSystemTheme => Theme == GuiSettings.ThemeSystem;
 
+    public bool IsBackdropNone => Backdrop == GuiSettings.BackdropNone;
+
+    public bool IsBackdropAcrylic => Backdrop == GuiSettings.BackdropAcrylic;
+
+    public bool IsBackdropMica => Backdrop == GuiSettings.BackdropMica;
+
     public bool IsSolutionDefault => WorkspaceView != GuiSettings.ViewFilesystem;
 
     public bool IsFileSystemDefault => WorkspaceView == GuiSettings.ViewFilesystem;
@@ -443,14 +461,36 @@ public sealed partial class SettingsViewModel : ObservableObject
         OnPropertyChanged(nameof(IsDarkTheme));
         OnPropertyChanged(nameof(IsLightTheme));
         OnPropertyChanged(nameof(IsSystemTheme));
+        OnPropertyChanged(nameof(IsBackdropNone));
+        OnPropertyChanged(nameof(IsBackdropAcrylic));
+        OnPropertyChanged(nameof(IsBackdropMica));
         OnPropertyChanged(nameof(IsSolutionDefault));
         OnPropertyChanged(nameof(IsFileSystemDefault));
     }
 
     [RelayCommand]
+    private void SelectBackdrop(string backdrop)
+    {
+        Backdrop = backdrop switch
+        {
+            GuiSettings.BackdropAcrylic => GuiSettings.BackdropAcrylic,
+            GuiSettings.BackdropMica => GuiSettings.BackdropMica,
+            _ => GuiSettings.BackdropNone,
+        };
+        RefreshThemeFlags();
+        PersistAppearance();
+    }
+
+    [RelayCommand]
     private void PersistAppearance()
     {
-        _gui.Save(_gui.Load() with { FontSize = Math.Clamp(FontSize, GuiSettings.MinFontSize, GuiSettings.MaxFontSize) });
+        _gui.Save(_gui.Load() with
+        {
+            FontSize = Math.Clamp(FontSize, GuiSettings.MinFontSize, GuiSettings.MaxFontSize),
+            Backdrop = Backdrop,
+            WallpaperPath = string.IsNullOrWhiteSpace(WallpaperPath) ? null : WallpaperPath.Trim(),
+            WallpaperOpacity = Math.Clamp(WallpaperOpacity, 0, 1),
+        });
         Status = "外观已保存";
         Applied?.Invoke();
     }

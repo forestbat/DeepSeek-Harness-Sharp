@@ -285,8 +285,12 @@
   </Style>
 
   <Style Selector="Button.TitleButton">
-    <Setter Property="Width" Value="44" />
-    <Setter Property="Height" Value="32" />
+    <Setter Property="Width" Value="46" />
+    <Setter Property="Height" Value="34" />
+    <Setter Property="VerticalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="Padding" Value="0" />
     <Setter Property="CornerRadius" Value="0" />
     <Setter Property="Background" Value="Transparent" />
     <Setter Property="BorderThickness" Value="0" />
@@ -330,6 +334,20 @@
   <Style Selector="Button.TitleAction.signedIn:pointerover /template/ ContentPresenter#PART_ContentPresenter">
     <Setter Property="Background" Value="{DynamicResource Brush.Bg.Hover}" />
     <Setter Property="TextBlock.Foreground" Value="{DynamicResource Brush.Text.Primary}" />
+  </Style>
+
+  <!-- 下拉箭头: Fluent 默认字形偏大且偏右, 收小并在按钮高度内居中。 -->
+  <Style Selector="ComboBox">
+    <Setter Property="MinHeight" Value="32" />
+    <Setter Property="Padding" Value="10,4,6,4" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+  </Style>
+  <Style Selector="ComboBox /template/ PathIcon#DropDownGlyph">
+    <Setter Property="Width" Value="10" />
+    <Setter Property="Height" Value="10" />
+    <Setter Property="Margin" Value="4,0,6,0" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
   </Style>
 
 </Styles>

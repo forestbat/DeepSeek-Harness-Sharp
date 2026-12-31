@@ -22,6 +22,9 @@ public sealed class GuiSettings(HarnessHome home)
     public const string SortUpdated = "updated";
     public const string SortName = "name";
     public const string TraceAll = "all";
+    public const string BackdropNone = "none";
+    public const string BackdropAcrylic = "acrylic";
+    public const string BackdropMica = "mica";
     public const string LayoutCards = "cards";
     public const string LayoutDetails = "details";
 
@@ -55,6 +58,15 @@ public sealed record GuiSettingsSnapshot
     public string Theme { get; init; } = GuiSettings.ThemeDark;
 
     public string Language { get; init; } = "zh-CN";
+
+    /** 窗口背景材质: none 纯色, acrylic 毛玻璃, mica 云母; 平台不支持时自动回退纯色。 */
+    public string Backdrop { get; init; } = GuiSettings.BackdropNone;
+
+    /** 自定义壁纸图片的本机绝对路径; null 表示不用壁纸。 */
+    public string? WallpaperPath { get; init; }
+
+    /** 壁纸不透明度 0..1, 越低越透出主题底色。 */
+    public double WallpaperOpacity { get; init; } = 0.35;
 
     public double FontSize { get; init; } = 13.5;
 
@@ -107,6 +119,14 @@ public sealed record GuiSettingsSnapshot
         {
             Theme = Text(parameters, "theme") ?? GuiSettings.ThemeDark,
             Language = Text(parameters, "language") ?? "zh-CN",
+            Backdrop = Text(parameters, "backdrop") switch
+            {
+                GuiSettings.BackdropAcrylic => GuiSettings.BackdropAcrylic,
+                GuiSettings.BackdropMica => GuiSettings.BackdropMica,
+                _ => GuiSettings.BackdropNone,
+            },
+            WallpaperPath = Text(parameters, "wallpaper"),
+            WallpaperOpacity = Clamp(Number(parameters, "wallpaperOpacity") ?? 0.35, 0, 1),
             FontSize = Clamp(Number(parameters, "fontSize") ?? 13.5, GuiSettings.MinFontSize, GuiSettings.MaxFontSize),
             WorkspaceView = Text(parameters, "workspaceView") ?? GuiSettings.ViewSolution,
             DefaultWorkspace = Text(parameters, "defaultWorkspace"),
@@ -135,6 +155,9 @@ public sealed record GuiSettingsSnapshot
     {
         ["theme"] = Theme,
         ["language"] = Language,
+        ["backdrop"] = Backdrop,
+        ["wallpaper"] = WallpaperPath,
+        ["wallpaperOpacity"] = WallpaperOpacity,
         ["fontSize"] = FontSize,
         ["workspaceView"] = WorkspaceView,
         ["defaultWorkspace"] = DefaultWorkspace,

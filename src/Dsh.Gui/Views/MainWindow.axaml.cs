@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows.Input;
 using Avalonia;
 using Avalonia.Controls;
@@ -65,6 +66,7 @@ public sealed partial class MainWindow : Window
         AddHandler(KeyDownEvent, OnWorkspaceKeyDown, RoutingStrategies.Bubble);
         Dispatcher.UIThread.UnhandledException += OnDispatcherUnhandledException;
         SetUpTitleBar();
+        ApplyBackdrop();
         SetUpTray();
     }
 
@@ -355,6 +357,39 @@ public sealed partial class MainWindow : Window
     {
         if (Application.Current is { } app && _guiSettings is not null)
             ThemeService.Apply(app, _guiSettings.Load());
+        ApplyBackdrop();
+    }
+
+    /**
+     * 毛玻璃/云母走系统材质(TransparencyLevelHint), 壁纸是窗口内的图片层。
+     * 平台不支持材质时 Avalonia 自动回退到纯色, 不需要在这里判断系统版本。
+     */
+    private void ApplyBackdrop()
+    {
+        if (_guiSettings is null)
+            return;
+        var settings = _guiSettings.Load();
+        TransparencyLevelHint = settings.Backdrop switch
+        {
+            GuiSettings.BackdropAcrylic => [WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent],
+            GuiSettings.BackdropMica => [WindowTransparencyLevel.Mica, WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Transparent],
+            _ => [WindowTransparencyLevel.None],
+        };
+        if (settings.Backdrop == GuiSettings.BackdropNone && settings.WallpaperPath is null)
+            this.SetResourceReference(BackgroundProperty, "Brush.Bg.Window");
+        else
+            Background = Brushes.Transparent;
+        if (settings.WallpaperPath is { } path && File.Exists(path))
+        {
+            WallpaperLayer.Source = new Avalonia.Media.Imaging.Bitmap(path);
+            WallpaperLayer.Opacity = settings.WallpaperOpacity;
+            WallpaperLayer.IsVisible = true;
+        }
+        else
+        {
+            WallpaperLayer.Source = null;
+            WallpaperLayer.IsVisible = false;
+        }
     }
 
     /** 实时预览用内存里的字号, 不读盘; 落盘由设置页"保存外观"负责。 */
