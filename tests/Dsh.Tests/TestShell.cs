@@ -11,6 +11,9 @@ internal static class TestShell
     /** /v:on makes cmd expand !var! when the command runs instead of when the line is parsed. */
     public static string[] Arguments => OperatingSystem.IsWindows() ? ["/v:on"] : [];
 
+    /** Enter as an interactive shell reads it from a terminal: cmd executes on CR, POSIX shells on LF. */
+    public static string Enter => OperatingSystem.IsWindows() ? "\r" : "\n";
+
     /** A line that prints label-42. */
     public static string EchoAnswer(string label)
         => OperatingSystem.IsWindows() ? $"set /a n=6*7 & echo {label}-!n!" : $"echo {label}-$((6*7))";

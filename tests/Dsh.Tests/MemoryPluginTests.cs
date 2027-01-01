@@ -14,7 +14,7 @@ public sealed class MemoryPluginTests
     [Fact]
     public void Factory_UsesFileBackendByDefault()
     {
-        var store = MemoryStoreFactory.Create(MemoryPluginConfig.Resolve(null), Path.GetTempPath());
+        var store = MemoryStoreFactory.Create(MemoryPluginConfig.Resolve(null), TempTree.CreateDirectory("dsh-memory-plugin"));
 
         var file = Assert.IsType<FileMemoryStore>(store);
         Assert.EndsWith(".dsh-memory.md", file.Description);
@@ -27,7 +27,7 @@ public sealed class MemoryPluginTests
         {
             ["backend"] = "mongo",
             ["mongo"] = new Dictionary<string, object?> { ["database"] = "dsh", ["collection"] = "memory", ["key"] = "k1" },
-        }), Path.GetTempPath());
+        }), TempTree.CreateDirectory("dsh-memory-plugin"));
 
         var mongo = Assert.IsType<MongoTextStore>(store);
         Assert.Equal("dsh.memory#k1", mongo.Description);
@@ -37,7 +37,7 @@ public sealed class MemoryPluginTests
     [Fact]
     public async Task FileStore_RoundTrips()
     {
-        var path = Path.Combine(Path.GetTempPath(), $"dsh-memory-{Guid.NewGuid():N}", "memory.md");
+        var path = Path.Combine(TempTree.CreateDirectory("dsh-memory"), "memory.md");
         try
         {
             var store = new FileMemoryStore(path);

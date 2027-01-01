@@ -34,7 +34,7 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
     {
         var chat = await CreateChat();
 
-        PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
 
         Assert.Equal(ChatPrefixHint, chat.InputPane.StatusText);
         chat.Dispose();
@@ -46,7 +46,7 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
         var chat = await CreateChat();
         var (shell, _) = AddFakeShell(chat);
 
-        PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
 
         Assert.Equal(ShellPrefixHint, shell.StatusText);
         chat.Dispose();
@@ -57,7 +57,7 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
     {
         var chat = await CreateChat();
 
-        var frame = DrawFrame(chat, 140, 60);
+        var frame = TuiFrame.Text(chat, 140, 60);
 
         Assert.Equal(ReadyStatus, chat.InputPane.StatusText);
         Assert.Contains("Enter 发送 - / 命令 - @ 引用 - Tab 下一个参数 - Ctrl+X 会话", frame);
@@ -67,11 +67,11 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
         Assert.Contains("Ctrl+X W 总览 - + 分屏 - - 关闭", frame);
         Assert.Contains("Ctrl+X V 左右分屏 - H 上下分屏", frame);
         Assert.Contains("Ctrl+X 方向键/O 切窗格", frame);
-        PressCtrl(chat, ConsoleKey.C);
+        TuiKeys.PressCtrl(chat, ConsoleKey.C);
         Assert.Equal("再按一次 Ctrl+C 退出", chat.InputPane.StatusText);
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.A);
-        Assert.Contains("子代理 (Ctrl+X A)", DrawFrame(chat, 140, 60));
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.A);
+        Assert.Contains("子代理 (Ctrl+X A)", TuiFrame.Text(chat, 140, 60));
         chat.Dispose();
     }
 
@@ -82,10 +82,10 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
         var (shell, _) = AddFakeShell(chat);
         var layer = new ShellPane(chat, 9, null, 80, 24, "pty-k");
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.O);
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.O);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.O);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.O);
 
         Assert.Equal(shell.Id, chat.FocusedPaneId);
         Assert.Equal("shell 窗格: 按键直达 shell - Ctrl+X - 关闭 - Ctrl+X 方向键/O 切窗格", shell.StatusText);
@@ -99,13 +99,13 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
     {
         var chat = await CreateChat();
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.S);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.S);
         Assert.Equal("/session ", chat.InputPane.Input);
 
         chat.InputPane.Input = "";
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.K);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.K);
         Assert.Equal("/session delete ", chat.InputPane.Input);
         chat.Dispose();
     }
@@ -115,8 +115,8 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
     {
         var chat = await CreateChat();
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.Q);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.Q);
 
         Assert.True(chat.ExitRequested);
         chat.Dispose();
@@ -127,8 +127,8 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
     {
         var chat = await CreateChat();
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.D);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.D);
 
         Assert.True(chat.ExitRequested);
         chat.Dispose();
@@ -153,8 +153,8 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
         var chat = await CreateChat();
         var before = chat.InputPane.Agent.Id;
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.N);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.N);
         for (var attempt = 0; attempt < 500 && chat.InputPane.Agent.Id == before; attempt++)
         {
             chat.DrainUi();
@@ -171,10 +171,10 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
     {
         var chat = await CreateChat();
 
-        PressCtrl(chat, ConsoleKey.X);
-        PressCtrl(chat, ConsoleKey.W);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.PressCtrl(chat, ConsoleKey.W);
 
-        Assert.Contains(OverviewTitle, DrawFrame(chat));
+        Assert.Contains(OverviewTitle, TuiFrame.Text(chat));
         chat.Dispose();
     }
 
@@ -184,10 +184,10 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
     {
         var chat = await CreateChat();
 
-        PressCtrl(chat, ConsoleKey.X);
-        Type(chat, "w");
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Type(chat, "w");
 
-        Assert.Contains(OverviewTitle, DrawFrame(chat));
+        Assert.Contains(OverviewTitle, TuiFrame.Text(chat));
         chat.Dispose();
     }
 
@@ -197,12 +197,12 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
     {
         var chat = await CreateChat();
 
-        PressCtrl(chat, ConsoleKey.X);
-        Type(chat, "z");
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Type(chat, "z");
         Assert.Equal("", chat.InputPane.Input);
         Assert.Equal(ReadyStatus, chat.InputPane.StatusText);
 
-        Type(chat, "z");
+        TuiKeys.Type(chat, "z");
         Assert.Equal("z", chat.InputPane.Input);
         chat.Dispose();
     }
@@ -214,15 +214,15 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
         var chat = await CreateChat();
         var (_, backing) = AddFakeShell(chat);
 
-        PressCtrl(chat, ConsoleKey.C);
-        PressCtrl(chat, ConsoleKey.P);
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
+        TuiKeys.PressCtrl(chat, ConsoleKey.C);
+        TuiKeys.PressCtrl(chat, ConsoleKey.P);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.W);
         for (var attempt = 0; attempt < 200 && backing.Written.Count < 2; attempt++)
             await Task.Delay(5, TestContext.Current.CancellationToken);
 
         Assert.Equal(["\u0003", "\u0010"], backing.Written);
-        Assert.Contains(OverviewTitle, DrawFrame(chat));
+        Assert.Contains(OverviewTitle, TuiFrame.Text(chat));
         Assert.False(chat.ExitRequested);
         chat.Dispose();
     }
@@ -237,18 +237,18 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
               newSession: "Ctrl+X W"
             """));
 
-        PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
         Assert.Equal("Ctrl+X: W 新会话 - S 会话 - D detach - K 删会话 - A 子代理 - T 开 shell - + 分屏 - H 上下分屏 - V 左右分屏 - - 关窗格 - 方向键/O 切窗格 - ,/. 切会话 - Q 退出", chat.InputPane.StatusText);
-        Press(chat, ConsoleKey.Escape);
-        Press(chat, ConsoleKey.F5);
-        Assert.Contains(OverviewTitle, DrawFrame(chat));
-        Press(chat, ConsoleKey.Escape);
+        TuiKeys.Press(chat, ConsoleKey.Escape);
+        TuiKeys.Press(chat, ConsoleKey.F5);
+        Assert.Contains(OverviewTitle, TuiFrame.Text(chat));
+        TuiKeys.Press(chat, ConsoleKey.Escape);
 
-        var frame = DrawFrame(chat, 140, 60);
+        var frame = TuiFrame.Text(chat, 140, 60);
         Assert.Contains("Ctrl+X W 新会话 - S 会话", frame);
         Assert.Contains("F5 总览 - Ctrl+X + 分屏 - Ctrl+X - 关闭", frame);
         chat.RunSlashCommand(chat.InputPane, "/keys");
-        frame = DrawFrame(chat, 140, 120);
+        frame = TuiFrame.Text(chat, 140, 120);
         var lines = frame.Split('\n');
         Assert.Contains(lines, line => line.TrimStart().StartsWith("overview ", StringComparison.Ordinal)
             && line.Contains("F5", StringComparison.Ordinal) && line.Contains("(自定义)", StringComparison.Ordinal));
@@ -269,9 +269,9 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
             """));
         var (_, backing) = AddFakeShell(chat);
 
-        Press(chat, ConsoleKey.F5);
+        TuiKeys.Press(chat, ConsoleKey.F5);
 
-        Assert.Contains(OverviewTitle, DrawFrame(chat));
+        Assert.Contains(OverviewTitle, TuiFrame.Text(chat));
         Assert.Empty(backing.Written);
         chat.Dispose();
     }
@@ -285,9 +285,9 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
               splitPaneHorizontal: F6
             """));
         var layout = LayoutEngine.Calculate(120, 40);
-        _ = DrawFrame(chat);
+        _ = TuiFrame.Text(chat);
 
-        Press(chat, ConsoleKey.F6);
+        TuiKeys.Press(chat, ConsoleKey.F6);
         for (var attempt = 0; attempt < 500 && chat.PaneCount < 2; attempt++)
         {
             chat.DrainUi();
@@ -295,7 +295,7 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
         }
 
         Assert.Equal(2, chat.PaneCount);
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
         var rows = frame.Split('\n');
         Assert.Contains(Enumerable.Range(0, layout.Main.Height), y =>
             rows[y].StartsWith('─') && rows[y][layout.Main.Width - 1] == '─');
@@ -310,17 +310,17 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
             keySequenceTimeoutMs: 50
             """));
 
-        PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
         Assert.Equal(ChatPrefixHint, chat.InputPane.StatusText);
         await Task.Delay(200, TestContext.Current.CancellationToken);
         chat.ExpireKeySequence();
         Assert.Equal(ReadyStatus, chat.InputPane.StatusText);
 
-        PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
         await Task.Delay(200, TestContext.Current.CancellationToken);
-        Type(chat, "w");
+        TuiKeys.Type(chat, "w");
         Assert.Equal("w", chat.InputPane.Input);
-        Assert.DoesNotContain(OverviewTitle, DrawFrame(chat));
+        Assert.DoesNotContain(OverviewTitle, TuiFrame.Text(chat));
         chat.Dispose();
     }
 
@@ -335,19 +335,9 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
 
     private async Task<ChatWindow> CreateChat(TuiSettings? settings = null)
     {
-        var ctx = new Context();
-        _ = new SessionStore(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
-        CommandsService.Register(ctx);
-        var handle = await agents.Create(new CreateAgentOptions(
-            SessionId.Create($"session-{Guid.NewGuid():N}"),
-            null,
-            new AgentOptions("deepseek-official", "deepseek-v4-flash")));
-        var agent = (AgentLoopAgent)handle.Agent;
-        await agent.WhenIdle();
+        var (ctx, _, agent) = await TuiChat.OpenAsync(TestContext.Current.CancellationToken);
         var chat = new ChatWindow(ctx, agent, HarnessHome.Resolve(_homeDir), null, settings);
-        _ = DrawFrame(chat);
+        _ = TuiFrame.Text(chat);
         return chat;
     }
 
@@ -359,34 +349,9 @@ public sealed class ChatWindowKeyBindingTests : IDisposable
         return (shell, backing);
     }
 
-    private static void Type(ChatWindow chat, string text)
-    {
-        foreach (var character in text)
-            chat.HandleKey(new ConsoleKeyInfo(character, ConsoleKey.NoName, false, false, false));
-    }
 
-    private static void Press(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, false));
 
-    private static void PressCtrl(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, true));
 
-    private static string DrawFrame(ChatWindow chat, int width = 120, int height = 40)
-    {
-        var layout = LayoutEngine.Calculate(width, height);
-        var grid = new CellGrid(width, height);
-        chat.Draw(grid, layout);
-        var lines = new List<string>();
-        for (var y = 0; y < grid.Height; y++)
-        {
-            var chars = new char[grid.Width];
-            for (var x = 0; x < grid.Width; x++)
-                chars[x] = grid[x, y].Character;
-            lines.Add(new string(chars).Replace("\0", ""));
-        }
-
-        return string.Join('\n', lines);
-    }
 
     /** 记录写入的终端 backing: 没有输出, 只用来断言按键是否直达 shell。 */
     private sealed class RecordingBacking : ITerminalBacking

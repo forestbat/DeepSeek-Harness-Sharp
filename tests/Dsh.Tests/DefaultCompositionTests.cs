@@ -11,7 +11,7 @@ public sealed class DefaultCompositionTests
     [Fact]
     public async Task EntrypointPlugin_ActivatesAlongsideDefaults()
     {
-        var directory = Path.Combine(Path.GetTempPath(), $"dsh-entrypoint-{Guid.NewGuid():N}");
+        var directory = TempTree.CreateDirectory("dsh-entrypoint");
         Directory.CreateDirectory(directory);
         try
         {
@@ -37,7 +37,7 @@ public sealed class DefaultCompositionTests
     [Fact]
     public async Task DisabledEntrypointPlugin_StaysInactive()
     {
-        var directory = Path.Combine(Path.GetTempPath(), $"dsh-entrypoint-off-{Guid.NewGuid():N}");
+        var directory = TempTree.CreateDirectory("dsh-entrypoint-off");
         Directory.CreateDirectory(directory);
         try
         {

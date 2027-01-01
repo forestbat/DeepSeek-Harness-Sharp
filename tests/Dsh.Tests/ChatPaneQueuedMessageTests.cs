@@ -1,11 +1,8 @@
-using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
-using Dsh.Runtime;
 using Dsh.Tui;
-using Dsh.Tui.Services;
 
 namespace Dsh.Tests;
 
@@ -28,7 +25,7 @@ public sealed class ChatPaneQueuedMessageTests : IDisposable
         var events = new List<SessionEvent>();
         var seq = 0;
         void Add(SessionEventPayload payload, SurfaceOp? surface = null)
-            => events.Add(New(seq++, payload, surface));
+            => events.Add(TestTuiChatPane.Event(seq++, payload, surface));
         Add(new TurnStartPayload(1));
         Add(new UserMessagePayload(MessageFactory.CreateUserText("问题 一")), new SurfaceOp.Append());
         Add(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, "回答 一\n")));
@@ -58,7 +55,7 @@ public sealed class ChatPaneQueuedMessageTests : IDisposable
         var events = new List<SessionEvent>();
         var seq = 0;
         void Add(SessionEventPayload payload, SurfaceOp? surface = null)
-            => events.Add(New(seq++, payload, surface));
+            => events.Add(TestTuiChatPane.Event(seq++, payload, surface));
         Add(new TurnStartPayload(1));
         Add(new UserMessagePayload(MessageFactory.CreateUserText("问题 一")), new SurfaceOp.Append());
         Add(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, "回答 一\n")));
@@ -68,7 +65,7 @@ public sealed class ChatPaneQueuedMessageTests : IDisposable
         {
             Add(new TurnStartPayload(turn));
             Add(new UserMessagePayload(MessageFactory.CreateUserText($"问题 {turn}")), new SurfaceOp.Append());
-            Add(new AssistantChunkPayload(turn, 1, new StreamChunk.TextDelta(0, Lines($"回答 {turn}", 12))));
+            Add(new AssistantChunkPayload(turn, 1, new StreamChunk.TextDelta(0, TestTuiChatPane.Lines($"回答 {turn}", 12))));
             Add(new TurnEndPayload(turn, new TurnEndReason.Completed()));
         }
 
@@ -106,10 +103,10 @@ public sealed class ChatPaneQueuedMessageTests : IDisposable
         var events = new List<SessionEvent>();
         var seq = 0;
         void Add(SessionEventPayload payload, SurfaceOp? surface = null)
-            => events.Add(New(seq++, payload, surface));
+            => events.Add(TestTuiChatPane.Event(seq++, payload, surface));
         Add(new TurnStartPayload(1));
         Add(new UserMessagePayload(MessageFactory.CreateUserText("问题 一")), new SurfaceOp.Append());
-        Add(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, Lines("正文", 80))));
+        Add(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, TestTuiChatPane.Lines("正文", 80))));
         Add(new TurnEndPayload(1, new TurnEndReason.Completed()));
         var report = "排在末尾的消息\n" + string.Concat(Enumerable.Range(1, 30).Select(index => $"附件行 {index}\n"));
         Add(new InboxSplicePayload(InboxTargets.NextTurn, 0, 0, [MessageFactory.CreateUserText(report)]));
@@ -132,9 +129,6 @@ public sealed class ChatPaneQueuedMessageTests : IDisposable
         Assert.False(string.IsNullOrWhiteSpace(pane.ViewportTopText()), "视口顶行不该是空的");
     }
 
-    private static string Lines(string prefix, int count)
-        => string.Concat(Enumerable.Range(1, count).Select(index => $"{prefix} {index}\n"));
-
     /** 排队提示的口径与折叠预览一致: 压成单行、去掉首尾空白, 超过预览长度截断并以 `~` 收尾。 */
     [Fact]
     public void QueuedLine_FlattensAndTrimsLikeFoldPreview()
@@ -142,7 +136,7 @@ public sealed class ChatPaneQueuedMessageTests : IDisposable
         var events = new List<SessionEvent>();
         var seq = 0;
         void Add(SessionEventPayload payload, SurfaceOp? surface = null)
-            => events.Add(New(seq++, payload, surface));
+            => events.Add(TestTuiChatPane.Event(seq++, payload, surface));
         Add(new TurnStartPayload(1));
         Add(new UserMessagePayload(MessageFactory.CreateUserText("问题 一")), new SurfaceOp.Append());
         Add(new InboxSplicePayload(InboxTargets.NextTurn, 0, 0, [MessageFactory.CreateUserText("\n  排队甲\r\n排队乙\n丙  \n")]));
@@ -174,7 +168,7 @@ public sealed class ChatPaneQueuedMessageTests : IDisposable
         var events = new List<SessionEvent>();
         var seq = 0;
         void Add(SessionEventPayload payload, SurfaceOp? surface = null)
-            => events.Add(New(seq++, payload, surface));
+            => events.Add(TestTuiChatPane.Event(seq++, payload, surface));
         Add(new TurnStartPayload(1));
         Add(new UserMessagePayload(MessageFactory.CreateUserText("问题 一")), new SurfaceOp.Append());
         Add(new InboxSplicePayload(InboxTargets.NextTurn, 0, 0, [MessageFactory.CreateUserText(queued)]));
@@ -200,52 +194,18 @@ public sealed class ChatPaneQueuedMessageTests : IDisposable
         return count;
     }
 
-    private static SessionEvent New(long seq, SessionEventPayload payload, SurfaceOp? surface = null) => new()
-    {
-        Type = payload.Type,
-        Seq = seq,
-        Time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-        Data = payload,
-        SurfaceOp = surface,
-    };
-
     private (ChatWindow Chat, ChatPane Pane, UiLayout Layout, Session Session) Open(List<SessionEvent> events)
     {
-        var header = new SessionHeader
-        {
-            Version = SessionHeader.SessionFormatVersion,
-            Id = SessionId.Create($"session-{Guid.NewGuid():N}"),
-            CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            IsSeeded = false,
-        };
+        var header = TestTuiChatPane.Header();
         var session = Session.FromWindow(header.Id, new SessionWindow(0, events.Count, events, null), header, 0);
-        var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
-        CommandsService.Register(ctx);
-        var agent = new AgentLoopAgent(ctx, session.Id, new AgentOptions("test-provider", "test-model"), session, _ => 0);
-        var chat = new ChatWindow(ctx, agent, HarnessHome.Resolve(_homeDir));
+        var (ctx, agent, home) = TestTuiChatPane.Agent(session, _homeDir);
+        var chat = new ChatWindow(ctx, agent, home);
         var layout = LayoutEngine.Calculate(120, 40);
         Draw(chat, layout);
         return (chat, chat.InputPane, layout, session);
     }
 
-    private static List<string> Draw(ChatWindow chat, UiLayout layout)
-    {
-        chat.DrainUi();
-        var grid = new CellGrid(layout.Main.Width + layout.RightPanel.Width + 4, layout.Main.Height + layout.Input.Height + layout.Status.Height + 4);
-        chat.Draw(grid, layout);
-        var rows = new List<string>(grid.Height);
-        for (var y = 0; y < grid.Height; y += 1)
-        {
-            var chars = new char[grid.Width];
-            for (var x = 0; x < grid.Width; x += 1)
-                chars[x] = grid[x, y].Character;
-            rows.Add(new string(chars).Replace("\0", ""));
-        }
-        return rows;
-    }
+    private static List<string> Draw(ChatWindow chat, UiLayout layout) => TuiFrame.LayoutRows(chat, layout);
 
     public void Dispose() => TempTree.Delete(_homeDir);
 }

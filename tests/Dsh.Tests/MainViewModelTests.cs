@@ -860,16 +860,7 @@ public sealed class MainViewModelTests
     }
 
     /** 等一个普通条件成立(这条链条上没有集合/属性通知可挂)。 */
-    private static async Task WaitUntilAsync(Func<bool> condition)
-    {
-        for (var attempt = 0; attempt < 1000; attempt++)
-        {
-            if (condition())
-                return;
-            await Task.Delay(5, TestContext.Current.CancellationToken);
-        }
-        Assert.Fail("condition was not reached");
-    }
+    private static Task WaitUntilAsync(Func<bool> condition) => TestWait.RequiredAsync(condition, TestContext.Current.CancellationToken, TimeSpan.FromMilliseconds(5000), "condition was not reached", interval: TimeSpan.FromMilliseconds(5));
     [Fact]
     public async Task Submit_TextMessage_IsRenderedOnceFromSessionEvent() => await HeadlessGui.RunAsync(async () =>
         {

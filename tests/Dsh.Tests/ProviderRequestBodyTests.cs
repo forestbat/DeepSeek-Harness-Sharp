@@ -33,7 +33,7 @@ public sealed class ProviderRequestBodyTests
     [Fact]
     public void Settings_RoundTrip_RequestBody()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-request-body", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-request-body");
         Directory.CreateDirectory(home);
         try
         {
@@ -158,7 +158,7 @@ public sealed class ProviderRequestBodyTests
     [Fact]
     public void LocalModelProfile_Spec_CarriesRequestBodyAndModelRestrictions()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-request-body-profile", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-request-body-profile");
         Directory.CreateDirectory(home);
         try
         {

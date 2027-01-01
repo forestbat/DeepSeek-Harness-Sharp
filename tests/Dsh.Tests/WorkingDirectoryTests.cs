@@ -19,7 +19,7 @@ public sealed class WorkingDirectoryTests : IDisposable
     private readonly ToolRuntime _tools;
     private readonly string _root;
     private readonly string _outside;
-    private readonly WorkingDirectoryAgent _agent;
+    private readonly TestAgent _agent;
 
     public WorkingDirectoryTests()
     {
@@ -38,7 +38,7 @@ public sealed class WorkingDirectoryTests : IDisposable
         WorktreeTool.Register(_ctx);
         _root = TempTree.CreateDirectory("wd-root");
         _outside = TempTree.CreateDirectory("wd-outside");
-        _agent = new WorkingDirectoryAgent(_ctx, _root);
+        _agent = new TestAgent(_ctx, _root, openTurn: true);
     }
 
     public void Dispose()
@@ -415,36 +415,4 @@ public sealed class WorkingDirectoryTests : IDisposable
         return output.Trim();
     }
 
-    private sealed class WorkingDirectoryAgent : IAgent
-    {
-        public WorkingDirectoryAgent(Context ctx, string directory)
-        {
-            Ctx = ctx;
-            var id = SessionId.Create($"session-{Guid.NewGuid():N}");
-            Session = Session.Create(id, null, new SessionHeader
-            {
-                Version = SessionHeader.SessionFormatVersion,
-                Id = id,
-                CreatedAt = 0,
-                Cwd = directory,
-                IsSeeded = false,
-            });
-            Session.Append(new TurnStartPayload(1));
-        }
-
-        public SessionId Id => Session.Id;
-        public AgentId AgentId => Session.Header.AgentId ?? AgentId.FromSession(Id);
-        public Session Session { get; }
-        public ScopeKey ScopeKey { get; } = new();
-        public Context Ctx { get; }
-        public AgentStatus Status => AgentStatus.Idle;
-        public AgentOptions Options { get; } = new();
-
-        public void Cancel(AgentCancelCause cause, bool keepInbox = false) { }
-        public Task WhenIdle() => Task.CompletedTask;
-        public void Send(UserMessage message, string target, bool wakeup) { }
-        public void Followup(UserMessage message) { }
-        public void Steer(UserMessage message) { }
-        public void Inject(UserMessage message) { }
-    }
 }

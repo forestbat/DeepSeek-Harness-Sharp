@@ -138,12 +138,14 @@ public sealed class HostShareGuardTests
         Environment.SetEnvironmentVariable(dshVar, "dsh-val");
         try
         {
-            var fakeBackend = new RecordingPtyShareBackend(root);
-            await fakeBackend.Control.StartAsync(new HostShareStartOptions(ListenScope: "loopback"), ct);
+            var control = new HostShareControl(root);
+            await using var fakeBackend = await TestRemoteHostBackend.CreateAsync(
+                new() { Root = root, Share = control, Pty = TestPtyBehaviour.Recorded }, ct);
+            await control.StartAsync(new HostShareStartOptions(ListenScope: "loopback"), ct);
             using var idB = HostShareIdentity.LoadOrCreate(dirB);
-            var idA = fakeBackend.Control.Identity;
-            var space = fakeBackend.Control.Store.CreateSpace(idA, "pty-space");
-            var (_, tokenB) = fakeBackend.Control.Store.CreateInvitation(
+            var idA = control.Identity;
+            var space = control.Store.CreateSpace(idA, "pty-space");
+            var (_, tokenB) = control.Store.CreateInvitation(
                 idA, space.SpaceId, HostShareCapabilities.Shell, [workspace], TimeSpan.FromMinutes(10));
 
             var server = new RemoteHostServer(new RemoteHostServerOptions(null), fakeBackend);
@@ -161,12 +163,12 @@ public sealed class HostShareGuardTests
             Assert.Equal("ok", recorded.Environment["SAFE_ARG"]);
 
             // Revoke peer: active connection closes and owned PTY is stopped immediately
-            fakeBackend.Control.Current!.RevokePeer(space.SpaceId, idB.NodeId);
+            control.Current!.RevokePeer(space.SpaceId, idB.NodeId);
             await connB.Client.WhenClosed.WaitAsync(ct);
             await fakeBackend.PtyStopped.Task.WaitAsync(ct);
             Assert.Contains(ptyId, fakeBackend.StoppedPtys);
 
-            await fakeBackend.Control.DisposeAsync();
+            await control.DisposeAsync();
         }
         finally
         {
@@ -225,94 +227,8 @@ public sealed class HostShareGuardTests
         }
     }
 
-    private static async Task<ScopedClientHandle> ConnectScopedAsync(
+    private static Task<LoopbackHostConnection> ConnectScopedAsync(
         RemoteHostServer server, HostShareHelloAuth auth, string clientName, CancellationToken ct)
-    {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        var acceptTask = listener.AcceptTcpClientAsync(ct);
-        var clientTcp = new TcpClient();
-        await clientTcp.ConnectAsync(IPAddress.Loopback, port, ct);
-        var serverTcp = await acceptTask;
-        listener.Stop();
-
-        var serveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var serveTask = Task.Run(() => server.ServeAsync(serverTcp.GetStream(), serveCts.Token), ct);
-        var client = await RemoteHostClient.ConnectAsync(clientTcp.GetStream(), token: null, clientName, auth, ct);
-        return new(client, clientTcp, serverTcp, serveCts, serveTask);
-    }
-
-    private sealed class ScopedClientHandle(
-        RemoteHostClient client, TcpClient clientTcp, TcpClient serverTcp, CancellationTokenSource serveCts, Task serveTask) : IAsyncDisposable
-    {
-        public RemoteHostClient Client { get; } = client;
-        public async ValueTask DisposeAsync()
-        {
-            await Client.DisposeAsync();
-            clientTcp.Dispose();
-            serverTcp.Dispose();
-            await serveCts.CancelAsync();
-            try { await serveTask; } catch (OperationCanceledException) { }
-            serveCts.Dispose();
-        }
-    }
-
-    private sealed class RecordingPtyShareBackend(string stateDirectory) : IRemoteHostBackend, IRemotePtyBackend, IRemoteShareBackend, IRemoteSessionBackend
-    {
-        public record StartedPty(string Id, string WorkingDirectory, IReadOnlyDictionary<string, string?> Environment);
-
-        public HostShareControl Control { get; } = new(stateDirectory);
-        public List<StartedPty> StartedPtys { get; } = [];
-        public List<string> StoppedPtys { get; } = [];
-        public TaskCompletionSource PtyStopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public HostPendingDecisions Pending { get; } = new();
-        public HostSessionRegistry Sessions { get; } = HostSessionRegistry.OpenAsync(Path.Combine(stateDirectory, "sessions.json"), new HostPendingDecisions(), CancellationToken.None).GetAwaiter().GetResult();
-        public IRemoteSessionBackend Session => this;
-        public Task<HostInfo> InfoAsync(CancellationToken ct) => Task.FromResult(new HostInfo(HostProtocol.Version, HostProtocol.ReleaseVersion, "linux", ""));
-        public IRemoteAgentBackend? Agent => null;
-        public IRemotePtyBackend? Pty => this;
-        public HostFileSystem? Files => null;
-        public HostGitService? Git => null;
-        public HostNotificationCenter? Notifications => null;
-        public IRemoteSessionEditingBackend? SessionEditing => null;
-        public IRemotePluginsBackend? Plugins => null;
-        public IRemoteNetworkBackend? Network => null;
-        public IRemoteShareBackend? Share => this;
-
-        HostShareControl IRemoteShareBackend.Control => Control;
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([]);
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken ct) => throw new NotSupportedException();
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken ct) => throw new NotSupportedException();
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken ct) => throw new NotSupportedException();
-        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken ct) => throw new NotSupportedException();
-        public Task InterruptAsync(string sessionId, CancellationToken ct) => throw new NotSupportedException();
-        public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken ct) => throw new NotSupportedException();
-        public Task<RemoteHostStream<RemoteSessionEvent>> SubscribeAsync(string sessionId, long fromSeq, CancellationToken ct) => throw new NotSupportedException();
-        public Task<string> StartPtyAsync(RemotePtyStartRequest request, CancellationToken ct) => throw new NotSupportedException();
-        public Task<string> StartScopedPtyAsync(RemotePtyStartRequest request, string workingDirectory, IReadOnlyDictionary<string, string?> environmentOverrides, CancellationToken ct)
-        {
-            var id = $"pty-{StartedPtys.Count + 1}";
-            StartedPtys.Add(new(id, workingDirectory, environmentOverrides));
-            return Task.FromResult(id);
-        }
-        public Task WritePtyAsync(string ptyId, byte[] data, CancellationToken ct) => Task.CompletedTask;
-        public Task ResizePtyAsync(string ptyId, int columns, int rows, CancellationToken ct) => Task.CompletedTask;
-        public Task StopPtyAsync(string ptyId, CancellationToken ct) { StoppedPtys.Add(ptyId); PtyStopped.TrySetResult(); return Task.CompletedTask; }
-        public Task<RemoteHostStream<RemotePtyOutput>> AttachPtyAsync(string ptyId, CancellationToken ct) => throw new NotSupportedException();
-
-        public Task<HostShareStatusDto> StatusAsync(CancellationToken ct) => throw new NotSupportedException();
-        public Task<HostShareStatusDto> EnableAsync(HostShareEnableRequest r, CancellationToken ct) => throw new NotSupportedException();
-        public Task<HostShareStatusDto> DisableAsync(CancellationToken ct) => throw new NotSupportedException();
-        public Task<HostShareSpaceDto> CreateSpaceAsync(HostShareSpaceCreateRequest r, CancellationToken ct) => throw new NotSupportedException();
-        public Task<IReadOnlyList<HostShareSpaceDto>> ListSpacesAsync(CancellationToken ct)
-            => Task.FromResult<IReadOnlyList<HostShareSpaceDto>>([.. Control.Store.ListSpaces().Select(s => new HostShareSpaceDto(s.SpaceId, s.Name, s.OwnerNodeId, s.Generation, s.ChainHash, [], s.PrevChainHash, s.OwnerSignature))]);
-        public Task<HostShareInviteResult> CreateInviteAsync(HostShareInviteRequest r, CancellationToken ct) => throw new NotSupportedException();
-        public Task<HostShareSpaceDto> JoinAsync(HostShareJoinRequest r, CancellationToken ct) => throw new NotSupportedException();
-        public Task<IReadOnlyList<HostSharePeerDto>> ListPeersAsync(CancellationToken ct) => throw new NotSupportedException();
-        public Task<HostShareRevokeResult> RevokePeerAsync(HostShareRevokeRequest r, CancellationToken ct) => throw new NotSupportedException();
-        public Task<HostShareRevokeResult> RevokeAllAsync(HostShareRevokeAllRequest r, CancellationToken ct) => throw new NotSupportedException();
-    }
+        => LoopbackHostConnection.CreateAsync(server.ServeAsync, clientName: clientName, shareAuth: auth, cancellationToken: ct);
 }
 

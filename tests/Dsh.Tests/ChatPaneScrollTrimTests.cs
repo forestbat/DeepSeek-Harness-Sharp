@@ -1,11 +1,7 @@
-using Dsh.Agent;
-using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
-using Dsh.Runtime;
 using Dsh.Tui;
-using Dsh.Tui.Services;
 
 namespace Dsh.Tests;
 
@@ -30,21 +26,21 @@ public sealed class ChatPaneScrollTrimTests : IDisposable
         var events = new List<SessionEvent>();
         var seq = 0;
         void Add(SessionEventPayload payload, SurfaceOp? surface = null)
-            => events.Add(New(seq++, payload, surface));
+            => events.Add(TestTuiChatPane.Event(seq++, payload, surface));
         Add(new TurnStartPayload(1));
         Add(new UserMessagePayload(MessageFactory.CreateUserText("问题 一")), new SurfaceOp.Append());
-        Add(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, Lines("前言", 18))));
-        Add(new AssistantChunkPayload(1, 1, new StreamChunk.ReasoningDelta(0, Lines("思考", 45))));
-        Add(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, Lines("尾部", 3))));
+        Add(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, TestTuiChatPane.Lines("前言", 18))));
+        Add(new AssistantChunkPayload(1, 1, new StreamChunk.ReasoningDelta(0, TestTuiChatPane.Lines("思考", 45))));
+        Add(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, TestTuiChatPane.Lines("尾部", 3))));
         Add(new TurnEndPayload(1, new TurnEndReason.Completed()));
 
-        var header = Header();
+        var header = TestTuiChatPane.Header();
         var session = Session.FromWindow(
             header.Id,
             new SessionWindow(0, events.Count, events, null),
             header,
             0);
-        var (ctx, agent, home) = BuildAgent(session);
+        var (ctx, agent, home) = TestTuiChatPane.Agent(session, _homeDir);
         using var chat = new ChatWindow(ctx, agent, home);
         var pane = chat.InputPane;
         var layout = LayoutEngine.Calculate(100, 30);
@@ -84,30 +80,30 @@ public sealed class ChatPaneScrollTrimTests : IDisposable
             var turn = index / 3 + 1;
             if (index == spliceSeq)
             {
-                events.Add(New(index, new InboxSplicePayload(InboxTargets.NextTurn, 0, 0, [])));
+                events.Add(TestTuiChatPane.Event(index, new InboxSplicePayload(InboxTargets.NextTurn, 0, 0, [])));
                 continue;
             }
             switch (index % 3)
             {
                 case 0:
-                    events.Add(New(index, new TurnStartPayload(turn)));
+                    events.Add(TestTuiChatPane.Event(index, new TurnStartPayload(turn)));
                     break;
                 case 1:
-                    events.Add(New(index, new UserMessagePayload(MessageFactory.CreateUserText($"问题 {turn}")), new SurfaceOp.Append()));
+                    events.Add(TestTuiChatPane.Event(index, new UserMessagePayload(MessageFactory.CreateUserText($"问题 {turn}")), new SurfaceOp.Append()));
                     break;
                 default:
-                    events.Add(New(index, new AssistantChunkPayload(turn, 1, new StreamChunk.TextDelta(0, $"回答 {turn} 行 {index}\n"))));
+                    events.Add(TestTuiChatPane.Event(index, new AssistantChunkPayload(turn, 1, new StreamChunk.TextDelta(0, $"回答 {turn} 行 {index}\n"))));
                     break;
             }
         }
-        var header = Header();
+        var header = TestTuiChatPane.Header();
         var session = Session.FromWindow(
             header.Id,
             new SessionWindow(200, total, [.. events.Skip(200)],
                 fromSeq => fromSeq >= total ? [] : [.. events.Skip((int)fromSeq).Take(64)]),
             header,
             0);
-        var (ctx, agent, home) = BuildAgent(session);
+        var (ctx, agent, home) = TestTuiChatPane.Agent(session, _homeDir);
         using var chat = new ChatWindow(ctx, agent, home);
         var pane = chat.InputPane;
         var layout = LayoutEngine.Calculate(100, 30);
@@ -131,52 +127,7 @@ public sealed class ChatPaneScrollTrimTests : IDisposable
         Assert.Contains("问题 1", pane.ViewportTopText(), StringComparison.Ordinal);
     }
 
-    private static string Lines(string prefix, int count)
-        => string.Concat(Enumerable.Range(1, count).Select(index => $"{prefix} {index}\n"));
-
-    private static SessionEvent New(long seq, SessionEventPayload payload, SurfaceOp? surface = null) => new()
-    {
-        Type = payload.Type,
-        Seq = seq,
-        Time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-        Data = payload,
-        SurfaceOp = surface,
-    };
-
-    private static SessionHeader Header() => new()
-    {
-        Version = SessionHeader.SessionFormatVersion,
-        Id = SessionId.Create($"session-{Guid.NewGuid():N}"),
-        CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-        IsSeeded = false,
-    };
-
-    private (Context Ctx, AgentLoopAgent Agent, HarnessHome Home) BuildAgent(Session session)
-    {
-        var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
-        CommandsService.Register(ctx);
-        var agent = new AgentLoopAgent(ctx, session.Id, new AgentOptions("test-provider", "test-model"), session, _ => 0);
-        return (ctx, agent, HarnessHome.Resolve(_homeDir));
-    }
-
-    private static List<string> Draw(ChatWindow chat, UiLayout layout)
-    {
-        chat.DrainUi();
-        var grid = new CellGrid(layout.Main.Width + layout.RightPanel.Width + 4, layout.Main.Height + layout.Input.Height + layout.Status.Height + 4);
-        chat.Draw(grid, layout);
-        var rows = new List<string>(grid.Height);
-        for (var y = 0; y < grid.Height; y += 1)
-        {
-            var chars = new char[grid.Width];
-            for (var x = 0; x < grid.Width; x += 1)
-                chars[x] = grid[x, y].Character;
-            rows.Add(new string(chars).Replace("\0", ""));
-        }
-        return rows;
-    }
+    private static List<string> Draw(ChatWindow chat, UiLayout layout) => TuiFrame.LayoutRows(chat, layout);
 
     public void Dispose() => TempTree.Delete(_homeDir);
 }

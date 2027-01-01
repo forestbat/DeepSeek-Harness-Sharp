@@ -19,7 +19,7 @@ public sealed class PluginManagerToolTests
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
 
         var result = await harness.Execute("""{"action":"list"}""", agent, TestContext.Current.CancellationToken);
 
@@ -35,7 +35,7 @@ public sealed class PluginManagerToolTests
         using var harness = new Harness();
         await harness.ComposeAsync();
         using var answerer = ApprovalAnswerers.DenyAll(harness.Ctx);
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
 
         var failure = Assert.IsType<ToolExecutionResult.Failure>(await harness.Execute(
             JsonSerializer.Serialize(new { action, target = "sample-plugin", force = true }), agent, TestContext.Current.CancellationToken));
@@ -52,7 +52,7 @@ public sealed class PluginManagerToolTests
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
         using var cancellation = new CancellationTokenSource();
         var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var answer = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -90,7 +90,7 @@ public sealed class PluginManagerToolTests
         using var harness = new Harness();
         await harness.ComposeAsync();
         using var answerer = ApprovalAnswerers.AutoApprove(harness.Ctx);
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
         Assert.IsType<ToolExecutionResult.Success>(await harness.Execute("""{"action":"list"}""", agent, TestContext.Current.CancellationToken));
 
         foreach (var name in new[] { "creative_inspect_list", "creative_inspect_query" })
@@ -108,7 +108,7 @@ public sealed class PluginManagerToolTests
         var manager = await harness.ComposeAsync();
         var inspection = harness.Ctx.Plugin(InspectionTestPlugin.Definition(InspectTools));
         await inspection.WaitAsync();
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
         using var answerer = ApprovalAnswerers.DenyAll(harness.Ctx);
         Assert.IsType<ToolExecutionResult.Success>(
             await harness.ExecuteTool("creative_inspect_list", "{}", agent, TestContext.Current.CancellationToken));

@@ -192,7 +192,7 @@ public class RenderPipelineBenchmarkTests
                 ScrollbackMaxBytes = 1_048_576,
                 MaxReadBytes = 65_536,
             });
-            var agent = new TerminalFakeAgent(ctx, agents, temp);
+            var agent = new TestAgent(ctx, temp, registry: agents);
             agent.Register();
             (string Label, Cell[][] Lines, string File, int Frames)[] scenarios =
             [
@@ -223,7 +223,7 @@ public class RenderPipelineBenchmarkTests
     /** 每个场景独立开一个新会话, 场景结束 kill; 测量异常只记入报告, 不中断整场测试。 */
     private static async Task RunTerminalScenarioAsync(
         TerminalSessionService terminals,
-        TerminalFakeAgent agent,
+        TestAgent agent,
         string temp,
         string directory,
         string label,

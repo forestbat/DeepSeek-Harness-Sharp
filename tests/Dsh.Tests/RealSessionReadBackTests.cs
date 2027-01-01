@@ -85,7 +85,7 @@ public sealed class RealSessionReadBackTests
         var source = SessionsRoot();
         if (!Directory.Exists(source))
             return null;
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-readback-corpus-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-readback-corpus");
         var count = int.TryParse(Environment.GetEnvironmentVariable("DSH_VALIDATE_COUNT"), out var wanted) && wanted > 0
             ? wanted
             : 3;

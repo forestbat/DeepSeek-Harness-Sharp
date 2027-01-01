@@ -17,7 +17,7 @@ public sealed class SearchPartialResultsTests : IDisposable
 
     public SearchPartialResultsTests()
     {
-        _tempDir = Path.Combine(Path.GetTempPath(), $"dsh-search-partial-{Guid.NewGuid():N}");
+        _tempDir = TempTree.CreateDirectory("dsh-search-partial");
         Directory.CreateDirectory(_tempDir);
     }
 

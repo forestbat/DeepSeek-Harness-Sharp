@@ -1,3 +1,4 @@
+using Dsh.Pty;
 using Dsh.Tui;
 
 namespace Dsh.Tests;
@@ -58,13 +59,13 @@ public class AnsiRendererTests
 
         var closedGrid = baseGrid.Clone();
 
-        var terminal = new VirtualTerminal(width, height);
+        var screen = new VtScreen(width, height);
         var renderer = new AnsiRenderer();
-        terminal.Feed(renderer.Render(baseGrid, 0, 0, forceFull: true));
-        terminal.Feed(renderer.Render(popupGrid, 0, 0));
-        terminal.Feed(renderer.Render(closedGrid, 0, 0));
+        screen.Feed(renderer.Render(baseGrid, 0, 0, forceFull: true));
+        screen.Feed(renderer.Render(popupGrid, 0, 0));
+        screen.Feed(renderer.Render(closedGrid, 0, 0));
 
-        AssertScreenMatches(terminal, closedGrid);
+        TerminalScreenAssert.MatchesGrid(screen, closedGrid);
     }
 
     [Fact]
@@ -78,12 +79,12 @@ public class AnsiRendererTests
         var shortGrid = new CellGrid(width, height);
         WriteText(shortGrid, 0, 1, "短行");
 
-        var terminal = new VirtualTerminal(width, height);
+        var screen = new VtScreen(width, height);
         var renderer = new AnsiRenderer();
-        terminal.Feed(renderer.Render(longGrid, 0, 0, forceFull: true));
-        terminal.Feed(renderer.Render(shortGrid, 0, 0));
+        screen.Feed(renderer.Render(longGrid, 0, 0, forceFull: true));
+        screen.Feed(renderer.Render(shortGrid, 0, 0));
 
-        AssertScreenMatches(terminal, shortGrid);
+        TerminalScreenAssert.MatchesGrid(screen, shortGrid);
     }
 
     [Fact]
@@ -99,11 +100,11 @@ public class AnsiRendererTests
         for (var y = 0; y < height; y++)
             rightBorder[30, y] = new Cell('│');
 
-        var terminal = new VirtualTerminal(width, height);
+        var screen = new VtScreen(width, height);
         var renderer = new AnsiRenderer();
-        terminal.Feed(renderer.Render(leftBorder, 0, 0, forceFull: true));
-        terminal.Feed(renderer.Render(rightBorder, 0, 0));
-        AssertScreenMatches(terminal, rightBorder);
+        screen.Feed(renderer.Render(leftBorder, 0, 0, forceFull: true));
+        screen.Feed(renderer.Render(rightBorder, 0, 0));
+        TerminalScreenAssert.MatchesGrid(screen, rightBorder);
     }
 
     [Fact]
@@ -133,12 +134,12 @@ public class AnsiRendererTests
         // 左缘落在 (10,2) 起宽字符对的续格上
         DrawBox(popupGrid, 11, 1, 20, 3);
 
-        var terminal = new VirtualTerminal(width, height);
+        var screen = new VtScreen(width, height);
         var renderer = new AnsiRenderer();
-        terminal.Feed(renderer.Render(baseGrid, 0, 0, forceFull: true));
-        terminal.Feed(renderer.Render(popupGrid, 0, 0));
+        screen.Feed(renderer.Render(baseGrid, 0, 0, forceFull: true));
+        screen.Feed(renderer.Render(popupGrid, 0, 0));
 
-        AssertScreenMatches(terminal, popupGrid);
+        TerminalScreenAssert.MatchesGrid(screen, popupGrid);
         return;
 
         static void FillRows(CellGrid grid)
@@ -234,23 +235,6 @@ public class AnsiRendererTests
         grid[right, top] = new Cell('┐');
         grid[left, bottom] = new Cell('└');
         grid[right, bottom] = new Cell('┘');
-    }
-
-    private static void AssertScreenMatches(VirtualTerminal terminal, CellGrid grid)
-    {
-        var mismatches = new List<string>();
-        for (var y = 0; y < grid.Height; y++)
-        {
-            for (var x = 0; x < grid.Width; x++)
-            {
-                var raw = grid[x, y].Character;
-                var expected = raw == '\0' ? ' ' : TerminalSafeGlyphs.AsciiSafe(raw);
-                var actual = terminal.Screen[x, y];
-                if (expected != actual)
-                    mismatches.Add($"({x},{y}): expected '{expected}' but was '{actual}'");
-            }
-        }
-        Assert.True(mismatches.Count == 0, string.Join('\n', mismatches.Take(10)));
     }
 
 }

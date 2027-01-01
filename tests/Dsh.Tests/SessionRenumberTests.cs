@@ -13,18 +13,9 @@ namespace Dsh.Tests;
 public sealed class SessionRenumberTests : IDisposable
 {
     private const string TestCwd = "/tmp/dsh-renumber";
-    private readonly string _root = Path.Combine(Path.GetTempPath(), $"dsh-renumber-{Guid.NewGuid():N}");
+    private readonly string _root = TempTree.CreateDirectory("dsh-renumber");
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(_root, recursive: true);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-        }
-    }
+    public void Dispose() => TempTree.Delete(_root);
 
     /**
      * 关掉自动落盘的定时器, 由用例自己调 Flush 决定写盘时机。
@@ -83,16 +74,5 @@ public sealed class SessionRenumberTests : IDisposable
         Assert.Equal([0L, 1L, 2L, 3L, 4L], events.Select(sessionEvent => sessionEvent.Seq));
     }
 
-    private static SessionHeader NewHeader()
-    {
-        var id = SessionId.Create(Guid.NewGuid().ToString("N"));
-        return new SessionHeader
-        {
-            Version = SessionHeader.SessionFormatVersion,
-            Id = id,
-            CreatedAt = 1700000000000,
-            Cwd = TestCwd,
-            IsSeeded = false
-        };
-    }
+    private static SessionHeader NewHeader() => SessionLogFixture.Header(TestCwd);
 }

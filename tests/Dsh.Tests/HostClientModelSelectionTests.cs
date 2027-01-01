@@ -159,31 +159,17 @@ public sealed class HostClientModelSelectionTests
         }
     }
 
-    private sealed class MarkerAdapter(string marker) : LlmAdapter
-    {
-        public override LlmProviderInfo ProviderInfo { get; } = new(ProviderId, ProviderId);
-
-        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
-
-        public override LlmResolvedModelInfo ResolveModel(string model) => new(ProviderId, model, model);
-
-        public override async IAsyncEnumerable<StreamChunk> Stream(GenerateOptions options, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            yield return new StreamChunk.BlockStart(0, "text");
-            yield return new StreamChunk.TextDelta(0, marker);
-            yield return new StreamChunk.BlockEnd(0, new TextBlock(marker));
-            yield return new StreamChunk.Finish(new FinishReason.Stop());
-            await Task.CompletedTask;
-        }
-    }
+    /** 回一句正文就是 marker 的适配器: 用例只看这条回答来自哪条会话的注册。 */
+    private static ScriptedLlmAdapter Marker(string marker)
+        => new(ProviderId, respond: _ => TestLlm.TextAnswer(marker));
 
     [Fact]
     public async Task SessionScopedAdapters_AreResolvedByTheRequestSession()
     {
         var ctx = new Context();
         var llm = new LlmRuntime(ctx);
-        using var first = llm.RegisterSessionAdapter("s1", ProviderId, new MarkerAdapter("one"));
-        using var second = llm.RegisterSessionAdapter("s2", ProviderId, new MarkerAdapter("two"));
+        using var first = llm.RegisterSessionAdapter("s1", ProviderId, Marker("one"));
+        using var second = llm.RegisterSessionAdapter("s2", ProviderId, Marker("two"));
 
         Assert.Equal("one", await FirstTextAsync(llm, "s1"));
         Assert.Equal("two", await FirstTextAsync(llm, "s2"));
@@ -211,7 +197,7 @@ public sealed class HostClientModelSelectionTests
             RootSession = rootId,
         });
         var llm = new LlmRuntime(ctx);
-        using var registration = llm.RegisterSessionAdapter(rootId.Value, ProviderId, new MarkerAdapter("root-key"));
+        using var registration = llm.RegisterSessionAdapter(rootId.Value, ProviderId, Marker("root-key"));
 
         Assert.Equal("root-key", await FirstTextAsync(llm, childId.Value));
         // 不是同一个线程的会话照旧走进程级表: 树上溯只认真正有根的那一个。
@@ -289,14 +275,14 @@ public sealed class HostClientModelSelectionTests
         var ctx = new Context();
         var llm = new LlmRuntime(ctx);
         // 前两轮模拟"绑定 → 重新绑定": 新注册先落地, 旧句柄随后释放, 必须不能删掉新注册。
-        var first = llm.RegisterSessionAdapter("s1", ProviderId, new MarkerAdapter("round-0"));
+        var first = llm.RegisterSessionAdapter("s1", ProviderId, Marker("round-0"));
         Assert.Equal("round-0", await FirstTextAsync(llm, "s1"));
         llm.UnregisterSessionAdapter("s1", ProviderId);
-        var second = llm.RegisterSessionAdapter("s1", ProviderId, new MarkerAdapter("round-1"));
+        var second = llm.RegisterSessionAdapter("s1", ProviderId, Marker("round-1"));
         first.Dispose();
         Assert.Equal("round-1", await FirstTextAsync(llm, "s1"));
         llm.UnregisterSessionAdapter("s1", ProviderId);
-        using var third = llm.RegisterSessionAdapter("s1", ProviderId, new MarkerAdapter("final"));
+        using var third = llm.RegisterSessionAdapter("s1", ProviderId, Marker("final"));
         second.Dispose();
         Assert.Equal("final", await FirstTextAsync(llm, "s1"));
     }

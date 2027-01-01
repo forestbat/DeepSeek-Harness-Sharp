@@ -19,7 +19,7 @@ public sealed class SessionModelMetadataTests
     public async Task SessionMetadata_SuppliesReasoningTheAdapterDoesNotKnow()
     {
         var llm = new LlmRuntime(new Context());
-        llm.RegisterAdapter([Relay], new RelayAdapter());
+        llm.RegisterAdapter([Relay], new ScriptedLlmAdapter(Relay));
         var max = ReasoningEffortId.Create("max");
 
         var rejected = Assert.Throws<LlmException>(() =>
@@ -54,7 +54,7 @@ public sealed class SessionModelMetadataTests
     public void AdapterKnowledge_WinsOverSessionMetadata()
     {
         var llm = new LlmRuntime(new Context());
-        llm.RegisterAdapter([Relay], new DeclaredAdapter());
+        llm.RegisterAdapter([Relay], new ScriptedLlmAdapter(Relay, reasoning: LlmModelReasoningInfo.FromIds(["high"]), contextWindow: 100_000));
         llm.RegisterSessionModelInfo("session-a", new LlmResolvedModelInfo(
             Relay, Model, Model, ContextWindow: 1, Reasoning: LlmModelReasoningInfo.FromIds(["low"])));
 
@@ -78,39 +78,4 @@ public sealed class SessionModelMetadataTests
         Assert.Equal(8_192, back.Route.Metadata.MaxOutputTokens);
     }
 
-    private sealed class RelayAdapter : LlmAdapter
-    {
-        public override LlmProviderInfo ProviderInfo { get; } = new(Relay, Relay);
-
-        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
-
-        /** 目录里没有这个模型: 适配器不知道它支持哪些推理档位。 */
-        public override LlmResolvedModelInfo ResolveModel(string model) => new(Relay, model, model);
-
-        public override async IAsyncEnumerable<StreamChunk> Stream(
-            GenerateOptions options,
-            [EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            yield return new StreamChunk.Finish(new FinishReason.Stop());
-            await Task.CompletedTask;
-        }
-    }
-
-    private sealed class DeclaredAdapter : LlmAdapter
-    {
-        public override LlmProviderInfo ProviderInfo { get; } = new(Relay, Relay);
-
-        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
-
-        public override LlmResolvedModelInfo ResolveModel(string model)
-            => new(Relay, model, model, ContextWindow: 100_000, Reasoning: LlmModelReasoningInfo.FromIds(["high"]));
-
-        public override async IAsyncEnumerable<StreamChunk> Stream(
-            GenerateOptions options,
-            [EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            yield return new StreamChunk.Finish(new FinishReason.Stop());
-            await Task.CompletedTask;
-        }
-    }
 }

@@ -28,10 +28,10 @@ public sealed class SettingsFileGuardTests
     [Fact]
     public async Task Broken_Write_Is_Undone_And_Reported_To_The_Model()
     {
-        using var fixture = new Fixture();
+        using var fixture = CreateFixture();
         await fixture.ComposeAsync();
 
-        var result = await fixture.WriteToSettings(Written);
+        var result = await Write(fixture, "settings.yaml", Written);
 
         var failure = Assert.IsType<ToolExecutionResult.Failure>(result);
         var text = string.Concat(failure.Content.OfType<TextBlock>().Select(block => block.Text));
@@ -44,10 +44,10 @@ public sealed class SettingsFileGuardTests
     [Fact]
     public async Task Valid_Write_Passes_Through()
     {
-        using var fixture = new Fixture();
+        using var fixture = CreateFixture();
         await fixture.ComposeAsync();
 
-        var result = await fixture.WriteToSettings(Good + "logging:\n  level: debug\n");
+        var result = await Write(fixture, "settings.yaml", Good + "logging:\n  level: debug\n");
 
         Assert.IsType<ToolExecutionResult.Success>(result);
         Assert.Contains("level: debug", File.ReadAllText(fixture.SettingsPath));
@@ -57,10 +57,10 @@ public sealed class SettingsFileGuardTests
     [Fact]
     public async Task Unrelated_Writes_Are_Ignored()
     {
-        using var fixture = new Fixture();
+        using var fixture = CreateFixture();
         await fixture.ComposeAsync();
 
-        var result = await fixture.Write("other.txt", "not yaml at all: [");
+        var result = await Write(fixture, "other.txt", "not yaml at all: [");
 
         Assert.IsType<ToolExecutionResult.Success>(result);
         Assert.Equal(Good, File.ReadAllText(fixture.SettingsPath));
@@ -70,8 +70,7 @@ public sealed class SettingsFileGuardTests
     [Fact]
     public void Guard_Alone_Restores_A_Broken_Write()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-guard-alone-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(root);
+        var root = TempTree.CreateDirectory("dsh-guard-alone");
         try
         {
             var settingsPath = Path.Combine(root, "settings.yaml");
@@ -89,88 +88,44 @@ public sealed class SettingsFileGuardTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            TempTree.Delete(root);
         }
     }
 
-    private sealed class Fixture : IDisposable
+    private const string WriterName = "test_file_writer";
+
+    private static SettingsToolFixture CreateFixture()
     {
-        public Fixture()
-        {
-            Root = Path.Combine(Path.GetTempPath(), $"dsh-guard-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(Root);
-            SettingsPath = Path.Combine(Root, "settings.yaml");
-            File.WriteAllText(SettingsPath, Good);
-            Ctx = new Context();
-            Ctx.SetOwn("dshHomePath", Root);
-            Ctx.SetOwn("harnessOptions", new HarnessOptions(HarnessHome.Resolve(Root), Root));
-            _ = new SystemPrompt(Ctx, new SystemPromptConfig());
-            Tools = new ToolRuntime(Ctx);
-            Ctx.Provide("approval", new AllowAll());
-            Tools.Register(WriterTool());
-        }
-
-        public string Root { get; }
-        public string SettingsPath { get; }
-        public Context Ctx { get; }
-        public ToolRuntime Tools { get; }
-
-        public async Task ComposeAsync()
-        {
-            _ = Ctx.Plugin(InspectionTestPlugin.Definition(PluginManager));
-            await Ctx.Scheduler.SettleAsync();
-        }
-
-        public Task<ToolExecutionResult> WriteToSettings(string content) => Write("settings.yaml", content);
-
-        public Task<ToolExecutionResult> Write(string name, string content)
-            => Tools.Execute(new ToolExecutionInput
-            {
-                CallId = ToolCallId.Create($"call-{Guid.NewGuid():N}"),
-                Name = WriterName,
-                Arguments = JsonDocument.Parse($$"""{"name":"{{name}}","content":{{JsonSerializer.Serialize(content)}}}""").RootElement,
-                Agent = InspectionTestAgent.Open(Ctx),
-                Signal = default,
-            });
-
-        private const string WriterName = "test_file_writer";
-
-        private ToolDefinition WriterTool() => new()
-        {
-            Name = WriterName,
-            Description = "Writes a file next to settings.yaml; stands in for any tool with write access (MCP, plugin, bash).",
-            Parameters = JsonNode.Parse("""
-                {
-                  "type": "object",
-                  "required": ["name", "content"],
-                  "properties": {
-                    "name": { "type": "string" },
-                    "content": { "type": "string" }
-                  }
-                }
-                """)!.AsObject(),
-            Output = new ToolOutputDefinition(
-                JsonNode.Parse("""{"type":"object"}""")!.AsObject(),
-                (_, _) => [new TextBlock("written")]),
-            Execute = (args, _) =>
-            {
-                var name = args.GetProperty("name").GetString() ?? "";
-                File.WriteAllText(Path.Combine(Root, name), args.GetProperty("content").GetString() ?? "");
-                return Task.FromResult<object?>(new JsonObject());
-            },
-        };
-
-        public void Dispose()
-        {
-            if (Directory.Exists(Root))
-                Directory.Delete(Root, true);
-        }
-
-        private sealed class AllowAll : IApprovalService
-        {
-            public Task<ApprovalOutcome> Request(ApprovalRequest request, CancellationToken signal)
-                => Task.FromResult(ApprovalOutcome.AllowedOnce);
-            public bool IsDenied(IAgent agent) => false;
-        }
+        var fixture = new SettingsToolFixture(Good);
+        fixture.Tools.Register(WriterTool(fixture));
+        return fixture;
     }
+
+    private static Task<ToolExecutionResult> Write(SettingsToolFixture fixture, string name, string content)
+        => fixture.ExecuteAsync(WriterName, $$"""{"name":"{{name}}","content":{{JsonSerializer.Serialize(content)}}}""");
+
+    private static ToolDefinition WriterTool(SettingsToolFixture fixture) => new()
+    {
+        Name = WriterName,
+        Description = "Writes a file next to settings.yaml; stands in for any tool with write access (MCP, plugin, bash).",
+        Parameters = JsonNode.Parse("""
+            {
+              "type": "object",
+              "required": ["name", "content"],
+              "properties": {
+                "name": { "type": "string" },
+                "content": { "type": "string" }
+              }
+            }
+            """)!.AsObject(),
+        Output = new ToolOutputDefinition(
+            JsonNode.Parse("""{"type":"object"}""")!.AsObject(),
+            (_, _) => [new TextBlock("written")]),
+        Execute = (args, _) =>
+        {
+            var name = args.GetProperty("name").GetString() ?? "";
+            File.WriteAllText(Path.Combine(fixture.Root, name), args.GetProperty("content").GetString() ?? "");
+            return Task.FromResult<object?>(new JsonObject());
+        },
+    };
 }
