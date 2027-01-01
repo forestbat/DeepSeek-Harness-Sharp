@@ -99,15 +99,37 @@ public static class ThemeService
                 "#E0EFE4", "#F2F7F3", "#E4F2E8"),
         };
 
+    private static string _currentPalette = GuiSettings.PaletteCoral;
+    private static bool _variantHooked;
+
     public static void Apply(Application app, GuiSettingsSnapshot settings)
     {
+        _currentPalette = settings.ThemePalette;
+        if (!_variantHooked)
+        {
+            _variantHooked = true;
+            // 深浅变体被外部切换(系统主题/测试)时, 按新变体重刷当前配色,
+            // 否则调色板画刷会盖住另一变体的语义色, 深浅看起来完全一样。
+            app.ActualThemeVariantChanged += (_, _) =>
+            {
+                var isDark = app.ActualThemeVariant != ThemeVariant.Light;
+                var p = Palettes.GetValueOrDefault((_currentPalette, isDark))
+                    ?? Palettes[(GuiSettings.PaletteCoral, isDark)];
+                ApplyPalette(app, p);
+            };
+        }
         app.RequestedThemeVariant = settings.Theme.Trim().ToLowerInvariant() switch
         {
             GuiSettings.ThemeLight => ThemeVariant.Light,
             GuiSettings.ThemeSystem => ThemeVariant.Default,
             _ => ThemeVariant.Dark,
         };
-        var dark = app.ActualThemeVariant != ThemeVariant.Light;
+        var dark = settings.Theme.Trim().ToLowerInvariant() switch
+        {
+            GuiSettings.ThemeLight => false,
+            GuiSettings.ThemeSystem => app.ActualThemeVariant != ThemeVariant.Light,
+            _ => true,
+        };
         var palette = Palettes.GetValueOrDefault((settings.ThemePalette, dark))
             ?? Palettes[(GuiSettings.PaletteCoral, dark)];
         ApplyPalette(app, palette);
