@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Dsh.Sandbox" />
+    <InternalsVisibleTo Include="Dsh.NtfsOffline.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Dsh.Runtime\Dsh.Runtime.csproj" />
+  </ItemGroup>
+</Project>

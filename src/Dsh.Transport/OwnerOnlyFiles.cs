@@ -20,6 +20,18 @@ public static class OwnerOnlyFiles
     /** Writes a new owner-only file, replacing whatever was at the path. */
     public static void Write(string path, string contents) => Dsh.Runtime.OwnerOnlyStorage.Write(path, contents);
 
+    /**
+     * Writes a file that an OS sandbox must read or rewrite.
+     * Unix keeps owner-only mode; Windows uses the directory's inherited ACL so AppContainer SID grants can reach the file.
+     */
+    public static void WriteForSandbox(string path, string contents)
+    {
+        if (OperatingSystem.IsWindows())
+            File.WriteAllText(path, contents);
+        else
+            Write(path, contents);
+    }
+
     public static void Write(string path, ReadOnlySpan<byte> contents) => Dsh.Runtime.OwnerOnlyStorage.Write(path, contents);
 
     /** Atomically replaces an owner-only file via a restricted sibling temporary file. */

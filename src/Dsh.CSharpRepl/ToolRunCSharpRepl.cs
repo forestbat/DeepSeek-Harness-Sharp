@@ -34,6 +34,7 @@ public static class ToolRunCSharpRepl
             Description = "Evaluate C# using the independently installed CSharpRepl frontend and return stdout, stderr and the final expression. "
                 + "Submit one complete multiline C# script; declarations and state are shared within that program, not between calls. "
                 + "The process receives the program through redirected stdin followed by EOF, without an interactive prompt. "
+                + "Without workdir the program runs in a fresh private scratch directory that is deleted after the call. "
                 + "This uses the ordinary CSharpRepl frontend, not the run_code tool SDK. "
                 + "Compilation and runtime failures are reported as tool errors with the frontend's output. "
                 + "CSharpRepl must already be installed; it is never downloaded automatically."
@@ -46,14 +47,14 @@ public static class ToolRunCSharpRepl
                   "properties": {
                     "code": { "type": "string", "description": "Complete C# script, optionally ending in an expression to print." },
                     "description": { "type": "string", "description": "Short description of what the program does." },
-                    "workdir": { "type": "string", "description": "Working directory, relative to the session directory when not absolute." },
+                    "workdir": { "type": "string", "description": "Working directory, relative to the session directory when not absolute. Omit to run in a fresh private scratch directory that is deleted after the call; a large directory is granted recursively before the sandbox starts." },
                     "timeoutMs": { "type": "number", "description": "Wall-clock timeout in milliseconds, default 120000, maximum 600000." }
                   }
                 }
                 """)!.AsObject(),
             Output = new ToolOutputDefinition(OutputSchema, (_, value) => [new TextBlock(Render(value))]),
             Execute = (args, exec) => ExecuteAsync(args, exec, subprocess, command),
-            WriteTargets = (args, exec) => [Workdir(args, exec)],
+            WriteTargets = (args, exec) => ExplicitWorkdir(args, exec) is { } workdir ? [workdir] : [],
             IsConcurrencySafe = _ => false,
         });
     }
@@ -95,9 +96,9 @@ public static class ToolRunCSharpRepl
         var code = args.GetProperty("code").GetString();
         if (string.IsNullOrWhiteSpace(code))
             throw new ArgumentException("run_csharp_repl requires a non-empty code string");
-        var workdir = Workdir(args, exec);
-        if (!Directory.Exists(workdir))
-            throw new ArgumentException($"invalid workdir: directory does not exist: {workdir}");
+        var explicitWorkdir = ExplicitWorkdir(args, exec);
+        if (explicitWorkdir is not null && !Directory.Exists(explicitWorkdir))
+            throw new ArgumentException($"invalid workdir: directory does not exist: {explicitWorkdir}");
         var timeoutMs = Timeout(args);
         string executable;
         try
@@ -112,6 +113,8 @@ public static class ToolRunCSharpRepl
                 "CSHARP_REPL_MISSING");
         }
 
+        using var scratch = explicitWorkdir is null ? ScriptScratchDirectory.Create() : null;
+        var workdir = explicitWorkdir ?? scratch!.Path;
         using var status = new CSharpReplExitStatus();
         using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(timeoutMs));
         using var fused = CancellationTokenSource.CreateLinkedTokenSource(exec.Signal, timeout.Token);
@@ -122,6 +125,9 @@ public static class ToolRunCSharpRepl
             KeepStandardInputOpen = true,
             Signal = fused.Token,
             AdditionalWritablePaths = [Path.GetDirectoryName(status.PreloadPath)!],
+            // CSharpRepl 0.9.4 reads OPENAI_API_KEY from HKCU\Environment when the process value is unset,
+            // and the LPAC AppContainer cannot open that key. An empty process value keeps AI completion off.
+            Env = new Dictionary<string, string?> { ["OPENAI_API_KEY"] = "" },
         }, exec);
         try
         {
@@ -195,14 +201,14 @@ public static class ToolRunCSharpRepl
         return (long)Math.Clamp(value, 1, MaxTimeoutMs);
     }
 
-    private static string Workdir(JsonElement args, ToolRunContext exec)
+    private static string? ExplicitWorkdir(JsonElement args, ToolRunContext exec)
     {
-        var root = exec.Agent?.Session.WorkingDirectory ?? Environment.CurrentDirectory;
         if (!args.TryGetProperty("workdir", out var element))
-            return Path.GetFullPath(root);
+            return null;
         var value = element.GetString();
         if (string.IsNullOrWhiteSpace(value))
             throw new ArgumentException("workdir must be a non-empty directory path");
+        var root = exec.Agent?.Session.WorkingDirectory ?? Environment.CurrentDirectory;
         return Path.GetFullPath(value, root);
     }
 

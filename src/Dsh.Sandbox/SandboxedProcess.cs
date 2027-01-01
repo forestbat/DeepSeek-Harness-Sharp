@@ -21,6 +21,8 @@ public sealed record SandboxProcessOptions
     public bool AllowNetwork { get; init; }
     /// <summary>Windows controls the Job process count; macOS rejects true, while Linux owns descendants through a PID namespace.</summary>
     public bool AllowChildProcesses { get; init; }
+    /// <summary>Windows reuses one stable per-user AppContainer profile/SID and keeps applied grants for later launches.</summary>
+    public bool PersistentSandboxIdentity { get; init; }
 }
 
 public static class SandboxedProcess
