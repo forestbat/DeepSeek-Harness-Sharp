@@ -403,6 +403,7 @@ public sealed class SubagentViewModelTests
         parent.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
 
         await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        await viewModel.ProjectionCompleted;
         await viewModel.Subagents.RefreshAsync();
 
         var card = Assert.Single(viewModel.Messages, message => message.IsSubagentTool);

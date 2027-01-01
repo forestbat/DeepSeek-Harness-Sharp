@@ -26,6 +26,7 @@ internal static class LspNodeTool
                     ["line"] = LspToolSupport.LineParameter(),
                     ["character"] = LspToolSupport.CharacterParameter(),
                     ["up"] = LspToolSupport.NumberParameter($"Ancestor levels to return (default {DefaultUp})."),
+                    ["wait_ms"] = LspToolSupport.WaitParameter(),
                 },
                 "path",
                 "line"),
@@ -41,7 +42,7 @@ internal static class LspNodeTool
         var position = LspToolSupport.Anchor(args, document);
         var (workspace, _) = session.Resolve(args, call);
         var up = Math.Max(1, LspToolSupport.Int(args, "up", DefaultUp));
-        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
+        var snapshot = await LspToolSupport.WaitForReadyAsync(workspace, path, args, call.Signal).ConfigureAwait(false);
         var pending = workspace.PendingWork(path);
         var node = snapshot.Syntax.FindAt(position);
         var scopes = await workspace.GetScopesAsync(path, null, call.Signal).ConfigureAwait(false);

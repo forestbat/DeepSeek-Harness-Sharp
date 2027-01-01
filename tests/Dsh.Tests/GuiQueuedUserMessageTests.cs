@@ -29,6 +29,7 @@ public sealed class GuiQueuedUserMessageTests
 
             // 视图模型都留到最后: 释放它会把手里那份 fleet 一起关掉, 而下面还要再开几次会话。
             var running = new MainViewModel(environment.App, await environment.OpenChatAsync());
+            await running.ProjectionCompleted;
             var queued = Assert.Single(running.Messages, message => message.IsQueued);
             Assert.Equal(MessageViewModel.QueuedRoleLabel, queued.RoleLabel);
             Assert.Equal("你", queued.Role);
@@ -40,6 +41,7 @@ public sealed class GuiQueuedUserMessageTests
             session.Append(new UserMessagePayload(MessageFactory.CreateUserText(QueuedText)), new SurfaceOp.Append());
 
             var claimed = new MainViewModel(environment.App, await environment.OpenChatAsync());
+            await claimed.ProjectionCompleted;
             Assert.DoesNotContain(claimed.Messages, message => message.IsQueued);
             var user = Assert.Single(claimed.Messages, message => message.Kind == MessageKind.User);
             Assert.Equal(QueuedText, user.Text);
@@ -48,10 +50,12 @@ public sealed class GuiQueuedUserMessageTests
             // 用户按停: 宿主按 keepInbox=false 清空队列, 已经画出来的排队气泡也得跟着收掉。
             environment.Agent.Inbox.Append(InboxTargets.NextTurn, MessageFactory.CreateUserText("按停之后作废"));
             var again = new MainViewModel(environment.App, await environment.OpenChatAsync());
+            await again.ProjectionCompleted;
             Assert.Single(again.Messages, message => message.IsQueued);
 
             environment.Agent.Inbox.Clear();
             var cleared = new MainViewModel(environment.App, await environment.OpenChatAsync());
+            await cleared.ProjectionCompleted;
             Assert.DoesNotContain(cleared.Messages, message => message.IsQueued);
         });
 
@@ -69,6 +73,7 @@ public sealed class GuiQueuedUserMessageTests
             // 只关会话不释放视图模型: 释放它会把环境共用的 fleet 一起关掉, 后面还要再开一次。
             var first = await environment.OpenChatAsync(id, cache);
             var fresh = new MainViewModel(environment.App, first);
+            await fresh.ProjectionCompleted;
             Assert.Single(fresh.Messages, message => message.IsQueued);
             await fresh.SaveProjectionAsync();
             first.Dispose();
@@ -84,6 +89,7 @@ public sealed class GuiQueuedUserMessageTests
             var second = await environment.OpenChatAsync(id, cache);
             Assert.NotNull(second.CachedProjection);
             var restored = new MainViewModel(environment.App, second);
+            await restored.ProjectionCompleted;
             var queued = Assert.Single(restored.Messages, message => message.IsQueued);
             Assert.Equal(QueuedText, queued.Text);
         });

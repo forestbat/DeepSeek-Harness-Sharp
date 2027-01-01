@@ -35,6 +35,7 @@ internal static class LspReferencesTool
                     ["character"] = LspToolSupport.CharacterParameter(),
                     ["include_declaration"] = LspToolSupport.BooleanParameter("Include the declaration itself, default true.", true),
                     ["scope"] = LspToolSupport.StringParameter("document or workspace; defaults to workspace."),
+                    ["wait_ms"] = LspToolSupport.WaitParameter(),
                     ["limit"] = LspToolSupport.NumberParameter($"Page size (default {DefaultLimit})."),
                     ["cursor"] = LspToolSupport.NumberParameter("Offset to continue from, as returned by next."),
                 },
@@ -49,9 +50,11 @@ internal static class LspReferencesTool
         var reference = LspToolSupport.ReadDocumentAsync(path, call, LspToolSession.LanguageOf(path));
         var position = LspToolSupport.Anchor(args, await reference.ConfigureAwait(false));
         var (workspace, _) = session.Resolve(args, call);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var includeDeclaration = LspToolSupport.Bool(args, "include_declaration", true);
         var documentOnly = string.Equals(LspJson.String(args, "scope"), "document", StringComparison.OrdinalIgnoreCase);
+        var snapshot = documentOnly
+            ? await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false)
+            : await LspToolSupport.WaitForReadyAsync(workspace, path, args, call.Signal).ConfigureAwait(false);
         // 只在本文件里找高亮时不依赖索引, 服务器加载期间也不会不完整。
         var pending = documentOnly ? null : workspace.PendingWork(path);
         string? failure = null;

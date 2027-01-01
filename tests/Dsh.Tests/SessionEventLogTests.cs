@@ -268,6 +268,86 @@ public sealed class SessionEventLogTests : IDisposable
             Assert.Equal(index, log[index].Seq);
     }
 
+    /**
+     * 流式接段 + 边投影边放前缀: 索引被放空之后再来一段(与已放掉的部分重叠), 这一段的起点不能往回退 ——
+     * 退了就会把已经投影过的事件重新摆回索引, 投影于是把它们再放一遍(顺序乱掉、消息变少)。
+     */
+    [Fact]
+    public void Streaming_AppendSlice_AfterPrefixReleased_DoesNotRewind()
+    {
+        var (root, header, total) = Store();
+        using var store = new JsonlSessionPersistence(root);
+        var slices = ReadSlices(store, header.Id, total, pageEvents: 4_000);
+        Assert.True(slices.Count >= 3);
+        var streamed = SessionEventLog.Streaming();
+        Assert.True(streamed.AppendSlice(slices[0]));
+        Assert.Equal(slices[0].EventCount, streamed.Count);
+        // 投影把整段消费完并把前缀放掉(索引空了)。
+        streamed.RemovePrefix(streamed.Count);
+        Assert.Equal(0, streamed.Count);
+        // 已经放掉的那一段再送一次: 一条也不收(不能因为索引空了就从头再来一遍)。
+        Assert.False(streamed.AppendSlice(slices[0]));
+        Assert.Equal(0, streamed.Count);
+        // 下一段照常接上, 起点就是已放掉的那个终点。
+        var next = slices[1];
+        Assert.True(streamed.AppendSlice(next));
+        var firstSeq = slices[0].FromSeq + slices[0].EventCount;
+        Assert.Equal(firstSeq, streamed[0].Seq);
+        Assert.Equal(next.FromSeq + next.EventCount - firstSeq, streamed.Count);
+        Assert.True(streamed.AppendSlice(slices[2]));
+        Assert.Equal(firstSeq, streamed.Coverage[0].Start);
+    }
+
+    /** 流式接段: 段陆续到手逐个接进空索引, 条数一路长上来, 最终与整段建索引给出同一份历史。 */
+    [Fact]
+    public void Streaming_AppendSlice_GrowsTheIndexIntoSameHistory()
+    {
+        var (root, header, total) = Store();
+        using var store = new JsonlSessionPersistence(root);
+        var slices = ReadSlices(store, header.Id, total, pageEvents: 3_000);
+        var streamed = SessionEventLog.Streaming();
+        Assert.Equal(0, streamed.Count);
+        var arrived = 0L;
+        foreach (var slice in slices)
+        {
+            Assert.True(streamed.AppendSlice(slice));
+            arrived = Math.Max(arrived, slice.FromSeq + slice.EventCount);
+            Assert.Equal(arrived, streamed.Count);
+        }
+        // 相邻切片多带的那几条仍然被裁掉(与 TryFromSlices 同一条规则)。
+        Assert.Equal(total, streamed.Count);
+        Assert.True(streamed.IsPaged);
+        var eager = EagerBySeq(store, header.Id, total);
+        for (var index = 0; index < total; index += 311)
+        {
+            Assert.Equal(eager[index].Seq, streamed[index].Seq);
+            Assert.Equal(eager[index].Type, streamed[index].Type);
+            Assert.Equal(eager[index].Data, streamed[index].Data);
+        }
+        // 已经覆盖过的段再送一次, 一条也不重复收。
+        Assert.False(streamed.AppendSlice(slices[0]));
+        Assert.Equal(total, streamed.Count);
+    }
+
+    /** 某一段没取回来时索引里留空位(覆盖区间报出缺口), 后面的段照常接上去。 */
+    [Fact]
+    public void Streaming_AppendSlice_LeavesAHoleWhenAMiddleSliceIsMissing()
+    {
+        var (root, header, total) = Store();
+        using var store = new JsonlSessionPersistence(root);
+        var slices = ReadSlices(store, header.Id, total, pageEvents: 5_000);
+        Assert.True(slices.Count >= 4);
+        var streamed = SessionEventLog.Streaming();
+        Assert.True(streamed.AppendSlice(slices[0]));
+        Assert.True(streamed.AppendSlice(slices[2]));
+        var coverage = streamed.Coverage;
+        Assert.Equal(2, coverage.Count);
+        Assert.Equal(slices[0].FromSeq + slices[0].EventCount, coverage[0].End);
+        Assert.Equal(slices[2].FromSeq, coverage[1].Start);
+        Assert.False(streamed.Covers(coverage[0].End));
+        Assert.True(streamed.Covers(slices[2].FromSeq));
+    }
+
     private List<RemoteLogSlice> ReadSlices(JsonlSessionPersistence store, SessionId id, long total, int pageEvents)
     {
         var slices = new List<RemoteLogSlice>();

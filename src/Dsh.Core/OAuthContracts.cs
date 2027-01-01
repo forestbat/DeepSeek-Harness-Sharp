@@ -1,3 +1,4 @@
+using System.Text;
 using Dsh.Llm;
 
 namespace Dsh.Core;
@@ -52,7 +53,16 @@ public sealed record OAuthFlowLoginRequest(
     string? ClientId = null,
     string? ClientSecret = null,
     string? ProjectId = null,
-    bool AllowManualFallback = true);
+    bool AllowManualFallback = true)
+{
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append(
+            $"AccountKey = {AccountKey}, Label = {Label}, ClientId = {ClientId}, "
+            + $"ClientSecret = {(ClientSecret is null ? "null" : "***")}, ProjectId = {ProjectId}, AllowManualFallback = {AllowManualFallback}");
+        return true;
+    }
+}
 
 /** Immutable UI snapshot of one provider's current OAuth login state and stored accounts. */
 public sealed record OAuthFlowSnapshot(

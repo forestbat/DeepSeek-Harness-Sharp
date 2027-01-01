@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Avalonia.Threading;
 using Dsh.Core;
 using Dsh.RemoteHost.Client;
@@ -20,6 +21,9 @@ public sealed class HostChatSession : IDisposable
 {
     private readonly CancellationTokenSource _lifetime = new();
     private CancellationTokenSource? _subscription;
+    /** 整段历史的下载进度(流式打开): 段陆续到手, 投影按批推进到尽头就等它。 */
+    private HistoryStream? _historyStream;
+
     /**
      * 整段历史: 大日志走**惰性段**(索引常驻、负载按需), 小日志与老路径是单段物化。
      * 两种形态的列表语义完全一样(条数、逐条序号), 差别只在"取第 i 条时要不要解那一段字节"。
@@ -31,6 +35,13 @@ public sealed class HostChatSession : IDisposable
     private bool _observeBatches;
     /** 最近一次投递给宿主的本地模型档案: 每条消息都要把凭据重新投递一次, 宿主重启后由此自愈。 */
     private LocalModelProfile? _profile;
+    /**
+     * 宿主接上会话的请求(打开/切换时与取历史并行发出)。
+     *
+     * 冷恢复一份大日志很慢, 而界面要的历史与它无关 —— 于是先显示历史, 等它只在订阅实时流之前。
+     * 被取代的切换不写它(与其它切换字段同一段里写), 日志里因此不会串会话。
+     */
+    private Task<RemoteSessionSummary>? _resume;
     /** 投影缓存: 命中时整段历史不必解析, 只补缓存之后的增量事件。 */
     private readonly ProjectionCache? _projections;
     /** 下一条事件的序号。是字段而不是"列表末条 + 1": 列表可能整段没取(投影缓存命中)或被卸载。 */
@@ -107,6 +118,22 @@ public sealed class HostChatSession : IDisposable
     public string? HistoryIncomplete { get; private set; }
 
     /**
+     * 整段历史是否已经全部取到手(流式打开时, 段是陆续到的)。
+     *
+     * 只为"等历史到手再断言"的调用方存在(基准与测试): 界面那条路不等它 —— `HistoryBatchesAsync`
+     * 按批推进, 走到已到手的尽头就等下一段, 首屏因此只等第一段。
+     */
+    public Task HistoryReadyAsync() => _historyStream?.Ready ?? Task.CompletedTask;
+
+    /** 接上新的历史流: 上一个会话的流取消掉, 这一份跟着本会话的生命周期取消。 */
+    private void StartHistoryStream(HistoryStream? stream)
+    {
+        _historyStream?.Cancel();
+        _historyStream = stream;
+        stream?.Bind(_lifetime.Token);
+    }
+
+    /**
      * 换好会话、等界面把历史投影出来: 订阅方返回的 Task 完成时, 整段历史已经进视图模型。
      *
      * 契约是"投影完再开始跟进实时流" —— 两者交错会让序号游标一会儿跳到新事件、一会儿回到旧批次。
@@ -147,32 +174,39 @@ public sealed class HostChatSession : IDisposable
         RemoteSessionSummary info;
         LoadedHistory loaded;
         IReadOnlyList<RemoteCommandDescriptor> commands;
+        Task<RemoteSessionSummary>? resume = null;
         if (sessionId is not null)
         {
-            // 接上会话与取历史互不依赖, 并行发出去; 打开是两者的较大者, 不是和。
-            // 列命令依赖"会话已经接上"(宿主按会话查命令), 所以排在 resume 之后 —— 它本身很便宜。
-            var resumeTask = lease.Client.ResumeSessionAsync(sessionId, cancellationToken);
+            // 接上会话与取历史互不依赖, 两个请求同时发出; 列命令只用于输入 "/" 时的补全, 失败时留空。
+            // resume 自己慢慢做(宿主冷恢复一份大日志很慢): 历史到手就足以显示会话, 等它只在订阅实时流之前。
+            resume = lease.Client.ResumeSessionAsync(sessionId, cancellationToken);
             var loadTask = LoadSnapshotAsync(lease.Client, MachineSpec.LocalName, sessionId, projections, cancellationToken);
-            info = await resumeTask.ConfigureAwait(false);
-            var commandsTask = lease.Client.SessionEditing.ListSessionCommandsAsync(sessionId, cancellationToken);
+            var commandsTask = TryListCommandsAsync(lease.Client, sessionId, cancellationToken);
             loaded = await loadTask.ConfigureAwait(false);
             commands = await commandsTask.ConfigureAwait(false);
+            info = SummaryOf(loaded.Snapshot.Header);
         }
         else
         {
             info = await OpenRecentOrCreateAsync(lease.Client, cwd, cancellationToken).ConfigureAwait(false);
             loaded = await LoadSnapshotAsync(lease.Client, MachineSpec.LocalName, info.Id, projections, cancellationToken).ConfigureAwait(false);
-            commands = await lease.Client.SessionEditing.ListSessionCommandsAsync(info.Id, cancellationToken).ConfigureAwait(false);
+            commands = await TryListCommandsAsync(lease.Client, info.Id, cancellationToken).ConfigureAwait(false);
         }
         var chat = new HostChatSession(
             fleet, MachineSpec.LocalName, HostSessionKinds.Harness, info, loaded.Snapshot, loaded.Log, loaded.Cached, projections,
             loaded.Incomplete);
         chat.Commands = commands;
+        chat._resume = resume;
+        chat.StartHistoryStream(loaded.Stream);
         chat._openMs = clock.ElapsedMilliseconds;
         chat._switchPhaseMs = $"open total_ms={chat._openMs} events={loaded.Snapshot.TotalEventCount}"
-            + $" cached={loaded.Cached is not null}";
+            + $" cached={loaded.Cached is not null} {loaded.Timing}".TrimEnd();
         return chat;
     }
+
+    /** 还没等到宿主 resume 的会话摘要: 表头已经到手, 界面先按它显示; resume 回来之后换成宿主给的那份。 */
+    private static RemoteSessionSummary SummaryOf(SessionHeader header)
+        => new(header, "", header.CreatedAt, header.CreatedAt);
 
     /**
      * 打开时带哪些历史: **整段**。
@@ -195,53 +229,129 @@ public sealed class HostChatSession : IDisposable
         CancellationToken cancellationToken,
         string variant = "")
     {
+        var timing = new LoadTiming();
         if (client is not RemoteHostClient paged)
-            return new LoadedHistory(await client.GetSessionSnapshotAsync(id, cancellationToken).ConfigureAwait(false), null, null, null);
+            return new LoadedHistory(await client.GetSessionSnapshotAsync(id, cancellationToken).ConfigureAwait(false), null, null, null, timing.ToString());
         // 缓存已覆盖到 NextSeq 时直接从 NextSeq-1 探一条: 一次往返同时拿到表头/修订/总数与锚点事件,
         // 否则从 0 探表头。高延迟下少一个串行往返就是少几十毫秒。
         var cachedNext = projections?.PeekNextSeq(machine, id, variant);
         var probeFrom = cachedNext is > 0 ? cachedNext.Value - 1 : 0;
         var head = await paged.GetSessionSnapshotRangeAsync(id, probeFrom, 1, cancellationToken).ConfigureAwait(false);
+        timing.Mark("probe");
         var total = head.TotalEventCount;
-        if (await TryRestoreAsync(paged, machine, id, head, cachedNext, projections, cancellationToken, variant).ConfigureAwait(false) is { } restored)
-            return restored;
-        // 大日志/字节路: 日志字节只取一次, 既能建惰性索引, 也能直接解析整段前缀, 不再重复拉同一批字节。
-        if (head.LogLength > 0 && total > 0 && paged.Supports(HostProtocol.LogChunkCapability))
+        if (await TryRestoreAsync(paged, machine, id, head, cachedNext, projections, cancellationToken, variant, timing).ConfigureAwait(false) is { } restored)
+            return restored with { Timing = timing.ToString() };
+        // 大日志/字节路: 先取第一段 —— 它已经装下整份日志(小日志)就直接解析成事件走同步路径,
+        // 装不下才交给流式取回: 后面的段陆续到手并接进索引, 首屏因此只等第一段。
+        // 段按**事件序号**切(不是字节偏移): 后台合并帧会改字节偏移, 序号不会, 于是收拾与打开可以并行。
+        if (total > 0 && paged.Supports(HostProtocol.LogSliceCapability))
         {
-            var chunks = await RemoteHistoryLoader.LoadChunksAsync(paged, id, head.LogLength, cancellationToken).ConfigureAwait(false);
-            if (await TryOpenBytesAsync(paged, id, head, total, chunks, cancellationToken).ConfigureAwait(false) is { } opened)
-                return opened;
+            var lanes = RemoteHistoryLoader.LaneCount(total);
+            var perLane = (int)Math.Min(RemoteHistoryLoader.LaneShare(total), total);
+            var first = await RemoteHistoryLoader.FetchSliceAsync(paged, id, 0, perLane, cancellationToken)
+                .ConfigureAwait(false);
+            timing.Mark("firstSlice");
+            if (first is not null)
+            {
+                // 第一段之后还有没有可取的段: 问一下第二路。取不到说明盘上的日志到这一段就到头了
+                // (小日志, 或者剩下的只有还没落盘的尾巴), 那就不必流式 —— 整段解析回同步路径。
+                var second = lanes > 1 && perLane < total
+                    ? await RemoteHistoryLoader.FetchSliceAsync(paged, id, perLane,
+                        (int)Math.Min(perLane, total - perLane), cancellationToken).ConfigureAwait(false)
+                    : null;
+                if (second is null)
+                {
+                    timing.Mark("parse");
+                    var events = SessionLogSliceParser.ParseParallel(first.Bytes, first.FromSeq);
+                    var sliced = new RemoteSessionSnapshot(first.Header, events, total, first.ApprovalPolicy)
+                    {
+                        LogLength = head.LogLength,
+                        LogRevision = head.LogRevision,
+                    };
+                    var completed = await CompleteWithUnflushedTailAsync(paged, id, sliced, total, cancellationToken)
+                        .ConfigureAwait(false);
+                    return new LoadedHistory(
+                        completed.Snapshot with { LogLength = head.LogLength, LogRevision = head.LogRevision }, null, null,
+                        completed.Incomplete, timing.ToString());
+                }
+                var log = SessionEventLog.Streaming();
+                log.AppendSlice(first);
+                log.AppendSlice(second);
+                // 已经覆盖到哪一条: 后到的段接在它后面就是连续的, 跳到它前面去就是缺口(那一段没取回来)。
+                var covered = Math.Max(first.FromSeq + first.EventCount, second.FromSeq + second.EventCount);
+                var stream = new HistoryStream();
+                _ = PumpHistoryAsync(paged, id, total, covered, firstLane: 2, log, stream);
+                timing.Mark("stream");
+                return new LoadedHistory(head with { Events = [] }, log, null, null, timing.ToString(), stream);
+            }
         }
         var load = await LoadWholeHistoryAsync(paged, head, total, cancellationToken).ConfigureAwait(false);
+        timing.Mark("whole");
         // 整段取回来的那份没有修订(切片只带事件): 从表头那一页补上, 供下次写缓存用。
         return new LoadedHistory(
-            load.Snapshot with { LogLength = head.LogLength, LogRevision = head.LogRevision }, null, null, load.Incomplete);
+            load.Snapshot with { LogLength = head.LogLength, LogRevision = head.LogRevision }, null, null, load.Incomplete,
+            timing.ToString());
     }
 
-    /** 用已取回的日志字节段打开历史: 多段走惰性索引, 单段/退化帧直接解析并补齐未落盘尾巴。 */
-    private static async Task<LoadedHistory?> TryOpenBytesAsync(
+    /**
+     * 把整份历史剩下的段**按段**取回来并接进索引: 每段到手就接进去并唤醒等着的投影。
+     *
+     * 取不全(某一段取不回来/哈希不符)时其余各段照常交付, 缺口按**到达顺序**记下来(不能拿索引的覆盖区间去算:
+     * 投影边消费边放掉前缀, 那时代理区间里已经不含前面那些段了);
+     * 落盘批量里还没写下去的尾巴按序号从活会话补上。整条流结束时把"为什么没取全"记在 `Incomplete` 里。
+     */
+    private static async Task PumpHistoryAsync(
         RemoteHostClient client,
         string id,
-        RemoteSessionSnapshot head,
         long total,
-        IReadOnlyList<RemoteLogChunk>? chunks,
-        CancellationToken cancellationToken)
+        long covered,
+        int firstLane,
+        SessionEventLog log,
+        HistoryStream stream)
     {
-        if (chunks is not { Count: > 0 })
-            return null;
-        if (await TryOpenPagedAsync(client, id, total, chunks, cancellationToken).ConfigureAwait(false) is { } opened)
-            return opened with { Snapshot = opened.Snapshot with { LogLength = head.LogLength, LogRevision = head.LogRevision } };
-        if (RemoteHistoryLoader.ParseWhole(chunks) is not { } events)
-            return null;
-        var first = chunks[0];
-        var sliced = new RemoteSessionSnapshot(first.Header, events, total, first.ApprovalPolicy)
+        string? incomplete = null;
+        var cancellationToken = stream.Cancellation.Token;
+        try
         {
-            LogLength = head.LogLength,
-            LogRevision = head.LogRevision,
-        };
-        var completed = await CompleteWithUnflushedTailAsync(client, id, sliced, total, cancellationToken).ConfigureAwait(false);
-        return new LoadedHistory(
-            completed.Snapshot with { LogLength = head.LogLength, LogRevision = head.LogRevision }, null, null, completed.Incomplete);
+            await foreach (var slice in RemoteHistoryLoader
+                .StreamSlicesAsync(client, id, total, firstLane, cancellationToken).ConfigureAwait(false))
+            {
+                // 这一段与已覆盖的接不上(某一段没取回来): 缺的那一截当场按序号从活会话补上, 而不是留着缺口 ——
+                // 少一截历史在界面上看不出来(消息就是少了几条), 补回来才与"整段读"一致。
+                if (slice.FromSeq > covered)
+                {
+                    var missing = slice.FromSeq - covered;
+                    var (filled, gap) = await FetchRangeAsync(client, id, covered, missing, cancellationToken)
+                        .ConfigureAwait(false);
+                    log.Fill(filled);
+                    stream.Arrived();
+                    if (gap is not null || filled.Count != missing)
+                        incomplete ??= gap ?? $"会话历史缺 {missing} 条(从 #{covered} 起)";
+                }
+                covered = Math.Max(covered, slice.FromSeq + slice.EventCount);
+                log.AppendSlice(slice);
+                stream.Arrived();
+            }
+            if (covered < total)
+            {
+                var (tail, gap) = await FetchRangeAsync(client, id, covered, total - covered, cancellationToken)
+                    .ConfigureAwait(false);
+                log.Append(tail);
+                incomplete ??= gap ?? (log.Count == total ? null : $"会话历史只取到 {log.Count} 条(应有 {total} 条)");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            incomplete ??= "会话历史还没取完就被取消了";
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or FormatException)
+        {
+            incomplete ??= $"会话历史取回失败: {error.Message}";
+        }
+        finally
+        {
+            stream.Finish(incomplete);
+        }
     }
 
     /**
@@ -261,11 +371,14 @@ public sealed class HostChatSession : IDisposable
         long? probeNextSeq,
         ProjectionCache? projections,
         CancellationToken cancellationToken,
-        string variant = "")
+        string variant,
+        LoadTiming timing)
     {
         if (projections is null || head.LogLength <= 0)
             return null;
-        if (projections.TryLoad(machine, id, head.LogLength, head.TotalEventCount, variant) is not { } cached)
+        var cached = projections.TryLoad(machine, id, head.LogLength, head.TotalEventCount, variant);
+        timing.Mark("cache_load");
+        if (cached is null)
             return null;
         if (cached.NextSeq > 0)
         {
@@ -276,7 +389,7 @@ public sealed class HostChatSession : IDisposable
         {
             return null;
         }
-        var (delta, incomplete) = await LoadCachedDeltaAsync(client, id, cached, head, cancellationToken).ConfigureAwait(false);
+        var (delta, incomplete) = await LoadCachedDeltaAsync(client, id, cached, head, cancellationToken, timing).ConfigureAwait(false);
         return new LoadedHistory(head with { Events = delta }, null, cached, incomplete);
     }
 
@@ -286,10 +399,11 @@ public sealed class HostChatSession : IDisposable
         string id,
         ProjectionSnapshot cached,
         RemoteSessionSnapshot head,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        LoadTiming timing)
     {
         if (head.TotalEventCount > cached.NextSeq
-            && await ReadDeltaBytesAsync(client, id, cached, head, cancellationToken).ConfigureAwait(false) is { } bytes)
+            && await ReadDeltaBytesAsync(client, id, cached, head, cancellationToken, timing).ConfigureAwait(false) is { } bytes)
             return bytes;
         return await FetchRangeAsync(
             client, id, cached.NextSeq, head.TotalEventCount - cached.NextSeq, cancellationToken).ConfigureAwait(false);
@@ -306,7 +420,8 @@ public sealed class HostChatSession : IDisposable
         string id,
         ProjectionSnapshot cached,
         RemoteSessionSnapshot head,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        LoadTiming timing)
     {
         var deltaBytes = head.LogLength - cached.LogLength;
         if (deltaBytes <= 0)
@@ -314,6 +429,7 @@ public sealed class HostChatSession : IDisposable
         var chunks = await RemoteHistoryLoader
             .LoadRangeAsync(client, id, cached.LogLength, deltaBytes, cancellationToken)
             .ConfigureAwait(false);
+        timing.Mark("delta_fetch");
         if (chunks is not { Count: > 0 })
             return null;
         var total = head.TotalEventCount;
@@ -332,7 +448,10 @@ public sealed class HostChatSession : IDisposable
                     events.Add(sessionEvent);
                     expected += 1;
                     if (expected >= total)
+                    {
+                        timing.Mark("delta_parse");
                         return (events, null);
+                    }
                 }
             }
         }
@@ -340,6 +459,7 @@ public sealed class HostChatSession : IDisposable
         {
             return null;
         }
+        timing.Mark("delta_parse");
         var (tail, incomplete) = await FetchRangeAsync(client, id, expected, total - expected, cancellationToken)
             .ConfigureAwait(false);
         events.AddRange(tail);
@@ -352,7 +472,115 @@ public sealed class HostChatSession : IDisposable
         RemoteSessionSnapshot Snapshot,
         SessionEventLog? Log,
         ProjectionSnapshot? Cached,
-        string? Incomplete);
+        string? Incomplete,
+        string Timing = "",
+        HistoryStream? Stream = null);
+
+    /**
+     * 流式取回的进度信号: 索引里又多了几段、或者整条流结束了。投影按批推进, 走到已到手的尽头就等它 ——
+     * 于是"等整份日志落下来"变成"等第一段"。
+     *
+     * 取回任务有自己的取消(与发起打开的那次请求的 token 无关): 打开返回之后那次请求的 token 就被 dispose 了,
+     * 挂在它上面会让整条流在返回的瞬间断掉。
+     */
+    private sealed class HistoryStream
+    {
+        private readonly Lock _gate = new();
+        private TaskCompletionSource _progress = NewSignal();
+        private bool _complete;
+        private CancellationTokenRegistration _lifetime;
+
+        /** 整条流结束时的说明(null 表示整份都在手上)。 */
+        public string? Incomplete { get; private set; }
+
+        /** 整条流是否已经结束(取齐或失败): 之后索引不再长, 放前缀/下标都对得上了。 */
+        public bool Completed
+        {
+            get
+            {
+                lock (_gate)
+                    return _complete;
+            }
+        }
+
+        public CancellationTokenSource Cancellation { get; } = new();
+
+        /** 整条流结束(取齐或失败)时完成: 等"历史到手"的调用方用它。 */
+        public Task Ready => _ready.Task;
+
+        private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /** 跟着会话生命周期取消: 会话换了/关了, 在途的取回就不必再跑。 */
+        public void Bind(CancellationToken lifetime) => _lifetime = lifetime.Register(static state => ((HistoryStream)state!).Cancel(), this);
+
+        public void Arrived()
+        {
+            TaskCompletionSource previous;
+            lock (_gate)
+            {
+                previous = _progress;
+                _progress = NewSignal();
+            }
+            previous.TrySetResult();
+        }
+
+        public void Finish(string? incomplete)
+        {
+            TaskCompletionSource previous;
+            lock (_gate)
+            {
+                Incomplete = incomplete;
+                _complete = true;
+                previous = _progress;
+                _progress = NewSignal();
+            }
+            previous.TrySetResult();
+            _ready.TrySetResult();
+            _lifetime.Dispose();
+        }
+
+        /** 等到索引里出现下标 index 的事件, 或者整条流已经结束; 返回 false 表示流结束了而它还是没到。 */
+        public async Task<bool> WaitForAsync(SessionEventLog log, int index, CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                Task signal;
+                lock (_gate)
+                {
+                    if (log.Count > index)
+                        return true;
+                    if (_complete)
+                        return false;
+                    signal = _progress.Task;
+                }
+                await signal.WaitAsync(cancellationToken).ConfigureAwait(true);
+            }
+        }
+
+        public void Cancel() => Cancellation.Cancel();
+
+        private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    /**
+     * 打开链路的分段计时: 只有 `total_ms` 看不出是表头探针、取字节、解索引还是投影占了大头。
+     * 每 Mark 一次记下距上一次 Mark 的毫秒数并清零, 于是各段之和就是这一段历史载入的墙钟。
+     */
+    private sealed class LoadTiming
+    {
+        private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
+        private readonly System.Text.StringBuilder _text = new();
+
+        public void Mark(string name)
+        {
+            if (_text.Length > 0)
+                _text.Append(' ');
+            _text.Append(name).Append("_ms=").Append(_clock.ElapsedMilliseconds);
+            _clock.Restart();
+        }
+
+        public override string ToString() => _text.ToString();
+    }
 
     /** 一次历史载入的结果: 连续前缀 + "为什么没取全"(null 表示整段都在手上)。 */
     private sealed record HistoryLoad(RemoteSessionSnapshot Snapshot, string? Incomplete);
@@ -449,49 +677,6 @@ public sealed class HostChatSession : IDisposable
     }
 
 
-
-    /**
-     * 惰性打开: 只把日志字节搬到本地, **不解析**。
-     *
-     * 字节按"总字节 ÷ 本机核数"分成几段并行取(见 `RemoteHistoryLoader.LoadChunksAsync`),
-     * 索引由每段自带的 `FromSeq` / `EventCount`(宿主切帧时算出来的)直接拼出来, 于是打开的成本是
-     * "搬运压缩字节", 与事件条数无关; 折叠推进到哪一段才解哪一段, 解完的段随 LRU 释放。
-     * 落盘批量里还没写下去的尾巴照旧按序号从活会话补上。
-     *
-     * 任何一个前提不成立(段不连续、哈希不符、索引没铺满)都返回 null: 退回整段事件快照这条老路。
-     */
-    private static async Task<LoadedHistory?> TryOpenPagedAsync(
-        RemoteHostClient client,
-        string id,
-        long total,
-        IReadOnlyList<RemoteLogChunk> chunks,
-        CancellationToken cancellationToken)
-    {
-        // 整份日志只够一段时"索引 + 按需"没有可谈的: 直接走整段, 省掉一层惰性。
-        if (RemoteHistoryLoader.ToPagedSlices(chunks, requireMultipleChunks: true) is not { } slices)
-            return null;
-        var covered = slices[^1].FromSeq + slices[^1].EventCount;
-        // 索引以"真正到手多少条"为准, 不以宿主的 TotalEventCount 为准: 后者陈旧时会把多出来的那几条悄悄截掉,
-        // 而索引与日志错位正是后续所有跳号的源头。取不全时照样建索引(缺口由 Coverage 报出来、按区间补),
-        // 只是把它如实说出来, 而不是退回整段物化。
-        if (SessionEventLog.TryFromSlices(slices, covered) is not { } log)
-            return null;
-        string? incomplete = covered > total
-            ? $"宿主报的总数是 {total} 条, 实际取到 {covered} 条"
-            : null;
-        if (covered < total)
-        {
-            var (tail, gap) = await FetchRangeAsync(client, id, covered, total - covered, cancellationToken).ConfigureAwait(false);
-            log.Append(tail);
-            incomplete = gap ?? (log.Count == total ? null : $"会话历史只取到 {log.Count} 条(应有 {total} 条)");
-        }
-        // 切片之间也可能有空档(某一段取不回来): 索引照样能用, 只是要把缺口报出来。
-        if (incomplete is null && Holes(log.Coverage, total) is { Count: > 0 } holes)
-            incomplete = $"会话历史缺 {holes.Sum(hole => hole.Count)} 条(从 #{holes[0].Start} 起)";
-        var first = slices[0];
-        return new LoadedHistory(
-            new RemoteSessionSnapshot(first.Header, [], total, first.ApprovalPolicy), log, null, incomplete);
-    }
 
     /**
      * 取齐整段历史: 从 #0 起按序号续页, 表头/策略取自表头那一页。
@@ -627,25 +812,47 @@ public sealed class HostChatSession : IDisposable
         }
     }
 
+    /**
+     * 订阅实时流, 起点是本地历史的末尾。
+     *
+     * 整份历史还在流式到手时先等它到齐再订阅: 订阅是一条"从某个序号起把剩下的事件推过来"的流,
+     * 起点落在半截就会把已经到手的那段历史再推一遍, 而那批事件会插进正在跑的整段投影里。
+     */
     public void Follow()
     {
         _subscription?.Cancel();
         _subscription = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         var generation = ++_generation;
         _followingMachine = Fleet.Find(_machine)!;
-        _ = FollowAsync(_followingMachine, Info.Id, generation, _subscription.Token);
+        // 订阅起点按**此刻**的历史末尾重算: 整份字节是流式到的, 构造时日志里还只有头几段,
+        // 照那时的末尾订阅就等于从半截开始, 宿主会把剩下的整段历史再推一遍。
+        _nextSeq = Math.Max(_nextSeq, NextSeqOf(_events));
+        _ = FollowAsync(_followingMachine, Info.Id, generation, _subscription.Token, _resume, _historyStream);
     }
 
     public void RefreshConnection()
     {
+        // 还没跟进过的时候不动订阅: 第一次跟进属于"整段历史投影完"那一步(见 MainViewModel.ShowSessionAsync),
+        // 在历史还流式到手的时候提前订阅, 宿主会把剩下的历史再推一遍, 那批事件还会插进正在进行的投影。
+        if (_followingMachine is null)
+            return;
         if (!_lifetime.IsCancellationRequested && !ReferenceEquals(_followingMachine, Fleet.Find(_machine)))
             Follow();
     }
 
+    /** 是否已经在跟这条会话的实时流(第一次跟进发生在整段历史投影完之后)。 */
+    internal bool Following => _followingMachine is not null;
+
     /** 订阅起点: 本地已有的下一条事件。用序号而不是条数: 窗口化/分页快照的列表不从 0 开始。 */
     private long NextSeq => _nextSeq;
 
-    private async Task FollowAsync(IWorkspaceMachine machine, string id, long generation, CancellationToken cancellationToken)
+    private async Task FollowAsync(
+        IWorkspaceMachine machine,
+        string id,
+        long generation,
+        CancellationToken cancellationToken,
+        Task<RemoteSessionSummary>? resume = null,
+        HistoryStream? stream = null)
     {
         var events = new DispatcherBridge<SessionEvent>(batch =>
         {
@@ -664,6 +871,16 @@ public sealed class HostChatSession : IDisposable
         });
         try
         {
+            // 宿主把会话接上之后才订阅: 订阅落在一条活会话上; 等不到就照常报给界面。
+            if (resume is not null && await resume.ConfigureAwait(false) is { } resumed && generation == _generation)
+                Info = resumed;
+            // 整份历史还在流式到手: 等它到齐再从末尾订阅。从半截序号订阅等于请宿主把剩下的历史再推一遍,
+            // 那批事件还会在整段投影跑到一半时被应用 —— 渲染游标一下跳到末尾, 剩下的历史全被当成已渲染而丢掉。
+            if (stream is not null && !stream.Completed)
+                await stream.Ready.ConfigureAwait(false);
+            if (generation != _generation || cancellationToken.IsCancellationRequested)
+                return;
+            _nextSeq = Math.Max(_nextSeq, NextSeqOf(_events));
             await foreach (var item in machine.SubscribeAsync(id, NextSeq, cancellationToken))
             {
                 if (item.Reset)
@@ -684,7 +901,12 @@ public sealed class HostChatSession : IDisposable
     }
 
     public async Task<IWorkspaceHost> ClientAsync(CancellationToken cancellationToken = default)
-        => (await Fleet.Find(_machine)!.WaitConnectedAsync(cancellationToken)).Client;
+    {
+        // 宿主把会话接上之后才好在它上面办事(列命令/执行命令/取时间线都按活会话查): 等它, 但不拖住打开时的首屏。
+        if (_resume is { } resume)
+            await resume.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return (await Fleet.Find(_machine)!.WaitConnectedAsync(cancellationToken)).Client;
+    }
 
     public async Task SwitchAsync(string id, CancellationToken cancellationToken = default)
         => await SwitchToAsync(_machine, id, _kind, cancellationToken);
@@ -704,19 +926,19 @@ public sealed class HostChatSession : IDisposable
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var connection = Fleet.Find(machine) ?? throw new InvalidOperationException($"no machine named \"{machine}\"");
         var client = (await connection.WaitConnectedAsync(cancellationToken).ConfigureAwait(false)).Client;
-        RemoteSessionSummary info;
+        RemoteSessionSummary? info = null;
         Task<LoadedHistory> snapshotTask;
         Task<IReadOnlyList<RemoteCommandDescriptor>> commandsTask;
+        Task<RemoteSessionSummary>? resume = null;
         if (kind == HostSessionKinds.Harness)
         {
             // 打开/切换会话带上 provider 规格(端点与 key)与模型元数据(推理档位/窗口), 但宿主不会据此改写会话的模型:
             // 会话用什么模型只由用户在该会话里的选择决定, 否则打开 A 会把 B 的模型写进 A。
-            // 取历史不依赖 resume 完成; 两个请求同时发出, 高延迟下打开耗时从往返之和变成较大者。
-            // 命令列表只用于输入 "/" 时的补全, 未接上的会话可能取不到, 失败时留空由输入时再刷新, 不拖住打开。
+            // 取历史不依赖 resume 完成: resume 只把宿主那边的会话接上(冷恢复一份大日志很慢), 界面先显示历史,
+            // 订阅实时流之前才等它; 命令列表只用于输入 "/" 时的补全, 未接上的会话可能取不到, 失败时留空。
             snapshotTask = LoadSnapshotAsync(client, machine, id, _projections, cancellationToken);
-            var resumeTask = client.ResumeSessionAsync(id, cancellationToken, profile?.Route, profile?.Provider);
+            resume = client.ResumeSessionAsync(id, cancellationToken, profile?.Route, profile?.Provider);
             commandsTask = TryListCommandsAsync(client, id, cancellationToken);
-            info = await resumeTask.ConfigureAwait(false);
         }
         else
         {
@@ -724,7 +946,6 @@ public sealed class HostChatSession : IDisposable
             snapshotTask = LoadSnapshotAsync(client, machine, id, _projections, cancellationToken);
             commandsTask = Task.FromResult<IReadOnlyList<RemoteCommandDescriptor>>([]);
         }
-        var resumeMs = clock.ElapsedMilliseconds;
         var loaded = await snapshotTask.ConfigureAwait(false);
         var snapshot = loaded.Snapshot;
         var commands = await commandsTask.ConfigureAwait(false);
@@ -734,13 +955,13 @@ public sealed class HostChatSession : IDisposable
         var header = snapshot.Header;
         var events = snapshot.Events;
         var openMs = clock.ElapsedMilliseconds;
-        var phase = $"switch resume_ms={resumeMs} history_ms={historyMs} total_ms={openMs}"
-            + $" cached_next_seq={cached?.NextSeq ?? -1} events={total}";
+        var phase = $"switch resume_ms=-1 resume=deferred history_ms={historyMs} total_ms={openMs}"
+            + $" cached_next_seq={cached?.NextSeq ?? -1} events={total} {loaded.Timing}".TrimEnd();
         await Dispatcher.UIThread.InvokeAsync(async () =>
         {
             if (navigation != _navigationGeneration || cancellationToken.IsCancellationRequested || _lifetime.IsCancellationRequested)
                 return;
-            // 这两项与下面的字段在同一段里写: `Reset?.Invoke()` 会在 UI 线程上同步跑 ShowSession,
+            // 这几项与下面的字段在同一段里写: `Reset?.Invoke()` 会在 UI 线程上同步跑 ShowSession,
             // 那里正是 new SessionOpenProbe(_chat.OpenMs) 的地方。被取代/取消的切换不写它们, 日志里就不会串行。
             _openMs = openMs;
             _switchPhaseMs = phase;
@@ -748,7 +969,8 @@ public sealed class HostChatSession : IDisposable
             ++_generation;
             _machine = machine;
             _kind = kind;
-            Info = info;
+            _resume = resume;
+            Info = info ?? SummaryOf(header);
             Header = header;
             CachedProjection = loaded.Cached;
             HistoryIncomplete = loaded.Incomplete;
@@ -756,6 +978,8 @@ public sealed class HostChatSession : IDisposable
             _logLength = snapshot.LogLength;
             _events = loaded.Log ?? SessionEventLog.FromEvents(events);
             _observeBatches = loaded.Log is not null;
+            // 上一个会话还在途的历史流不必再跑(它接的是旧日志); 新的这一份跟着本会话的生命周期取消。
+            StartHistoryStream(loaded.Stream);
             if (!_observeBatches)
                 ObserveDeliverables(events);
             _nextSeq = Math.Max(loaded.Cached?.NextSeq ?? 0, NextSeqOf(_events));
@@ -838,34 +1062,17 @@ public sealed class HostChatSession : IDisposable
         CachedProjection = null;
     }
 
-    /** 覆盖区间之间的空位(0 到 total 之间没被覆盖的部分)。 */
-    private static List<SeqRange> Holes(IReadOnlyList<SeqRange> coverage, long total)
-    {
-        var holes = new List<SeqRange>();
-        var cursor = 0L;
-        foreach (var range in coverage)
-        {
-            if (range.Start > cursor)
-                holes.Add(new SeqRange(cursor, range.Start));
-            cursor = Math.Max(cursor, range.End);
-        }
-        if (total > cursor)
-            holes.Add(new SeqRange(cursor, total));
-        return holes;
-    }
-
     /**
-     * 按区间补齐缺口: 只取缺的那几条, 取回后插进本地索引并通知视图。
+     * 会话整段的用户消息时间线(宿主扫日志/内存得出), 同一份会话内容上复用结果。
      *
-     * 与"整段重取"的区别是代价: 缺口通常几十到几千条, 而整段是几十万到百万条 ——
-     * 后者还要把已经渲染好的界面全部作废重建。
+     * 不等宿主的 resume: 时间线是只读扫描, 未接上的会话照样扫得出, 而冷恢复一份大日志很慢 ——
+     * 为了它把时间轴拖到恢复之后才出现不值得。
      */
-    /** 会话整段的用户消息时间线(宿主扫日志/内存得出), 同一份会话内容上复用结果。 */
     public async Task<IReadOnlyList<RemoteTimelineEntry>> TimelineAsync(SessionId id, CancellationToken cancellationToken = default)
     {
         if (id == Id && _timeline is { } cached)
             return cached;
-        var client = await ClientAsync(cancellationToken).ConfigureAwait(false);
+        var client = (await Fleet.Find(_machine)!.WaitConnectedAsync(cancellationToken).ConfigureAwait(false)).Client;
         var entries = await client.SessionEditing.SessionTimelineAsync(id.Value, cancellationToken).ConfigureAwait(false);
         if (id == Id)
             _timeline = entries;
@@ -878,6 +1085,12 @@ public sealed class HostChatSession : IDisposable
     /** 打开这一段的拆分(开/切换共用同一行格式), 只进日志。 */
     public string OpenPhaseText => _switchPhaseMs;
 
+    /**
+     * 按区间补齐缺口: 只取缺的那几条, 取回后插进本地索引并通知视图。
+     *
+     * 与"整段重取"的区别是代价: 缺口只是几个回合里的那一段, 而整段重取要取整份历史 ——
+     * 后者还要把已经渲染好的界面全部作废重建。
+     */
     public async Task<bool> FillAsync(SeqRange gap, CancellationToken cancellationToken = default)
     {
         if (gap.IsEmpty)
@@ -969,41 +1182,91 @@ public sealed class HostChatSession : IDisposable
      * 没有陪着等整段投影跑完的理由 —— 于是峰值只与"最后一批 + 最后一个回合"有关, 而不是整段。
      * 真需要更早的事件时按日志字节重取(切片比传事件便宜一个数量级)。
      *
+     * 解码放在后台线程上(解下一段时界面正在投影当前这一段): 一段压缩字节的解压与行解析是 CPU 活,
+     * 占着界面线程做它就会卡住输入与渲染; 交给后台之后界面线程只剩"把事件变成视图模型"。
+     *
      * 保留的起点取**最后一个回合的起点**而不是"最后多少条": 截断/重放都按回合进行, 那是个语义边界。
      * 最终状态与"整段投影完再统一释放前缀"完全一致, 差别只在于释放发生在投影推进的过程中。
      */
-    public IEnumerable<IReadOnlyList<SessionEvent>> HistoryBatches()
+    public async IAsyncEnumerable<IReadOnlyList<SessionEvent>> HistoryBatchesAsync(
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        // 这一遍只走手上这一份日志: 投影在后台解下一段时用户可能已经切走会话(换掉 `_events`),
+        // 旧的那一遍接着走旧日志, 不串到新会话上。
+        var log = _events;
+        var stream = _historyStream;
         var next = 0;
         // 保留的起点就在**这一遍折叠里**认: 每个事件都会被走一次, 回头再扫一遍只会在惰性历史上
         // 反复解码同一批段(反复解码同一批段会把投影拖慢一个数量级)。
         var turnStart = -1;
-        while (next < _events.Count)
+        Task<IReadOnlyList<SessionEvent>>? decoding = null;
+        try
         {
-            var batch = _events.SlicePart(next);
-            // 惰性历史里交付物是这一批批认出来的, 所以扫描放在这里, 打开时不扫整段。
-            if (_observeBatches)
-                ObserveDeliverables(batch);
-            for (var offset = 0; offset < batch.Count; offset += 1)
+            while (true)
             {
-                // 先看类型: 惰性历史里取一次 `Data` 就是解一次帧, 而这里每条事件都会走一遍。
-                if (batch[offset].Type == SessionEventTypes.TurnStart)
-                    turnStart = next + offset;
+                // 流式取回(整份字节按段到): 下一段还没到就等它; 整条流结束了还没到, 这一遍就到此为止。
+                if (next >= log.Count
+                    && (stream is null || !await stream.WaitForAsync(log, next, cancellationToken).ConfigureAwait(true)))
+                    break;
+                // 解码在后台线程(Task.Run), 这一段推进仍在消费方的上下文里: 索引/交付物/前缀回收的状态更新与旧实现同一条线程。
+                var batch = await (decoding ?? DecodeFrameAsync(log, next, cancellationToken)).ConfigureAwait(true);
+                decoding = null;
+                if (batch.Count == 0)
+                    break;
+                // 惰性历史里交付物是这一批批认出来的, 所以扫描放在这里, 打开时不扫整段。
+                if (_observeBatches)
+                    ObserveDeliverables(batch);
+                for (var offset = 0; offset < batch.Count; offset += 1)
+                {
+                    // 先看类型: 惰性历史里取一次 `Data` 就是解一次帧, 而这里每条事件都会走一遍。
+                    if (batch[offset].Type == SessionEventTypes.TurnStart)
+                        turnStart = next + offset;
+                }
+                next += batch.Count;
+                // 投影已经消费完这一批: 放掉刚解出来的那一帧(压缩字节留着, 之后要哪条再按帧解)。
+                // 常驻的已解析事件因此只与当前这一批有关, 单回合会话也不会把整份日志一直挂在这一遍折叠上。
+                log.ReleaseDecoded();
+                // 0 表示"还没有回合起点"(没有可放的前缀), 与逐条回收之前的判据一致。
+                // 历史还在流式到的时候不放前缀: 索引一边长一边放, 投影的下标与索引的起点容易对不上
+                // (放掉之后新到的段与已放掉的那段重叠时, 谁在哪一条全靠对账); 流完之后再放, 峰值只多一份压缩字节。
+                if (turnStart > 0 && (stream is null || stream.Completed))
+                {
+                    log.RemovePrefix(turnStart);
+                    next -= turnStart;
+                    turnStart = 0;
+                    HistoryReleased = true;
+                }
+                // 下一帧在这一批交出去之前就放到后台解: 界面投影当前这一帧的同时, 解码在另一条线程上推进。
+                if (next < log.Count)
+                    decoding = DecodeFrameAsync(log, next, cancellationToken);
+                yield return batch;
             }
-            next += batch.Count;
-            yield return batch;
-            // 投影已经消费完这一批: 放掉刚解出来的那一段(压缩字节留着, 之后要哪条再按帧解)。
-            // 常驻的已解析事件因此只与当前这一批有关, 单回合会话也不会把整份日志一直挂在这一遍折叠上。
-            _events.ReleaseDecoded();
-            // 0 表示"还没有回合起点"(没有可放的前缀), 与逐条回收之前的判据一致。
-            if (turnStart <= 0)
-                continue;
-            _events.RemovePrefix(turnStart);
-            next -= turnStart;
-            turnStart = 0;
-            HistoryReleased = true;
+            // 流式取回的"为什么没取全"只有到流结束才知道: 这一遍走到头时它已经定了。
+            if (stream is not null && ReferenceEquals(_historyStream, stream))
+                HistoryIncomplete ??= stream.Incomplete;
+        }
+        finally
+        {
+            // 中途走了(切走会话/取消): 在途的预取要是失败了也得有人收下异常, 不能留成 unobserved。
+            if (decoding is { } pending)
+                _ = pending.ContinueWith(
+                    static task => _ = task.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
         }
     }
+
+    /**
+     * 解出从 index 起的那一帧: 还没物化的帧(惰性切片)在后台线程解压与解析, 界面线程只负责把它投影成视图模型。
+     * 已经物化的事件(整段快照/增量/上一轮预取好的)当场取, 小会话的打开因此仍是一条不中断的同步路径。
+     */
+    private static Task<IReadOnlyList<SessionEvent>> DecodeFrameAsync(
+        SessionEventLog log, int index, CancellationToken cancellationToken)
+        // 日志由调用方给而不是读 `_events`: 后台线程跑起来时字段可能已经换成别的会话那份了。
+        => log.IsDecodedAt(index)
+            ? Task.FromResult(log.FramePart(index))
+            : Task.Run(() => log.FramePart(index), cancellationToken);
 
     /** 历史前缀是否已被释放(需要更早的事件时要重取)。 */
     public bool HistoryReleased { get; private set; }
@@ -1178,3 +1441,5 @@ public sealed class HostChatSession : IDisposable
         _subscription?.Cancel();
     }
 }
+
+
