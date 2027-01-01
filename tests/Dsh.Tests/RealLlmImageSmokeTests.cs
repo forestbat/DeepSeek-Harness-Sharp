@@ -26,7 +26,7 @@ public sealed class RealLlmImageSmokeTests
             || string.IsNullOrEmpty(provider.Options?.ApiKey))
             return;
 
-        var home = Path.Combine(Path.GetTempPath(), $"dsh-real-img-{Guid.NewGuid():N}");
+        var home = TempTree.CreateDirectory("dsh-real-img");
         Directory.CreateDirectory(home);
         try
         {

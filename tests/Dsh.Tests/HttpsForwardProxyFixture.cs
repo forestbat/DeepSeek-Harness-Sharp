@@ -13,10 +13,6 @@ namespace Dsh.Tests;
 internal sealed class HttpsForwardProxyFixture : IAsyncDisposable
 {
     private const int MaximumConnections = 16;
-    private const int SerialNumberLength = 16;
-    private const string ServerAuthenticationOid = "1.3.6.1.5.5.7.3.1";
-    private static readonly TimeSpan CertificateClockSkew = TimeSpan.FromMinutes(1);
-    private static readonly TimeSpan CertificateLifetime = TimeSpan.FromHours(1);
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource _stop = new();
     private readonly ConcurrentDictionary<TcpClient, TcpClient> _clients = new();
@@ -43,7 +39,7 @@ internal sealed class HttpsForwardProxyFixture : IAsyncDisposable
         token.ThrowIfCancellationRequested();
         var backendPort = backend.Port;
         var certificateFile = Path.Combine(root, $"https-proxy-ca-{Guid.NewGuid():N}.pem");
-        var (rootPem, certificate) = CreateCertificates();
+        var (rootPem, certificate) = TestNetCertificates.CreateLocalhostServer("HTTPS forward proxy test root");
         var fixture = new HttpsForwardProxyFixture(certificateFile, backendPort, certificate);
         try
         {
@@ -179,24 +175,4 @@ internal sealed class HttpsForwardProxyFixture : IAsyncDisposable
         }
     }
 
-    private static (string RootPem, X509Certificate2 Server) CreateCertificates()
-    {
-        var now = DateTimeOffset.UtcNow;
-        using var rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var rootRequest = new CertificateRequest("CN=HTTPS forward proxy test root", rootKey, HashAlgorithmName.SHA256);
-        rootRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
-        rootRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign, true));
-        using var root = rootRequest.CreateSelfSigned(now - CertificateClockSkew, now + CertificateLifetime);
-        using var serverKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var serverRequest = new CertificateRequest("CN=localhost", serverKey, HashAlgorithmName.SHA256);
-        serverRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
-        serverRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
-        serverRequest.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new(ServerAuthenticationOid) }, true));
-        var names = new SubjectAlternativeNameBuilder();
-        names.AddDnsName("localhost");
-        serverRequest.CertificateExtensions.Add(names.Build());
-        using var certificate = serverRequest.Create(root, now - CertificateClockSkew, now + CertificateLifetime,
-            RandomNumberGenerator.GetBytes(SerialNumberLength));
-        return (root.ExportCertificatePem(), certificate.CopyWithPrivateKey(serverKey));
-    }
 }

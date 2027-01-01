@@ -30,8 +30,8 @@ public class TerminalServiceTests
         var terminals = new TerminalSessionService(ctx);
         var backend = new StubTerminalBackend("stub");
         terminals.RegisterBackend(backend);
-        var owner = new TerminalFakeAgent(ctx, agents, Path.GetTempPath());
-        var foreign = new TerminalFakeAgent(ctx, agents, Path.GetTempPath());
+        var owner = new TestAgent(ctx, Path.GetTempPath(), registry: agents);
+        var foreign = new TestAgent(ctx, Path.GetTempPath(), registry: agents);
         owner.Register();
         foreign.Register();
 
@@ -57,7 +57,7 @@ public class TerminalServiceTests
         var terminals = new TerminalSessionService(ctx);
         var backend = new StubTerminalBackend("stub");
         terminals.RegisterBackend(backend);
-        var owner = new TerminalFakeAgent(ctx, agents, Path.GetTempPath());
+        var owner = new TestAgent(ctx, Path.GetTempPath(), registry: agents);
         owner.Register();
 
         await Assert.ThrowsAsync<TerminalError>(() => terminals.Spawn(owner, new TerminalSpawnRequest("missing"), TestContext.Current.CancellationToken));
@@ -79,7 +79,7 @@ public class TerminalServiceTests
         var terminals = new TerminalSessionService(ctx);
         var backend = new StubTerminalBackend("stub");
         terminals.RegisterBackend(backend);
-        var owner = new TerminalFakeAgent(ctx, agents, Path.GetTempPath());
+        var owner = new TestAgent(ctx, Path.GetTempPath(), registry: agents);
         owner.Register();
         var created = await terminals.Spawn(owner, new TerminalSpawnRequest("stub"), TestContext.Current.CancellationToken);
         var session = backend.Sessions[0];
@@ -102,7 +102,7 @@ public class TerminalServiceTests
         var terminals = new TerminalSessionService(ctx);
         var gate = new TaskCompletionSource<TerminalBackendSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         terminals.RegisterBackend(new StubTerminalBackend("slow", () => gate.Task));
-        var owner = new TerminalFakeAgent(ctx, agents, Path.GetTempPath());
+        var owner = new TestAgent(ctx, Path.GetTempPath(), registry: agents);
         owner.Register();
 
         var pending = terminals.Spawn(owner, new TerminalSpawnRequest("slow"), TestContext.Current.CancellationToken);

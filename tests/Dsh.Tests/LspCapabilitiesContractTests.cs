@@ -3,7 +3,8 @@ using System.Text.Json.Nodes;
 namespace Dsh.Tests;
 
 /** capabilities 的对外形状: 语义来源自述为 compiler/server, 工具链逐条说明来源与缺失原因。 */
-public sealed class LspCapabilitiesContractTests
+[Collection(LspPluginSurfaceCollection.Name)]
+public sealed class LspCapabilitiesContractTests(LspPluginSurfaceFixture plugin)
 {
     [Theory]
     [InlineData("go")]
@@ -18,8 +19,7 @@ public sealed class LspCapabilitiesContractTests
     [InlineData("xml")]
     public async Task Capabilities_DescribeSemanticsAndToolchains(string language)
     {
-        using var graph = new PluginGraph();
-        var report = await graph.CapabilitiesAsync(language);
+        var report = await CapabilitiesAsync(language);
 
         Assert.Equal(language, report["languageId"]!.GetValue<string>());
         Assert.Null(report["tier"]);
@@ -58,8 +58,7 @@ public sealed class LspCapabilitiesContractTests
     [Fact]
     public async Task CSharpAdapter_RegistersThroughThePluginScheduler()
     {
-        using var graph = new PluginGraph();
-        var report = await graph.CapabilitiesAsync("csharp");
+        var report = await CapabilitiesAsync("csharp");
 
         Assert.Contains("csharp-roslyn", report["adapters"]!.AsArray().Select(adapter => adapter!.GetValue<string>()));
         var toolchain = Assert.Single(report["toolchains"]!.AsArray());
@@ -71,8 +70,7 @@ public sealed class LspCapabilitiesContractTests
     [Fact]
     public async Task Capabilities_ReportReadinessAndKeepTheRawPayloadOptIn()
     {
-        using var graph = new PluginGraph();
-        var report = await graph.CapabilitiesAsync("csharp");
+        var report = await CapabilitiesAsync("csharp");
 
         Assert.Null(report["raw"]);
         Assert.True(report["ready"]!.GetValue<bool>());
@@ -86,18 +84,11 @@ public sealed class LspCapabilitiesContractTests
         });
     }
 
-    /** 一个最小插件图谱: Dsh.Lsp 本体 + 加载得到的语言 adapter。 */
-    private sealed class PluginGraph : IDisposable
+    /** capabilities 报告本身只读: 这份插件装配面在集合级共享, 用例不拆它。 */
+    private async Task<JsonNode> CapabilitiesAsync(string language)
     {
-        private readonly LspTestSurface _surface = LspTestSurface.ForPlugin();
-
-        public async Task<JsonNode> CapabilitiesAsync(string language)
-        {
-            var root = Path.Combine(AppContext.BaseDirectory, "capability-contract");
-            Directory.CreateDirectory(root);
-            return await _surface.CallAsync("capabilities", new { language, root });
-        }
-
-        public void Dispose() => _surface.Dispose();
+        var root = Path.Combine(AppContext.BaseDirectory, "capability-contract");
+        Directory.CreateDirectory(root);
+        return await plugin.Surface.CallAsync("capabilities", new { language, root });
     }
 }

@@ -20,7 +20,7 @@ public class TerminalToolsTests
             Terminals = new TerminalSessionService(Ctx);
             Backend = new StubTerminalBackend("stub");
             Terminals.RegisterBackend(Backend);
-            TempDir = Path.Combine(Path.GetTempPath(), $"dsh-terminal-tools-{Guid.NewGuid():N}");
+            TempDir = TempTree.CreateDirectory("dsh-terminal-tools");
             Directory.CreateDirectory(TempDir);
             if (jobs)
             {
@@ -28,7 +28,7 @@ public class TerminalToolsTests
                 ToolJobs.Register(Ctx);
             }
             TerminalTools.Register(Ctx, config);
-            Agent = new TerminalFakeAgent(Ctx, Agents, TempDir);
+            Agent = new TestAgent(Ctx, TempDir, registry: Agents);
             Agent.Register();
         }
 
@@ -37,7 +37,7 @@ public class TerminalToolsTests
         public AgentRegistry Agents { get; }
         public TerminalSessionService Terminals { get; }
         public StubTerminalBackend Backend { get; }
-        public TerminalFakeAgent Agent { get; }
+        public TestAgent Agent { get; }
         public string TempDir { get; }
 
         public Task<ToolExecutionResult> Execute(string name, object arguments, IAgent? agent = null)

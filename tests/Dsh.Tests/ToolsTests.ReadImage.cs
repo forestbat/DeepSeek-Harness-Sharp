@@ -36,7 +36,7 @@ public partial class ToolsTests
             => _outer.Execute(
                 ReadImageTool.ToolName,
                 JsonSerializer.Serialize(new { file_path = path }, DshJson.Options),
-                new FakeAgent(_outer._ctx, _outer._tempDir, new AgentOptions(Provider, model)));
+                new TestAgent(_outer._ctx, _outer._tempDir, options: new AgentOptions(Provider, model)));
 
         private string WriteImage(string name, int width, int height, Action<Image<Rgba32>, Stream>? save = null)
         {

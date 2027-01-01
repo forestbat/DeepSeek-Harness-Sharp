@@ -15,7 +15,7 @@ namespace Dsh.Tests;
  * 工具不再注册进 agent 的工具运行时(对外形态是 `@deepseek-ai/dsh-lsp` 起的 streamable-http MCP 端点),
  * 所以测试也不再经 ToolRuntime, 断言直接打在工具返回的 JSON 上。
  */
-internal sealed class LspTestSurface : IDisposable
+public sealed class LspTestSurface : IDisposable
 {
     private readonly IDisposable? _registration;
 

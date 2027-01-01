@@ -32,8 +32,8 @@ public sealed class MeshAndGuiRegressionTests
             var directory = TempTree.CreateDirectory("r1-f26");
             try
             {
-                var harness = await MeshHostAndGuiTests.MeshTestHarness.CreateAsync(directory, Ct);
-                await using var host = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness, token: null, Ct);
+                var harness = await MeshTestHarness.CreateAsync(directory, Ct);
+                await using var host = await MeshServerFixture.StartAsync(harness, token: null, Ct);
                 await using var client = await host.ConnectAsync("mesh-f26", cancellationToken: Ct);
 
                 var workspaceClient = new StubWorkspaceClient([new StubWorkspaceMachine(MachineSpec.Local(directory), client)]);
@@ -92,13 +92,13 @@ public sealed class MeshAndGuiRegressionTests
             var dir2 = Path.Combine(directory, "h2");
             try
             {
-                var harness1 = await MeshHostAndGuiTests.MeshTestHarness.CreateAsync(dir1, Ct);
-                await using var host1 = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness1, token: null, Ct);
+                var harness1 = await MeshTestHarness.CreateAsync(dir1, Ct);
+                await using var host1 = await MeshServerFixture.StartAsync(harness1, token: null, Ct);
                 await using var client1 = await host1.ConnectAsync("mesh-f27-1", cancellationToken: Ct);
                 await client1.GetCapability<IWorkspaceMesh>()!.CreateAgentAsync(new AgentProfileRegistration("alpha-agent"), Ct);
 
-                var harness2 = await MeshHostAndGuiTests.MeshTestHarness.CreateAsync(dir2, Ct);
-                await using var host2 = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness2, token: null, Ct);
+                var harness2 = await MeshTestHarness.CreateAsync(dir2, Ct);
+                await using var host2 = await MeshServerFixture.StartAsync(harness2, token: null, Ct);
                 await using var client2 = await host2.ConnectAsync("mesh-f27-2", cancellationToken: Ct);
                 await using var observer2 = await host2.ConnectAsync("mesh-f27-2-observer", cancellationToken: Ct);
                 await client2.GetCapability<IWorkspaceMesh>()!.CreateAgentAsync(new AgentProfileRegistration("beta-agent"), Ct);
@@ -146,8 +146,8 @@ public sealed class MeshAndGuiRegressionTests
         var directory = TempTree.CreateDirectory("mesh-f28");
         try
         {
-            var harness = await MeshHostAndGuiTests.MeshTestHarness.CreateAsync(directory, Ct);
-            await using var host = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness, token: null, Ct);
+            var harness = await MeshTestHarness.CreateAsync(directory, Ct);
+            await using var host = await MeshServerFixture.StartAsync(harness, token: null, Ct);
             await using var client = await host.ConnectAsync("mesh-f28-readers", cancellationToken: Ct);
             var mesh = client.GetCapability<IWorkspaceMesh>()!;
 
@@ -223,9 +223,9 @@ public sealed class MeshAndGuiRegressionTests
         => await HeadlessGui.RunAsync(async () =>
         {
             var mesh = new StubWorkspaceMesh { YieldToThreadPool = true };
-            mesh.Agents.Add(MakeAgent("agent-1", "alpha"));
-            mesh.Rooms.Add(MakeRoom("room-1", "design"));
-            mesh.MessagesByRoom["room-1"] = [MakeMessage("room-1", 1, "hello")];
+            mesh.Agents.Add(FakeWorkspaceEntities.Agent("agent-1", "alpha"));
+            mesh.Rooms.Add(FakeWorkspaceEntities.Room("room-1", "design"));
+            mesh.MessagesByRoom["room-1"] = [FakeWorkspaceEntities.Message("room-1", 1, "hello")];
 
             using var model = new AgentMeshViewModel();
             ConcurrentBag<bool> threadChecks = [];
@@ -294,9 +294,9 @@ public sealed class MeshAndGuiRegressionTests
             var callNumber = 0;
 
             var meshA = new StubWorkspaceMesh();
-            meshA.Agents.Add(MakeAgent("agent-a", "AgentA"));
-            meshA.Rooms.Add(MakeRoom("room-a", "RoomA"));
-            meshA.MessagesByRoom["room-a"] = [MakeMessage("room-a", 1, "msg-a")];
+            meshA.Agents.Add(FakeWorkspaceEntities.Agent("agent-a", "AgentA"));
+            meshA.Rooms.Add(FakeWorkspaceEntities.Room("room-a", "RoomA"));
+            meshA.MessagesByRoom["room-a"] = [FakeWorkspaceEntities.Message("room-a", 1, "msg-a")];
             meshA.BoundChannels.Add(new ChannelBinding("b-a", "github", "org/a", AgentId.Create("agent-a"), SecretRef: "sec-a"));
             meshA.OnListAgentsAsync = async ct =>
             {
@@ -306,11 +306,11 @@ public sealed class MeshAndGuiRegressionTests
                 lateRefreshStarted.TrySetResult();
                 using var reg = ct.Register(() => lateRefreshCancelled.TrySetResult());
                 await lateRefreshGate.Task;
-                return [MakeAgent("agent-a-late", "AgentALate")];
+                return [FakeWorkspaceEntities.Agent("agent-a-late", "AgentALate")];
             };
 
             var meshB = new StubWorkspaceMesh();
-            meshB.Agents.Add(MakeAgent("agent-b", "AgentB"));
+            meshB.Agents.Add(FakeWorkspaceEntities.Agent("agent-b", "AgentB"));
 
             var workspace = new StubWorkspaceClient(
             [
@@ -345,7 +345,7 @@ public sealed class MeshAndGuiRegressionTests
 
             await meshA.PushChangeAsync(new RemoteMeshChange(
                 MeshChangeArea.Snapshot,
-                new RemoteMeshSnapshot([MakeAgent("agent-a-watch", "AgentAWatch")], [], [], [], [], [], [])));
+                new RemoteMeshSnapshot([FakeWorkspaceEntities.Agent("agent-a-watch", "AgentAWatch")], [], [], [], [], [], [])));
 
             await Task.Delay(50, Ct);
             Dispatcher.UIThread.RunJobs();
@@ -365,11 +365,11 @@ public sealed class MeshAndGuiRegressionTests
             var room1Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
             var mesh = new StubWorkspaceMesh();
-            var room1 = MakeRoom("room-1", "First");
-            var room2 = MakeRoom("room-2", "Second");
+            var room1 = FakeWorkspaceEntities.Room("room-1", "First");
+            var room2 = FakeWorkspaceEntities.Room("room-2", "Second");
             mesh.Rooms.Add(room1);
             mesh.Rooms.Add(room2);
-            mesh.MessagesByRoom["room-2"] = [MakeMessage("room-2", 1, "fresh-room-2")];
+            mesh.MessagesByRoom["room-2"] = [FakeWorkspaceEntities.Message("room-2", 1, "fresh-room-2")];
             mesh.OnReadRoomMessagesAsync = async (roomId, _, _, ct) =>
             {
                 if (roomId == "room-1")
@@ -377,7 +377,7 @@ public sealed class MeshAndGuiRegressionTests
                     room1Entered.TrySetResult();
                     using var reg = ct.Register(() => room1Cancelled.TrySetResult());
                     await room1Gate.Task;
-                    return [MakeMessage("room-1", 1, "stale-room-1")];
+                    return [FakeWorkspaceEntities.Message("room-1", 1, "stale-room-1")];
                 }
                 return mesh.ReadPaged(roomId, 0, RoomPageSize);
             };
@@ -406,7 +406,7 @@ public sealed class MeshAndGuiRegressionTests
         => await HeadlessGui.RunAsync(async () =>
         {
             var meshA = new StubWorkspaceMesh();
-            meshA.Agents.Add(MakeAgent("agent-a", "AgentA"));
+            meshA.Agents.Add(FakeWorkspaceEntities.Agent("agent-a", "AgentA"));
             var roomA = new CollaborationRoom(
                 RoomId.Create("room-a"), "RoomA", "owner", new RoomPolicy(),
                 [new RoomParticipant("peer-a", PrincipalKind.RemoteUser, "PeerA", RoomRole.Collaborator, 0)],
@@ -414,7 +414,7 @@ public sealed class MeshAndGuiRegressionTests
             meshA.Rooms.Add(roomA);
 
             var meshB = new StubWorkspaceMesh();
-            meshB.Agents.Add(MakeAgent("agent-b", "AgentB"));
+            meshB.Agents.Add(FakeWorkspaceEntities.Agent("agent-b", "AgentB"));
 
             using var model = new AgentMeshViewModel();
             model.AttachMesh(meshA, "machine-a");
@@ -441,9 +441,9 @@ public sealed class MeshAndGuiRegressionTests
         => await HeadlessGui.RunAsync(async () =>
         {
             var mesh = new StubWorkspaceMesh();
-            var room = MakeRoom("room-big", "BigRoom");
+            var room = FakeWorkspaceEntities.Room("room-big", "BigRoom");
             mesh.Rooms.Add(room);
-            mesh.MessagesByRoom[room.Id.Value] = [.. Enumerable.Range(1, PaginatedInitialCount).Select(seq => MakeMessage(room.Id.Value, seq, $"msg-{seq}"))];
+            mesh.MessagesByRoom[room.Id.Value] = [.. Enumerable.Range(1, PaginatedInitialCount).Select(seq => FakeWorkspaceEntities.Message(room.Id.Value, seq, $"msg-{seq}"))];
 
             using var model = new AgentMeshViewModel();
             model.AttachMesh(mesh, "local");
@@ -459,7 +459,7 @@ public sealed class MeshAndGuiRegressionTests
 
             mesh.ReadRequests.Clear();
             for (var seq = PaginatedInitialCount + 1; seq <= PaginatedAppendEnd; seq++)
-                mesh.MessagesByRoom[room.Id.Value].Add(MakeMessage(room.Id.Value, seq, $"msg-{seq}"));
+                mesh.MessagesByRoom[room.Id.Value].Add(FakeWorkspaceEntities.Message(room.Id.Value, seq, $"msg-{seq}"));
 
             await model.RefreshCommand.ExecuteAsync(null);
 
@@ -469,7 +469,7 @@ public sealed class MeshAndGuiRegressionTests
 
             mesh.ReadRequests.Clear();
             for (var seq = PaginatedAppendEnd + 1; seq <= SlidingWindowTotalCount; seq++)
-                mesh.MessagesByRoom[room.Id.Value].Add(MakeMessage(room.Id.Value, seq, $"msg-{seq}"));
+                mesh.MessagesByRoom[room.Id.Value].Add(FakeWorkspaceEntities.Message(room.Id.Value, seq, $"msg-{seq}"));
 
             await mesh.PushChangeAsync(new RemoteMeshChange(MeshChangeArea.Rooms, EntityId: room.Id.Value));
             await PumpUntilAsync(() => model.Rooms.Messages.LastOrDefault()?.Seq == SlidingWindowTotalCount);
@@ -604,129 +604,6 @@ public sealed class MeshAndGuiRegressionTests
         return false;
     }
 
-    private sealed class StubWorkspaceServices : IWorkspaceServices
-    {
-        private readonly Func<IWorkspaceClient> _factory;
-        private readonly FleetWorkspaceServices _inner;
-
-        public StubWorkspaceServices(HarnessHome home, Func<IWorkspaceClient> factory)
-        {
-            _factory = factory;
-            var store = new MachineStore(home);
-            _inner = new FleetWorkspaceServices(store, new FleetOptions { LocalHome = home, AutoReconnect = false, StartLocalHost = null });
-        }
-
-        public HarnessHome? LocalHome => _inner.LocalHome;
-        public IMachineCatalog Store => _inner.Store;
-        public IMachineAdministration Administration => _inner.Administration;
-        public IWorkspaceClient CreateClient() => _factory();
-        public IWorkspaceProxyProbe CreateProxyProbe() => _inner.CreateProxyProbe();
-        public Task SelectBorrowedOutboundAsync(string? machine, CancellationToken cancellationToken) => Task.CompletedTask;
-        public Task<ProxyProbeResult> ProbeBorrowedOutboundAsync(string machine, Guid operationId, CancellationToken cancellationToken)
-            => throw new NotSupportedException();
-    }
-
-    private sealed class StubWorkspaceClient(IReadOnlyList<IWorkspaceMachine> machines) : IWorkspaceClient
-    {
-        private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public Task WhenDisposed => _disposed.Task;
-        public event Action? Changed { add { } remove { } }
-        public IReadOnlyList<IWorkspaceMachine> Machines => machines;
-        public IWorkspaceMachine? Find(string name) => machines.FirstOrDefault(m => string.Equals(m.Machine.Name, name, StringComparison.Ordinal));
-        public void Start() { }
-        public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public IReadOnlyList<FleetMachineStatus> Statuses() => [];
-        public IReadOnlyList<FleetSession> Sessions() => [];
-        public IReadOnlyList<FleetMachineGroup> Groups() => [];
-        public IReadOnlyList<FleetPendingItem> Pending() => [];
-
-        public async ValueTask DisposeAsync()
-        {
-            foreach (var machine in machines)
-                await machine.DisposeAsync();
-            _disposed.TrySetResult();
-        }
-    }
-
-    private sealed class StubWorkspaceMachine : IWorkspaceMachine
-    {
-        private readonly CancellationTokenSource _lifetime = new();
-        private readonly RemoteHostClient? _remoteClient;
-        private readonly IWorkspaceHost? _host;
-
-        public StubWorkspaceMachine(MachineSpec machine, RemoteHostClient? client)
-        {
-            Machine = machine;
-            _remoteClient = client;
-        }
-
-        public StubWorkspaceMachine(MachineSpec machine, IWorkspaceHost host)
-        {
-            Machine = machine;
-            _host = host;
-        }
-
-        public MachineSpec Machine { get; }
-        public MachineConnectionState State => _host is not null || _remoteClient is not null ? MachineConnectionState.Connected : MachineConnectionState.Offline;
-        public string? Detail => null;
-        public HostInfo? Info => null;
-        public HostHelloResponse? Hello => _host?.Hello ?? _remoteClient?.Hello;
-        public IReadOnlyList<RemoteSessionSummary> Sessions => [];
-        public RemotePendingList Pending => new([], []);
-        public RemoteNotifyPage? Notifications => null;
-        public int UnreadNotifications => 0;
-        public IWorkspaceMachineNetwork Network => throw new NotSupportedException();
-
-        public event Action<IWorkspaceMachine>? StateChanged { add { } remove { } }
-        public event Action<IWorkspaceMachine>? SessionsChanged { add { } remove { } }
-        public event Action<IWorkspaceMachine>? SubagentsChanged { add { } remove { } }
-        public event Action<IWorkspaceMachine>? PendingChanged { add { } remove { } }
-        public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged { add { } remove { } }
-
-        public void Start() { }
-        public void RequestReconnect() { }
-        public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
-        {
-            if (_host is not null)
-                return Task.FromResult(new WorkspaceHostLease(_host, _lifetime.Token, Task.CompletedTask));
-            if (_remoteClient is null)
-                throw new InvalidOperationException("offline");
-            return Task.FromResult(new WorkspaceHostLease(_remoteClient, _lifetime.Token, _remoteClient.WhenClosed));
-        }
-        public IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken)
-            => throw new NotSupportedException();
-        public Task AttachPtyAsync(string ptyId, Stream input, Stream output, CancellationToken cancellationToken,
-            Func<IWorkspaceHost, CancellationToken, Task>? prepare = null)
-            => throw new NotSupportedException();
-
-        public async ValueTask DisposeAsync()
-        {
-            await _lifetime.CancelAsync();
-            _lifetime.Dispose();
-            if (_remoteClient is not null)
-                await _remoteClient.DisposeAsync();
-        }
-    }
-
-    private static AgentProfile MakeAgent(string id, string name)
-    {
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        return new AgentProfile(
-            AgentId.Create(id), name, null, AgentBackendKind.Local, null, [],
-            AgentLifecycleState.Suspended, null, null, null, null, null, now, now);
-    }
-
-    private static CollaborationRoom MakeRoom(string id, string name)
-    {
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        return new CollaborationRoom(RoomId.Create(id), name, "owner", new RoomPolicy(), [], now, now);
-    }
-
-    private static RoomMessage MakeMessage(string roomId, long seq, string body)
-        => new($"msg-{roomId}-{seq}", RoomId.Create(roomId), seq, "user", PrincipalKind.Human, "Owner", body, seq);
-
     private static async Task PumpUntilAsync(Func<bool> condition)
     {
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
@@ -737,192 +614,5 @@ public sealed class MeshAndGuiRegressionTests
             Dispatcher.UIThread.RunJobs();
             await Task.Delay(20, Ct);
         }
-    }
-
-    private sealed class StubWorkspaceMesh : IWorkspaceMesh
-    {
-        private readonly Channel<RemoteMeshChange> _changes = Channel.CreateUnbounded<RemoteMeshChange>();
-
-        public List<AgentProfile> Agents { get; } = [];
-        public List<CollaborationRoom> Rooms { get; } = [];
-        public Dictionary<string, List<RoomMessage>> MessagesByRoom { get; } = new(StringComparer.Ordinal);
-        public List<ChannelBinding> BoundChannels { get; } = [];
-        public List<AutomationTriggerRule> Triggers { get; } = [];
-        public List<(string RoomId, long AfterSeq, int Limit)> ReadRequests { get; } = [];
-        public List<string> WokenAgentIds { get; } = [];
-        public List<string> SuspendedAgentIds { get; } = [];
-        public List<string> RemovedParticipantIds { get; } = [];
-
-        public bool YieldToThreadPool { get; set; }
-        public string? NextRemovalNotice { get; set; }
-        public Func<CancellationToken, Task<IReadOnlyList<AgentProfile>>>? OnListAgentsAsync { get; set; }
-        public Func<string, long, int, CancellationToken, Task<IReadOnlyList<RoomMessage>>>? OnReadRoomMessagesAsync { get; set; }
-
-        public ValueTask PushChangeAsync(RemoteMeshChange change)
-            => _changes.Writer.WriteAsync(change, Ct);
-
-        public IReadOnlyList<RoomMessage> ReadPaged(string roomId, long afterSeq, int limit)
-        {
-            if (!MessagesByRoom.TryGetValue(roomId, out var list))
-                return [];
-            return [.. list.Where(m => m.Seq > afterSeq).OrderBy(m => m.Seq).Take(limit)];
-        }
-
-        private async Task<T> MaybeYieldAsync<T>(Func<T> valueFactory, CancellationToken ct)
-        {
-            if (YieldToThreadPool)
-                return await Task.Run(valueFactory, ct).ConfigureAwait(false);
-            return valueFactory();
-        }
-
-        public async Task<IReadOnlyList<AgentProfile>> ListAgentsAsync(CancellationToken cancellationToken = default)
-        {
-            if (OnListAgentsAsync is not null)
-                return await OnListAgentsAsync(cancellationToken).ConfigureAwait(false);
-            return await MaybeYieldAsync<IReadOnlyList<AgentProfile>>(() => [.. Agents], cancellationToken).ConfigureAwait(false);
-        }
-
-        public Task<AgentProfile> CreateAgentAsync(AgentProfileRegistration request, CancellationToken cancellationToken = default)
-            => MaybeYieldAsync(() =>
-            {
-                var created = MakeAgent($"agent-{Agents.Count + 1}", request.Name);
-                Agents.Add(created);
-                return created;
-            }, cancellationToken);
-
-        public Task<AgentProfile> WakeAgentAsync(string agentId, CancellationToken cancellationToken = default)
-        {
-            WokenAgentIds.Add(agentId);
-            var existing = Agents.First(a => a.AgentId.Value == agentId) with { State = AgentLifecycleState.Idle };
-            return Task.FromResult(existing);
-        }
-
-        public Task<bool> SuspendAgentAsync(string agentId, CancellationToken cancellationToken = default)
-        {
-            SuspendedAgentIds.Add(agentId);
-            return Task.FromResult(true);
-        }
-
-        public Task<AgentDeliveryResult> SendToAgentAsync(RemoteMeshSendRequest request, CancellationToken cancellationToken = default)
-            => Task.FromResult(new AgentDeliveryResult("env-1", AgentDeliveryStatus.DeliveredLive, AgentId.Create(request.AgentId)));
-
-        public Task<IReadOnlyList<CollaborationRoom>> ListRoomsAsync(CancellationToken cancellationToken = default)
-            => MaybeYieldAsync<IReadOnlyList<CollaborationRoom>>(() => [.. Rooms], cancellationToken);
-
-        public Task<CollaborationRoom> CreateRoomAsync(string name, RoomPolicy? policy = null, string? spaceId = null, CancellationToken cancellationToken = default)
-        {
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var room = new CollaborationRoom(RoomId.Create($"room-{Rooms.Count + 1}"), name, "owner", policy ?? new RoomPolicy(), [], now, now, spaceId);
-            Rooms.Add(room);
-            return Task.FromResult(room);
-        }
-
-        public Task<CollaborationRoom> AddAgentToRoomAsync(string roomId, string agentId, string? displayName = null, CancellationToken cancellationToken = default)
-            => Task.FromResult(Rooms.First(r => r.Id.Value == roomId));
-
-        public Task<CollaborationRoom> SetRoomParticipantRoleAsync(string roomId, string principalId, RoomRole role, string? displayName = null, CancellationToken cancellationToken = default)
-            => Task.FromResult(Rooms.First(r => r.Id.Value == roomId));
-
-        public Task<RemoteRoomParticipantRemoval> RemoveRoomParticipantAsync(string roomId, string principalId, CancellationToken cancellationToken = default)
-        {
-            RemovedParticipantIds.Add(principalId);
-            var existing = Rooms.First(r => r.Id.Value == roomId);
-            var remaining = existing.Participants.Where(p => !string.Equals(p.PrincipalId, principalId, StringComparison.Ordinal)).ToList();
-            var updated = existing with { Participants = remaining };
-            Rooms[Rooms.FindIndex(r => r.Id.Value == roomId)] = updated;
-            return Task.FromResult(new RemoteRoomParticipantRemoval(
-                updated,
-                new RoomParticipantRemovalResult(
-                    remaining.Count != existing.Participants.Count,
-                    SpaceAccessStillActive: NextRemovalNotice is not null,
-                    RemainingRole: NextRemovalNotice is not null ? RoomRole.Collaborator : null,
-                    SpaceId: existing.SpaceId,
-                    Notice: NextRemovalNotice,
-                    RemainingParticipantCount: remaining.Count)));
-        }
-
-        public Task<RoomMessage> PostRoomMessageAsync(string roomId, string body, string? targetAgentId = null, string? replyToMessageId = null, CancellationToken cancellationToken = default)
-        {
-            if (!MessagesByRoom.TryGetValue(roomId, out var list))
-            {
-                list = [];
-                MessagesByRoom[roomId] = list;
-            }
-            var nextSeq = list.Count == 0 ? 1 : list[^1].Seq + 1;
-            var msg = MakeMessage(roomId, nextSeq, body);
-            list.Add(msg);
-            return Task.FromResult(msg);
-        }
-
-        public async Task<IReadOnlyList<RoomMessage>> ReadRoomMessagesAsync(string roomId, long afterSeq = 0, int limit = 100, CancellationToken cancellationToken = default)
-        {
-            ReadRequests.Add((roomId, afterSeq, limit));
-            if (OnReadRoomMessagesAsync is not null)
-                return await OnReadRoomMessagesAsync(roomId, afterSeq, limit, cancellationToken).ConfigureAwait(false);
-            return await MaybeYieldAsync(() => ReadPaged(roomId, afterSeq, limit), cancellationToken).ConfigureAwait(false);
-        }
-
-        public Task<IReadOnlyList<ChannelBinding>> ListChannelsAsync(CancellationToken cancellationToken = default)
-            => MaybeYieldAsync<IReadOnlyList<ChannelBinding>>(() => [.. BoundChannels], cancellationToken);
-
-        public Task<ChannelBinding> BindChannelAsync(ChannelBinding binding, CancellationToken cancellationToken = default)
-        {
-            BoundChannels.Add(binding);
-            return Task.FromResult(binding);
-        }
-
-        public Task<IReadOnlyList<AutomationTriggerRule>> ListTriggersAsync(CancellationToken cancellationToken = default)
-            => MaybeYieldAsync<IReadOnlyList<AutomationTriggerRule>>(() => [.. Triggers], cancellationToken);
-
-        public async IAsyncEnumerable<RemoteMeshChange> MeshChangesAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
-        {
-            await foreach (var change in _changes.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
-                yield return change;
-        }
-    }
-
-    private sealed class StubWorkspaceHost(IWorkspaceMesh mesh) : IWorkspaceHost
-    {
-        public HostHelloResponse Hello { get; } = new(
-            true,
-            1,
-            "test",
-            null,
-            [
-                MeshProtocol.CapabilityMesh,
-                MeshProtocol.CapabilityRooms,
-                MeshProtocol.CapabilityChannels,
-            ]);
-
-        public bool Supports(string capability) => Hello.Capabilities?.Contains(capability, StringComparer.Ordinal) == true;
-        public T? GetCapability<T>() where T : class => mesh as T;
-        public Task<long> PingAsync(CancellationToken cancellationToken = default) => Task.FromResult(0L);
-        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
-        public IWorkspaceAgents Agent => throw new NotSupportedException();
-        public IWorkspaceFiles Files => throw new NotSupportedException();
-        public IWorkspaceGit Git => throw new NotSupportedException();
-        public IWorkspaceNotifications Notifications => throw new NotSupportedException();
-        public IWorkspaceSessionEditing SessionEditing => throw new NotSupportedException();
-        public IWorkspacePlugins Plugins => throw new NotSupportedException();
-        public IWorkspaceNetwork Network => throw new NotSupportedException();
-        public IWorkspaceSoftware Software => throw new NotSupportedException();
-        public IWorkspaceTerminals Pty => throw new NotSupportedException();
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null) => throw new NotSupportedException();
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null) => throw new NotSupportedException();
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotFromAsync(string sessionId, long fromEvent, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public IAsyncEnumerable<RemotePendingChange> PendingChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<bool> RespondApprovalAsync(string requestId, bool allow, string? reason = null, CancellationToken cancellationToken = default, bool rememberForSession = false, bool cancelled = false) => throw new NotSupportedException();
-        public Task<bool> RespondQuestionAsync(string requestId, IReadOnlyList<RemoteQuestionAnswerItem> answers, CancellationToken cancellationToken = default, string status = "answered", string? reason = null) => throw new NotSupportedException();
-        public Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListHostSessionsAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public IAsyncEnumerable<RemoteSessionChange> HostSessionChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public IAsyncEnumerable<RemoteSubagentChange> SubagentChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 }

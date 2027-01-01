@@ -13,44 +13,22 @@ public sealed class MemoryCaptureTests
     private const string Provider = "test-provider";
     private const string Model = "test-model";
 
-    private sealed class MockCaptureAdapter : LlmAdapter
+    /** 记忆用例的脚本: 摘要请求(带 TOPIC:)、操作请求(返回 upsert JSON)、其余对话。 */
+    private static IReadOnlyList<StreamChunk> CaptureResponse(GenerateOptions options)
     {
-        public int DigestCalls { get; private set; }
-
-        public int OpsCalls { get; private set; }
-
-        public override LlmProviderInfo ProviderInfo => new(Provider, "Test Provider");
-
-        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
-
-        public override async IAsyncEnumerable<StreamChunk> Stream(
-            GenerateOptions options,
-            [EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            string text;
-            if (options.Purpose == GeneratePurpose.Memory
-                && options.Messages[0].Content[0] is TextBlock prompt
-                && prompt.Text.Contains("TOPIC:"))
-            {
-                DigestCalls++;
-                text = "TOPIC: refactor\nSUMMARY: Restructured the memory layer.";
-            }
-            else if (options.Purpose == GeneratePurpose.Memory)
-            {
-                OpsCalls++;
-                text = """{"operations":[{"op":"upsert","section":"Facts","key":"repo.layout","text":"src holds the preset plugin packages"}]}""";
-            }
-            else
-            {
-                text = "ok";
-            }
-            yield return new StreamChunk.BlockStart(0, "text");
-            yield return new StreamChunk.TextDelta(0, text);
-            yield return new StreamChunk.BlockEnd(0, new TextBlock(text));
-            yield return new StreamChunk.Finish(new FinishReason.Stop());
-            await Task.CompletedTask;
-        }
+        var text = options.Purpose != GeneratePurpose.Memory
+            ? "ok"
+            : IsDigestRequest(options)
+                ? "TOPIC: refactor\nSUMMARY: Restructured the memory layer."
+                : """{"operations":[{"op":"upsert","section":"Facts","key":"repo.layout","text":"src holds the preset plugin packages"}]}""";
+        return TestLlm.TextAnswer(text);
     }
+
+    /** 摘要请求带 TOPIC: 提示; 其余 memory 请求是操作请求。 */
+    private static bool IsDigestRequest(GenerateOptions options)
+        => options.Purpose == GeneratePurpose.Memory
+            && options.Messages[0].Content[0] is TextBlock prompt
+            && prompt.Text.Contains("TOPIC:");
 
     [Fact]
     public async Task TurnEndCompleted_TriggersDigestAndConsolidation()
@@ -69,8 +47,8 @@ public sealed class MemoryCaptureTests
             && File.Exists(auditPath)
             && ReadShared(auditPath).Contains("\"source\":\"capture\""));
 
-        Assert.Equal(1, fixture.Adapter.DigestCalls);
-        Assert.Equal(1, fixture.Adapter.OpsCalls);
+        Assert.Equal(1, fixture.DigestCalls);
+        Assert.Equal(1, fixture.OpsCalls);
         var digest = ReadShared(digestPath);
         Assert.Contains("- topic :: refactor", digest);
         var memoryText = ReadShared(fixture.MemoryPath);
@@ -88,7 +66,7 @@ public sealed class MemoryCaptureTests
         fixture.AppendTurn(session);
         await Task.Delay(500, TestContext.Current.CancellationToken);
 
-        Assert.Equal(0, fixture.Adapter.DigestCalls);
+        Assert.Equal(0, fixture.DigestCalls);
         Assert.False(File.Exists(fixture.MemoryPath));
         Assert.False(Directory.Exists(fixture.SidecarDir));
     }
@@ -105,7 +83,7 @@ public sealed class MemoryCaptureTests
             && ReadShared(fixture.MemoryPath).Contains("repo.layout"));
         await Task.Delay(500, TestContext.Current.CancellationToken);
 
-        Assert.Equal(1, fixture.Adapter.DigestCalls);
+        Assert.Equal(1, fixture.DigestCalls);
     }
 
     /** 读产品正在异步追加写的产物: 必须允许共享写, 否则全量并行跑到这里会撞上"文件被另一个进程占用"而假失败。 */
@@ -116,16 +94,9 @@ public sealed class MemoryCaptureTests
         return reader.ReadToEnd();
     }
 
-    private static async Task WaitFor(Func<bool> condition)
-    {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (!condition())
-        {
-            if (DateTime.UtcNow > deadline)
-                throw new TimeoutException("condition was not met within 15 seconds");
-            await Task.Delay(50);
-        }
-    }
+    private static Task WaitFor(Func<bool> condition)
+        => TestWait.ThrowOnTimeoutAsync(condition, TestContext.Current.CancellationToken, TimeSpan.FromSeconds(5),
+            "condition was not met within 5 seconds", TimeSpan.FromMilliseconds(50));
 
     private sealed class Fixture : IDisposable
     {
@@ -136,7 +107,7 @@ public sealed class MemoryCaptureTests
 
         public Fixture(bool memoryEnabled)
         {
-            _root = Path.Combine(Path.GetTempPath(), $"dsh-capture-{Guid.NewGuid():N}");
+            _root = TempTree.CreateDirectory("dsh-capture");
             _cwd = Path.Combine(_root, "project");
             Directory.CreateDirectory(_cwd);
             var home = new HarnessHome(Path.Combine(_root, "home"));
@@ -153,7 +124,7 @@ public sealed class MemoryCaptureTests
             var ctx = new Context();
             _sessions = new SessionStore(ctx);
             var llm = new LlmRuntime(ctx);
-            Adapter = new MockCaptureAdapter();
+            Adapter = new ScriptedLlmAdapter(Provider, respond: CaptureResponse);
             llm.RegisterAdapter([Provider], Adapter);
             MemoryPath = Path.Combine(_cwd, ".dsh-memory.md");
             SidecarDir = Path.Combine(_cwd, ".dsh-memory");
@@ -161,7 +132,12 @@ public sealed class MemoryCaptureTests
             _capture = new MemoryCapture(ctx, _ => memory, new HarnessOptions(home, Cwd: _cwd));
         }
 
-        public MockCaptureAdapter Adapter { get; }
+        public ScriptedLlmAdapter Adapter { get; }
+
+        /** 摘要请求与操作请求各被叫了几次: 从适配器收到的请求里数。 */
+        public int DigestCalls => Adapter.Requests.Count(IsDigestRequest);
+
+        public int OpsCalls => Adapter.Requests.Count(request => request.Purpose == GeneratePurpose.Memory && !IsDigestRequest(request));
 
         public string MemoryPath { get; }
 

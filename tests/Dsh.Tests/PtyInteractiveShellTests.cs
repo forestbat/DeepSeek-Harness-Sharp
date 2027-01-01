@@ -58,7 +58,11 @@ public sealed class PtyInteractiveShellTests
             }, TestContext.Current.CancellationToken);
 
             await session.WriteAsync("echo probe-$(echo ok)\n"u8.ToArray(), TestContext.Current.CancellationToken);
-            var text = await WaitForAsync(output, "probe-ok", TimeSpan.FromSeconds(5));
+            _ = await TestWait.EventuallyAsync(
+                () => Text(output).Contains("probe-ok", StringComparison.Ordinal),
+                TestContext.Current.CancellationToken,
+                TimeSpan.FromSeconds(5));
+            var text = Text(output);
             Assert.Contains("probe-ok", text);
             Assert.DoesNotContain("no job control", text);
 
@@ -73,17 +77,9 @@ public sealed class PtyInteractiveShellTests
         }
     }
 
-    private static async Task<string> WaitForAsync(StringBuilder output, string marker, TimeSpan timeout)
+    private static string Text(StringBuilder output)
     {
-        var deadline = DateTime.UtcNow + timeout;
-        while (true)
-        {
-            string text;
-            lock (output)
-                text = output.ToString();
-            if (text.Contains(marker, StringComparison.Ordinal) || DateTime.UtcNow >= deadline)
-                return text;
-            await Task.Delay(200, TestContext.Current.CancellationToken);
-        }
+        lock (output)
+            return output.ToString();
     }
 }

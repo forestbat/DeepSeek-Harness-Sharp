@@ -91,14 +91,7 @@ public class MouseReportInputTests
     [Fact]
     public void Lone_Escape_Is_Held_Until_Quiet_Then_Reported()
     {
-        var parser = new TerminalInputParser();
-        parser.Append([0x1b]);
-
-        Assert.True(parser.HasPendingEscape);
-        Assert.False(parser.TryParse(out _));
-        Assert.True(parser.TryFlushPendingEscape(out var escape));
-        Assert.Equal(ConsoleKey.Escape, escape.Key.Key);
-        Assert.False(parser.HasPendingEscape);
+        TerminalInputAssert.LoneEscapeIsHeldThenFlushedAsEscapeKey(new TerminalInputParser());
     }
 
     [Fact]
@@ -199,31 +192,16 @@ public class MouseReportInputTests
 /** 代理必须从字节流里摘出鼠标报文(X10 与 SGR), 既不漏进会话, 又要把它们变成可注入的鼠标事件。 */
 public class MouseReportParserTests
 {
+    /**
+     * X10 与 SGR 报文的摘取与剔除是同一件事: 任意切点都要还原出一个鼠标事件, 报文本身不得泄漏成字面字符。
+     */
     [Theory]
     [InlineData("\u001b[M D-")]
     [InlineData("\u001b[M@D-")]
-    public void X10_Report_Is_Parsed_And_Stripped(string report)
-    {
-        var bytes = System.Text.Encoding.ASCII.GetBytes($"AB{report}CD");
-        for (var split = 1; split < bytes.Length; split++)
-        {
-            var parser = new Dsh.Pty.MouseReportParser();
-            var events = new List<Dsh.Pty.PtyMouseEvent>();
-            var output = new List<byte>();
-            output.AddRange(parser.Push(bytes.AsSpan(0, split), events));
-            output.AddRange(parser.Push(bytes.AsSpan(split), events));
-
-            // 单独的 ESC 会立即透传(不拖住 Esc 键), 所以比较时把它剔掉; 报文本身不得泄漏成字面字符。
-            Assert.Equal("ABCD", System.Text.Encoding.ASCII.GetString(output.ToArray()).Replace("\u001b", ""));
-            Assert.Single(events);
-        }
-    }
-
-    [Theory]
     [InlineData("\u001b[<32;11;5M")]
     [InlineData("\u001b[<0;3;3m")]
     [InlineData("\u001b[<64;3;3M")]
-    public void Sgr_Report_Is_Parsed_And_Stripped(string report)
+    public void Report_Is_Parsed_And_Stripped(string report)
     {
         var bytes = System.Text.Encoding.ASCII.GetBytes($"AB{report}CD");
         for (var split = 1; split < bytes.Length; split++)
@@ -234,7 +212,7 @@ public class MouseReportParserTests
             output.AddRange(parser.Push(bytes.AsSpan(0, split), events));
             output.AddRange(parser.Push(bytes.AsSpan(split), events));
 
-            // 同 X10: 边界正好切开 ESC 时它会先透传出去, 比较时剔除。
+            // 单独的 ESC 会立即透传(不拖住 Esc 键), 边界正好切开 ESC 时也会先透传出去; 比较时把它剔掉。
             Assert.Equal("ABCD", System.Text.Encoding.ASCII.GetString(output.ToArray()).Replace("\u001b", ""));
             Assert.Single(events);
         }

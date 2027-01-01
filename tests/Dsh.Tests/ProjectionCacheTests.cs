@@ -22,7 +22,7 @@ public sealed class ProjectionCacheTests
     [Fact]
     public async Task Store_AcceptsABusyPrefix_AndRejectsAGappedProjection()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-projection-prefix-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-projection-prefix");
         try
         {
             var cache = new ProjectionCache(root);
@@ -50,7 +50,7 @@ public sealed class ProjectionCacheTests
     [Fact]
     public async Task Store_KeepsAPrefixThatIsBehindTheLogTail()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-projection-prefix-short-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-projection-prefix-short");
         try
         {
             var cache = new ProjectionCache(root);
@@ -132,7 +132,7 @@ public sealed class ProjectionCacheTests
     [Fact]
     public async Task Store_RejectsStaleRevisionsAndCorruptFiles()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-projection-cache-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-projection-cache");
         var cache = new ProjectionCache(root);
         var snapshot = Snapshot(nextSeq: 8, totalEvents: 8);
         await cache.SaveAsync("local", "s-1", ToRequest(snapshot), TestContext.Current.CancellationToken);
@@ -631,14 +631,12 @@ public sealed class ProjectionCacheTests
     /** 等缓存覆盖到 total 条事件为止: 保存是后台任务, 不拿"什么时候写静"当被测行为。 */
     private static async Task<ProjectionSnapshot?> WaitForCacheAsync(ProjectionCache cache, SessionId id, long total)
     {
-        for (var attempt = 0; attempt < 200; attempt += 1)
-        {
-            if (cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, total) is { } saved
-                && saved.NextSeq >= total)
-                return saved;
-            await Task.Delay(25, TestContext.Current.CancellationToken);
-        }
-        return null;
+        var saved = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, total);
+        await TestWait.EventuallyAsync(
+            () => (saved = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, total)) is { } snapshot
+                && snapshot.NextSeq >= total,
+            TestContext.Current.CancellationToken, CacheWriteBudget, CachePollInterval);
+        return saved is { } last && last.NextSeq >= total ? last : null;
     }
 
     /**
@@ -684,14 +682,16 @@ public sealed class ProjectionCacheTests
     private static async Task<DateTime> SettledWriteTimeAsync(string path)
     {
         var seen = File.GetLastWriteTimeUtc(path);
-        for (var attempt = 0; attempt < 40; attempt += 1)
-        {
-            await Task.Delay(25, TestContext.Current.CancellationToken);
-            var current = File.GetLastWriteTimeUtc(path);
-            if (current == seen)
-                return current;
-            seen = current;
-        }
+        // 先等一个间隔: 后台保存可能还没落地, 立刻读到"没变"是假象。
+        await Task.Delay(CachePollInterval, TestContext.Current.CancellationToken);
+        await TestWait.EventuallyAsync(
+            () =>
+            {
+                var current = File.GetLastWriteTimeUtc(path);
+                if (current == seen) return true;
+                seen = current;
+                return false;
+            }, TestContext.Current.CancellationToken, CacheWriteBudget, CachePollInterval);
         return seen;
     }
 
@@ -948,6 +948,10 @@ public sealed class ProjectionCacheTests
     }
 
     private const int DiffTranscriptLines = 600;
+
+    /** 缓存保存是后台发起的, 轮询等它写静: 5 秒预算与 25 毫秒间隔。 */
+    private static readonly TimeSpan CacheWriteBudget = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan CachePollInterval = TimeSpan.FromMilliseconds(25);
 
     /** 写盘一次: 宿主报的修订(日志长度/事件条数)取自磁盘, 不落盘就等于"日志没变"。 */
     private static async Task FlushSessionsAsync(GuiTestEnvironment environment)

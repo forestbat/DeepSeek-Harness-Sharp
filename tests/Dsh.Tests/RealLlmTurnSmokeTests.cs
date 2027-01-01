@@ -21,7 +21,7 @@ public sealed class RealLlmTurnSmokeTests
             || string.IsNullOrEmpty(provider.Options?.ApiKey))
             return;
 
-        var home = Path.Combine(Path.GetTempPath(), $"dsh-real-llm-{Guid.NewGuid():N}");
+        var home = TempTree.CreateDirectory("dsh-real-llm");
         Directory.CreateDirectory(home);
         try
         {

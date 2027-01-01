@@ -201,15 +201,19 @@ public sealed class TuiRawModeEndToEndTests(ITestOutputHelper output)
             => WaitUntil(predicate, Stopwatch.GetTimestamp() + (long)(budget.TotalSeconds * Stopwatch.Frequency), failure);
 
         private void WaitUntil(Func<bool> predicate, long deadline, string failure)
-        {
-            do
-            {
-                Observe();
-                if (predicate()) return;
-            } while (Stopwatch.GetTimestamp() < deadline);
-            // Only fixed phase names, counters and flags are published, never terminal/configuration text.
-            Assert.Fail($"""
-                {failure} Phase evidence: elapsedMs={_observationClock.ElapsedMilliseconds}; observations={_observations};
+            => TestWait.RequiredAsync(
+                predicate,
+                TestContext.Current.CancellationToken,
+                Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), deadline),
+                failure,
+                interval: TimeSpan.Zero,
+                pump: Observe,
+                diagnostics: Evidence).GetAwaiter().GetResult();
+
+        /** 失败现场只有固定的阶段名、计数与标志, 绝不包含终端/配置文本。 */
+        private string Evidence()
+            => $"""
+                Phase evidence: elapsedMs={_observationClock.ElapsedMilliseconds}; observations={_observations};
                 terminalReadyMs={_terminalReadyAt?.ToString() ?? "unseen"}; alternateScreenMs={_alternateScreenAt?.ToString() ?? "unseen"};
                 rawModeMs={_rawModeAt?.ToString() ?? "unseen"}; frameStartedMs={_frameStartedAt?.ToString() ?? "unseen"}; completedFrameMs={_completedFrameAt?.ToString() ?? "unseen"};
                 alternateScreen={_screen.IsAlternateScreen}; modeObserved={_modeObserved}; modeBits={_mode}; completedFrame={_hasRenderedFrame};
@@ -217,8 +221,7 @@ public sealed class TuiRawModeEndToEndTests(ITestOutputHelper output)
                 maxTranscriptMs={_maxTranscriptMilliseconds}; maxScreenMs={_maxScreenMilliseconds}; maxSttyMs={_maxSttyMilliseconds};
                 ownerStatus={terminal.Session.Status}; cliExitPublished={File.Exists(Path.Combine(terminal.Home, "exit-code"))};
                 mainMarkerVisible={ContainsVisible("DSH-RAW-MAIN-SCREEN")}; inputPromptVisible={InputContains(">")}.
-                """);
-        }
+                """;
 
         private void Observe()
         {

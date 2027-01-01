@@ -16,12 +16,7 @@ public sealed class SessionRevertTests : IDisposable
 
     private readonly List<string> _roots = [];
 
-    private string NewRoot()
-    {
-        var directory = Path.Combine(Path.GetTempPath(), $"dsh-revert-{Guid.NewGuid():N}");
-        _roots.Add(directory);
-        return directory;
-    }
+    private string NewRoot() => TempTree.CreateTracked(_roots, "dsh-revert");
 
     public void Dispose()
     {
@@ -41,14 +36,7 @@ public sealed class SessionRevertTests : IDisposable
     private static Session BuildSession()
     {
         var id = SessionId.Create(Guid.NewGuid().ToString("N"));
-        var session = Session.Create(id, header: new SessionHeader
-        {
-            Version = SessionHeader.SessionFormatVersion,
-            Id = id,
-            CreatedAt = 1700000000000,
-            Cwd = TestCwd,
-            IsSeeded = false,
-        });
+        var session = Session.Create(id, header: SessionLogFixture.HeaderFor(id, TestCwd));
         AppendTurn(session, 1, "第一轮");
         AppendTurn(session, 2, "第二轮");
         return session;
@@ -120,15 +108,7 @@ public sealed class SessionRevertTests : IDisposable
         var forked = Session.Create(
             forkedId,
             seed: session.SnapshotEvents(),
-            header: new SessionHeader
-            {
-                Version = SessionHeader.SessionFormatVersion,
-                Id = forkedId,
-                CreatedAt = 1700000000000,
-                Cwd = TestCwd,
-                IsSeeded = true,
-                ParentSession = session.Header.Id,
-            },
+            header: SessionLogFixture.HeaderFor(forkedId, TestCwd) with { IsSeeded = true, ParentSession = session.Header.Id },
             inheritedEventCount: session.Seq);
         Assert.Null(forked.Revert(0));
         Assert.NotNull(forked.Revert(forked.InheritedEventCount));

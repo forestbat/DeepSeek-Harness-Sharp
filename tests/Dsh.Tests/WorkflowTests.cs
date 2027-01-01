@@ -9,42 +9,12 @@ using Dsh.Workflow;
 using Dsh.Subprocess;
 using Dsh.Agent;
 
+using static Dsh.Tests.TestLlm;
+
 namespace Dsh.Tests;
 
 public class WorkflowTests
 {
-    private sealed class ScriptedAdapter : LlmAdapter
-    {
-        private readonly Queue<Func<GenerateOptions, IReadOnlyList<StreamChunk>>> _script;
-
-        public ScriptedAdapter(string provider, IEnumerable<Func<GenerateOptions, IReadOnlyList<StreamChunk>>> script)
-        {
-            _script = new Queue<Func<GenerateOptions, IReadOnlyList<StreamChunk>>>(script);
-            ProviderInfo = new LlmProviderInfo(provider, provider);
-        }
-
-        public override LlmProviderInfo ProviderInfo { get; }
-
-        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
-
-        public override IAsyncEnumerable<StreamChunk> Stream(GenerateOptions options, CancellationToken cancellationToken)
-        {
-            if (_script.Count == 0)
-                throw new InvalidOperationException("scripted adapter: no scripted response left");
-            return Yield(_script.Dequeue()(options), cancellationToken);
-        }
-
-        private static async IAsyncEnumerable<StreamChunk> Yield(
-            IEnumerable<StreamChunk> chunks, [EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            foreach (var chunk in chunks)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                yield return chunk;
-                await Task.Yield();
-            }
-        }
-    }
 
     private sealed class WorkflowFixture : IDisposable
     {
@@ -64,7 +34,7 @@ public class WorkflowTests
             _ = ApprovalService.Register(Ctx);
             _ = new SubagentRuntime(Ctx);
             _subprocess = new SubprocessService(Ctx);
-            llm.RegisterAdapter(["test-provider"], new ScriptedAdapter("test-provider", script));
+            llm.RegisterAdapter(["test-provider"], new ScriptedLlmAdapter("test-provider", script));
             _spawn = SubagentInProcessProviders.RegisterSpawn(Ctx);
             _fork = SubagentInProcessProviders.RegisterFork(Ctx);
             Workflow = new WorkerThreadWorkflowEngine(Ctx, null);
@@ -89,20 +59,6 @@ public class WorkflowTests
             _subprocess.Dispose();
         }
     }
-
-    private static IReadOnlyList<StreamChunk> TextAnswer(string text) =>
-    [
-        new StreamChunk.BlockStart(0, "text"),
-        new StreamChunk.TextDelta(0, text),
-        new StreamChunk.BlockEnd(0, new TextBlock(text)),
-        new StreamChunk.Finish(new FinishReason.Stop()),
-    ];
-
-    private static IReadOnlyList<StreamChunk> ToolCallAnswer(string callId, string name, string arguments) =>
-    [
-        new StreamChunk.ToolCallDelta(0, ToolCallId.Create(callId), name, arguments),
-        new StreamChunk.Finish(new FinishReason.ToolCalls()),
-    ];
 
     private static Dictionary<string, object?> Meta(string name, string description) => new()
     {

@@ -425,7 +425,7 @@ public sealed class HarnessSettingsSaveTests
             var commands = CommandsService.Register(ctx);
             using var registration = ProviderCommand.Register(ctx, home);
 
-            var removed = await commands.Execute(new TerminalFakeAgent(ctx, new AgentRegistry(ctx), home.Root), "/provider remove beta", TestContext.Current.CancellationToken);
+            var removed = await commands.Execute(new TestAgent(ctx, home.Root, registry: new AgentRegistry(ctx)), "/provider remove beta", TestContext.Current.CancellationToken);
 
             Assert.IsType<CommandResult.Success>(removed!.Result);
             var reloaded = HarnessSettings.Load(home);
