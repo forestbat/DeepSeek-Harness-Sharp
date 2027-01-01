@@ -66,6 +66,101 @@ public sealed class ProjectionCacheTests
         }
     }
 
+    /**
+     * 已存的块与这一次投影对不上(同一段折成了别的消息条数)时: 新的整块要把旧块换掉, 而不是被丢掉。
+     *
+     * 旧行为: 新块盖住的是已经存过的区段, 于是被当成"没有新内容"丢掉, 只换掉尾部与界面状态 ——
+     * 清单里的消息条数从此与界面状态永远差一条, 以后每次打开都判为未命中整段重放(界面一直"落后 N 条")。
+     */
+    [Fact]
+    public async Task Store_ReplacesAStaleBlockWithTheFullReCapture_InsteadOfAnUnusableCache()
+    {
+        var root = TempTree.CreateDirectory("dsh-projection-stale-blocks");
+        try
+        {
+            var cache = new ProjectionCache(root);
+            await cache.SaveAsync("local", "stale", Blocked(nextSeq: 12, blockEnd: 10, messages: 1), TestContext.Current.CancellationToken);
+            Assert.Equal("m0", Assert.Single(cache.TryLoad("local", "stale", 4096, 12)!.Messages).Text);
+
+            // 这条会话被整段重新投影了一遍: 同一区间里现在有两条消息(一段思考被拆成两段)。
+            await cache.SaveAsync("local", "stale", Blocked(nextSeq: 12, blockEnd: 10, messages: 2), TestContext.Current.CancellationToken);
+            var loaded = cache.TryLoad("local", "stale", 4096, 12);
+            Assert.NotNull(loaded);
+            Assert.Equal(2, loaded.Messages.Count);
+            Assert.Equal(["m0", "m1"], loaded.Messages.Select(message => message.Text));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /** 一份对不上的快照(清单条数与界面状态不一致)不许写下去: 写下去就是一份永远命不中的缓存。 */
+    [Fact]
+    public async Task Store_RefusesASnapshotWhoseUiStatesDoNotMatchItsMessages()
+    {
+        var root = TempTree.CreateDirectory("dsh-projection-mismatch");
+        try
+        {
+            var cache = new ProjectionCache(root);
+            await cache.SaveAsync("local", "mismatch", Blocked(nextSeq: 12, blockEnd: 10, messages: 1), TestContext.Current.CancellationToken);
+            var refused = Blocked(nextSeq: 12, blockEnd: 10, messages: 1) with
+            {
+                UiState = new ProjectionUiState
+                {
+                    States = [new MessageUiState(0, false, false, 0), new MessageUiState(1, false, false, 0)],
+                },
+            };
+            await cache.SaveAsync("local", "mismatch", refused, TestContext.Current.CancellationToken);
+            var loaded = cache.TryLoad("local", "mismatch", 4096, 12);
+            Assert.NotNull(loaded);
+            Assert.Single(loaded.Messages);
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /** 一段已完成回合的块(覆盖 [0, blockEnd))加一份空尾部: 块里放 messages 条消息。 */
+    private static ProjectionSaveRequest Blocked(long nextSeq, long blockEnd, int messages)
+    {
+        var items = Enumerable.Range(0, messages)
+            .Select(index => new MessageSnapshot
+            {
+                Role = "你", Kind = (int)MessageKind.User, Text = $"m{index}", RenderSeq = index, Detail = "",
+                IsExpanded = true, IsStreaming = false, Feedback = 0, ToolName = "", ArgumentText = "",
+                ResultText = "", HasResult = false, IsToolError = false, IsDiffExpanded = false, IsSubagentTool = false,
+            })
+            .ToList();
+        return new ProjectionSaveRequest
+        {
+            NextSeq = nextSeq,
+            Contiguous = true,
+            TotalEvents = nextSeq,
+            LogLength = 4096,
+            LastEventTime = 1700000000000,
+            LastEventType = "user/message",
+            BlocksEndSeq = blockEnd,
+            NewBlock = new ProjectionBlock
+            {
+                FirstSeq = 0, EndSeq = blockEnd, Messages = items, Trace = [], Diffs = [], Deliverables = [],
+            },
+            Tail = new ProjectionTail
+            {
+                NextSeq = nextSeq, RenderedAny = true, IsBusy = false, CompactionBusy = false,
+                Messages = [], Trace = [], LastUserMessageSeqs = [], PendingToolCalls = [],
+                Tokens = new TokenStatsSnapshot(0, 0, 0, null, 0, ""), Deliverables = [], Diffs = [], Queued = [],
+            },
+            UiState = new ProjectionUiState
+            {
+                States = [.. items.Select((item, index) => new MessageUiState(index, item.IsExpanded, item.IsDiffExpanded, item.Feedback))],
+            },
+        };
+    }
+
     /** 一份最小的合法投影: 一条用户消息, 覆盖到第 nextSeq 条, 日志修订 4096 字节。 */
     private static ProjectionSnapshot Snapshot(long nextSeq, long totalEvents) => new()
     {
