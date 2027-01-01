@@ -11,6 +11,8 @@ using Dsh.Subagent;
 using Dsh.Sdk;
 using Dsh.Agent;
 
+using static Dsh.Tests.TestLlm;
+
 namespace Dsh.Tests;
 
 public class SubagentTests
@@ -18,56 +20,6 @@ public class SubagentTests
     private static readonly TimeSpan RunCompletionTimeout = TimeSpan.FromSeconds(5);
     private const string ToolSubagentPackage = "@deepseek-ai/dsh-tool-subagent";
     private const string AlternateDefaultRoute = "alt-provider/alt-fast";
-
-    private sealed class ScriptedAdapter : LlmAdapter
-    {
-        private readonly Queue<Func<GenerateOptions, IReadOnlyList<StreamChunk>>> _script;
-        private readonly IReadOnlyList<string> _models;
-        private readonly LlmModelReasoningInfo? _reasoning;
-
-        public ScriptedAdapter(
-            string provider,
-            IEnumerable<Func<GenerateOptions, IReadOnlyList<StreamChunk>>> script,
-            IReadOnlyList<string>? models = null,
-            LlmModelReasoningInfo? reasoning = null)
-        {
-            _script = new Queue<Func<GenerateOptions, IReadOnlyList<StreamChunk>>>(script);
-            _models = models ?? [];
-            _reasoning = reasoning;
-            ProviderInfo = new LlmProviderInfo(provider, provider);
-        }
-
-        public List<GenerateOptions> Requests { get; } = [];
-
-        public override LlmProviderInfo ProviderInfo { get; }
-
-        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
-
-        public override IReadOnlyList<LlmModelInfo> ListModels()
-            => [.. _models.Select(model => new LlmModelInfo(ProviderInfo.Id, model, model))];
-
-        public override LlmResolvedModelInfo ResolveModel(string model)
-            => new(ProviderInfo.Id, model, model, Reasoning: _reasoning);
-
-        public override IAsyncEnumerable<StreamChunk> Stream(GenerateOptions options, CancellationToken cancellationToken)
-        {
-            Requests.Add(options);
-            if (_script.Count == 0)
-                throw new InvalidOperationException("scripted adapter: no scripted response left");
-            return Yield(_script.Dequeue()(options), cancellationToken);
-        }
-
-        private static async IAsyncEnumerable<StreamChunk> Yield(
-            IEnumerable<StreamChunk> chunks, [EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            foreach (var chunk in chunks)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                yield return chunk;
-                await Task.Yield();
-            }
-        }
-    }
 
     private sealed class SubagentFixture : IDisposable
     {
@@ -93,7 +45,7 @@ public class SubagentTests
             _ = new AgentLoop(Ctx);
             Approval = ApprovalService.Register(Ctx);
             Subagents = new SubagentRuntime(Ctx);
-            Adapter = new ScriptedAdapter("test-provider", script, models);
+            Adapter = new ScriptedLlmAdapter("test-provider", script, models);
             Llm.RegisterAdapter(["test-provider"], Adapter);
             _spawn = SubagentInProcessProviders.RegisterSpawn(Ctx);
             _fork = SubagentInProcessProviders.RegisterFork(Ctx);
@@ -113,7 +65,7 @@ public class SubagentTests
         public ApprovalService Approval { get; }
         private AgentRegistry Agents { get; }
         public SubagentRuntime Subagents { get; }
-        public ScriptedAdapter Adapter { get; }
+        public ScriptedLlmAdapter Adapter { get; }
 
         public async Task<AgentLoopAgent> CreateParent(string id)
             => (AgentLoopAgent)(await CreateParentHandle(id)).Agent;
@@ -135,20 +87,6 @@ public class SubagentTests
             _fork.Dispose();
         }
     }
-
-    private static IReadOnlyList<StreamChunk> TextAnswer(string text) =>
-    [
-        new StreamChunk.BlockStart(0, "text"),
-        new StreamChunk.TextDelta(0, text),
-        new StreamChunk.BlockEnd(0, new TextBlock(text)),
-        new StreamChunk.Finish(new FinishReason.Stop()),
-    ];
-
-    private static IReadOnlyList<StreamChunk> ToolCallAnswer(string callId, string name, string arguments) =>
-    [
-        new StreamChunk.ToolCallDelta(0, ToolCallId.Create(callId), name, arguments),
-        new StreamChunk.Finish(new FinishReason.ToolCalls()),
-    ];
 
     private static List<T> CollectEvents<TNotification, T>(Context ctx, Func<TNotification, T> select)
         where TNotification : INotification
@@ -720,7 +658,7 @@ public class SubagentTests
         var reasoning = new LlmModelReasoningInfo(
             [new LlmReasoningEffortInfo(ReasoningEffortId.Create("low"), "Low"), new LlmReasoningEffortInfo(ReasoningEffortId.Create("high"), "High")],
             ReasoningEffortId.Create("high"));
-        var alternate = new ScriptedAdapter("alt-provider", EchoRoute(2), ["alt-fast", "vendor/alt-nested"], reasoning);
+        var alternate = new ScriptedLlmAdapter("alt-provider", EchoRoute(2), ["alt-fast", "vendor/alt-nested"], reasoning);
         using var registration = fixture.Llm.RegisterAdapter(["alt-provider"], alternate);
         var parent = await fixture.CreateParent("session-parent-models");
 
@@ -788,7 +726,7 @@ public class SubagentTests
         {
             await File.WriteAllTextAsync(Path.Combine(home, "settings.yaml"), $"subagent:\n  default_model: {defaultModel}\n");
             using var fixture = new SubagentFixture(EchoRoute(1), models: ["test-model"], home: new HarnessHome(home), pluginConfig: pluginConfig);
-            var alternate = new ScriptedAdapter("alt-provider", EchoRoute(1), ["alt-fast", "vendor/alt-nested"]);
+            var alternate = new ScriptedLlmAdapter("alt-provider", EchoRoute(1), ["alt-fast", "vendor/alt-nested"]);
             using var registration = fixture.Llm.RegisterAdapter(["alt-provider"], alternate);
             var parent = await fixture.CreateParent($"session-parent-default-model-{Guid.NewGuid():N}");
             var args = new JsonObject { ["description"] = "default route", ["prompt"] = "report your route" };

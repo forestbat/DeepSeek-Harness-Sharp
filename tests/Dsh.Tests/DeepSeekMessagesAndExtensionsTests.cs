@@ -179,12 +179,7 @@ public sealed class DeepSeekMessagesAndExtensionsTests
         });
 
         var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        var llm = new LlmRuntime(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (_, _, llm, agents) = TestAgentRuntime.Compose(ctx);
         var connection = new DeepSeekConnectionOptions(
             server.BaseUrl,
             "TEST_KEY",
@@ -264,12 +259,7 @@ public sealed class DeepSeekMessagesAndExtensionsTests
         });
 
         var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        var llm = new LlmRuntime(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (_, _, llm, agents) = TestAgentRuntime.Compose(ctx);
         var connection = new DeepSeekConnectionOptions(
             server.BaseUrl,
             "TEST_KEY",

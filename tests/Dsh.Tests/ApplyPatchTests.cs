@@ -18,7 +18,7 @@ public sealed class ApplyPatchTests : IDisposable
 
     public ApplyPatchTests()
     {
-        _tempDir = Path.Combine(Path.GetTempPath(), $"dsh-apply-patch-{Guid.NewGuid():N}");
+        _tempDir = TempTree.CreateDirectory("dsh-apply-patch");
         Directory.CreateDirectory(_tempDir);
     }
 

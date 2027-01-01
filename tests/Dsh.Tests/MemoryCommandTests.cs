@@ -25,7 +25,7 @@ public sealed class MemoryCommandTests
                 Path.Combine(projectDir, ".dsh-memory"));
             ctx.Provide(MemoryServices.ProjectMemory, memory);
             using var registration = MemoryCommand.Register(ctx);
-            var agent = new FakeAgent(ctx, projectDir);
+            var agent = new TestAgent(ctx, projectDir);
 
             var disabled = await commands.Execute(agent, "/memory off", TestContext.Current.CancellationToken);
             Assert.NotNull(disabled);
@@ -61,7 +61,7 @@ public sealed class MemoryCommandTests
             ctx.Provide(MemoryServices.ProjectMemory, new ProjectMemory(
                 new FileMemoryStore(Path.Combine(projectDir, ".dsh-memory.md")),
                 Path.Combine(projectDir, ".dsh-memory")));
-            var agent = new FakeAgent(ctx, projectDir);
+            var agent = new TestAgent(ctx, projectDir);
             var file = Path.Combine(projectDir, ".dsh-memory.md");
 
             await File.WriteAllTextAsync(file, "## Facts\n- a.marker :: from-a (2026-01-01T00:00:00Z)\n", TestContext.Current.CancellationToken);
@@ -124,7 +124,7 @@ public sealed class MemoryCommandTests
             _ = new SystemPrompt(ctx, new SystemPromptConfig());
             var commands = CommandsService.Register(ctx);
             using var registration = MemoryCommand.Register(ctx);
-            var agent = new FakeAgent(ctx);
+            var agent = new TestAgent(ctx);
 
             var hidden = await commands.Execute(agent, "/memory show", TestContext.Current.CancellationToken);
             Assert.NotNull(hidden);
@@ -161,7 +161,7 @@ public sealed class MemoryCommandTests
             _ = new SystemPrompt(ctx, new SystemPromptConfig());
             var commands = CommandsService.Register(ctx);
             using var registration = MemoryCommand.Register(ctx);
-            var agent = new FakeAgent(ctx);
+            var agent = new TestAgent(ctx);
 
             var shown = await commands.Execute(agent, "/memory show", TestContext.Current.CancellationToken);
 
@@ -186,7 +186,7 @@ public sealed class MemoryCommandTests
             _ = new SystemPrompt(ctx, new SystemPromptConfig());
             var commands = CommandsService.Register(ctx);
             using var registration = MemoryCommand.Register(ctx);
-            var agent = new FakeAgent(ctx);
+            var agent = new TestAgent(ctx);
 
             var result = await commands.Execute(agent, "/memory maybe", TestContext.Current.CancellationToken);
 
@@ -218,8 +218,8 @@ public sealed class MemoryCommandTests
             await File.WriteAllTextAsync(Path.Combine(projectA, ".dsh-memory.md"), "## Facts\n- a.marker :: from-a (2026-01-01T00:00:00Z)\n", TestContext.Current.CancellationToken);
             await File.WriteAllTextAsync(Path.Combine(projectB, ".dsh-memory.md"), "## Facts\n- b.marker :: from-b (2026-01-01T00:00:00Z)\n", TestContext.Current.CancellationToken);
 
-            var assemblyA = await systemPrompt.Assemble(new AssembleContext(Agent: new FakeAgent(ctx, projectA)));
-            var assemblyB = await systemPrompt.Assemble(new AssembleContext(Agent: new FakeAgent(ctx, projectB)));
+            var assemblyA = await systemPrompt.Assemble(new AssembleContext(Agent: new TestAgent(ctx, projectA)));
+            var assemblyB = await systemPrompt.Assemble(new AssembleContext(Agent: new TestAgent(ctx, projectB)));
             var contextA = PromptRender.RenderContextSnapshot(assemblyA);
             var contextB = PromptRender.RenderContextSnapshot(assemblyB);
 
@@ -234,50 +234,4 @@ public sealed class MemoryCommandTests
         }
     }
 
-    private sealed class FakeAgent : IAgent
-    {
-        public FakeAgent(Context ctx, string? cwd = null)
-        {
-            Ctx = ctx;
-            var id = SessionId.Create($"session-{Guid.NewGuid():N}");
-            Session = Session.Create(id, null, new SessionHeader
-            {
-                Version = SessionHeader.SessionFormatVersion,
-                Id = id,
-                CreatedAt = 0,
-                Cwd = cwd ?? Path.GetTempPath(),
-                IsSeeded = false,
-            });
-        }
-
-        public SessionId Id => Session.Id;
-        public AgentId AgentId => Session.Header.AgentId ?? AgentId.FromSession(Id);
-        public Session Session { get; }
-        public ScopeKey ScopeKey { get; } = new();
-        public Context Ctx { get; }
-        public AgentStatus Status => AgentStatus.Idle;
-        public AgentOptions Options { get; } = new();
-
-        public void Cancel(AgentCancelCause cause, bool keepInbox = false)
-        {
-        }
-
-        public Task WhenIdle() => Task.CompletedTask;
-
-        public void Send(UserMessage message, string target, bool wakeup)
-        {
-        }
-
-        public void Followup(UserMessage message)
-        {
-        }
-
-        public void Steer(UserMessage message)
-        {
-        }
-
-        public void Inject(UserMessage message)
-        {
-        }
-    }
 }

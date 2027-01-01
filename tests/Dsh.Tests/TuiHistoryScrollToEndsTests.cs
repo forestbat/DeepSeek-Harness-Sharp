@@ -87,31 +87,16 @@ public sealed class TuiHistoryScrollToEndsTests
     /** 一份会话: 打开(窗口化恢复) → 一路 PageUp 到头 → 一路 PageDown 回尾, 两段都计时。 */
     private static async Task<string> ScrollAsync(string root, TuiHistoryAcceptanceTests.Pick pick)
     {
-        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
-        TuiHistoryAcceptanceTests.Seed(environment.App.Home, root, pick);
-        await using var restarted = await environment.RestartAsync();
-        var agents = restarted.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         using var budget = new CancellationTokenSource(PerSessionBudget);
-        var handle = await agents.Resume(
-            new ResumeAgentOptions(SessionId.Create(pick.Id), new AgentOptions("test", "test-model")),
-            budget.Token);
-        var agent = (AgentLoopAgent)handle.Agent;
-        // 先折出检查点再重进: 只有带检查点的会话才会窗口化恢复(常驻尾窗 + 前缀按页读),
-        // 否则整份历史都在内存里, 翻页根本不会触发补页。
-        agent.Session.AssertFullyFolded();
-        await restarted.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(agent.Session);
-        await using var windowed = await restarted.RestartAsync();
-        agents = windowed.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
-        handle = await agents.Resume(
-            new ResumeAgentOptions(SessionId.Create(pick.Id), new AgentOptions("test", "test-model")),
-            budget.Token);
-        agent = (AgentLoopAgent)handle.Agent;
+        // 先折出检查点再重进(TestTuiHistorySession): 否则整份历史都在内存里, 翻页根本不会触发补页。
+        await using var history = await TestTuiHistorySession.OpenCorpusAsync(root, pick, budget.Token);
+        var agent = history.Agent;
         Assert.True(agent.Session.ResidentFrom > 0,
             $"{pick.Id}: 期望窗口化恢复(前缀按页读), 实际 residentFrom={agent.Session.ResidentFrom}");
 
-        using var chat = new ChatWindow(windowed.App.Ctx, agent, windowed.App.Home);
+        using var chat = new ChatWindow(history.Windowed.App.Ctx, agent, history.Windowed.App.Home);
         var pane = chat.InputPane;
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.True(pane.HasOlderHistory, $"{pick.Id}: 打开的窗口必须只覆盖尾部, 前面还有历史可补");
 
         var up = Walk(chat, pane, ConsoleKey.PageUp, test => test.HasOlderHistory, nameof(ConsoleKey.PageUp));
@@ -139,7 +124,7 @@ public sealed class TuiHistoryScrollToEndsTests
         {
             var clock = Stopwatch.StartNew();
             pane.HandleKey(new ConsoleKeyInfo('\0', press % 2 == 0 ? ConsoleKey.PageUp : ConsoleKey.PageDown, false, false, false));
-            Draw(chat);
+            TuiFrame.Draw(chat);
             times.Add(clock.ElapsedMilliseconds);
         }
         return string.Create(CultureInfo.InvariantCulture,
@@ -175,7 +160,7 @@ public sealed class TuiHistoryScrollToEndsTests
             var allocBefore = GC.GetTotalAllocatedBytes();
             var press = Stopwatch.StartNew();
             pane.HandleKey(new ConsoleKeyInfo('\0', key, false, false, false));
-            Draw(chat);
+            TuiFrame.Draw(chat);
             press.Stop();
             // 每一次按键都必须让视口、窗口或跟随状态真的动一下: 滚动位置变了、端点变了(补页 + 裁切都会挪端点)、
             // 或者翻回了末尾(恢复贴底)。
@@ -234,10 +219,4 @@ public sealed class TuiHistoryScrollToEndsTests
         return sorted[index];
     }
 
-    private static void Draw(ChatWindow chat)
-    {
-        chat.DrainUi();
-        var grid = new CellGrid(100, 30);
-        chat.Draw(grid, LayoutEngine.Calculate(100, 30));
-    }
 }

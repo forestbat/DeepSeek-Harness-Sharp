@@ -1,7 +1,4 @@
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
-using Dsh.Plugins;
-using Dsh.Plugins.Generator;
 
 namespace Dsh.Tests;
 
@@ -67,23 +64,5 @@ public class PluginGeneratorTests
     }
 
     private static GeneratorDriverRunResult RunGenerator(string source)
-    {
-        var compilation = CSharpCompilation.Create(
-            "Sample.Plugin",
-            [CSharpSyntaxTree.ParseText(source)],
-            References(),
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
-        return CSharpGeneratorDriver.Create(new DshPluginCatalogGenerator())
-            .RunGenerators(compilation)
-            .GetRunResult();    }
-
-    private static MetadataReference[] References()
-    {
-        var trusted = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator);
-        return trusted
-            .Concat([typeof(IDshPlugin).Assembly.Location, typeof(Dsh.Runtime.Context).Assembly.Location])
-            .Distinct()
-            .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))
-            .ToArray();
-    }
+        => TestPluginCompiler.RunCatalogGenerator("Sample.Plugin", source, TestPluginCompiler.PluginContractReferences());
 }

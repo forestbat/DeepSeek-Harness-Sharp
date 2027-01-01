@@ -159,7 +159,7 @@ public sealed class ProviderCatalogTests
     [Fact]
     public void Embedded_Snapshot_Is_Available_Without_Cache()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-catalog-embedded", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-catalog-embedded");
         Directory.CreateDirectory(home);
         try
         {
@@ -181,7 +181,7 @@ public sealed class ProviderCatalogTests
     [Fact]
     public void LoadCached_Reads_Cache_Without_Network()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-provider-catalog", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-provider-catalog");
         try
         {
             var cache = ProviderCatalog.CacheFile(HarnessHome.Resolve(home));

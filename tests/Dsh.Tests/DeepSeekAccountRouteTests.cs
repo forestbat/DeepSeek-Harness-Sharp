@@ -288,12 +288,7 @@ public sealed class DeepSeekAccountRouteTests
         return (text.ToString(), failure);
     }
 
-    private static async Task WaitForAsync(Func<int> count, int expected)
-    {
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(20);
-        while (count() < expected && DateTimeOffset.UtcNow < deadline)
-            await Task.Delay(50, TestContext.Current.CancellationToken);
-    }
+    private static Task WaitForAsync(Func<int> count, int expected) => TestWait.EventuallyAsync(() => count() >= expected, TestContext.Current.CancellationToken, TimeSpan.FromSeconds(20), interval: TimeSpan.FromMilliseconds(50));
 
     /** 独立 home; 需要"已登录"时用生产存储写入一条经纪, 不伪造凭据读取。 */
     private sealed class TestHome : IDisposable
@@ -356,13 +351,9 @@ public sealed class DeepSeekAccountRouteTests
                 return;
             // 账号可能落到自己那条 `deepseek-account`, 也可能落到用户已配的同类 provider 上;
             // 判据统一成"有任一 provider 能列出模型", 不猜它选了哪一条。
-            var deadline = DateTimeOffset.UtcNow.AddSeconds(20);
-            while (DateTimeOffset.UtcNow < deadline)
-            {
-                if (llm.ListProviders().Any(provider => llm.ListModels(provider.Id).Count > 0))
-                    return;
-                await Task.Delay(25, TestContext.Current.CancellationToken);
-            }
+            await TestWait.EventuallyAsync(
+                () => llm.ListProviders().Any(provider => llm.ListModels(provider.Id).Count > 0),
+                TestContext.Current.CancellationToken, TimeSpan.FromSeconds(20), TimeSpan.FromMilliseconds(25));
         }
 
         /** 跑一轮并返回最终请求头里的模型; 失败由调用方从异常里看。 */

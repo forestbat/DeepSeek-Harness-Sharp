@@ -388,17 +388,10 @@ public sealed class SessionEventLogTests : IDisposable
 
     private (string Root, SessionHeader Header, long Total) Store()
     {
-        var root = Path.Combine(Path.GetTempPath(), "dsh-eventlog", Guid.NewGuid().ToString("N"));
+        var root = TempTree.CreateDirectory("dsh-eventlog");
         Directory.CreateDirectory(root);
         _roots.Add(root);
-        var header = new SessionHeader
-        {
-            Id = SessionId.Create(Guid.NewGuid().ToString("N")),
-            Version = SessionHeader.SessionFormatVersion,
-            Cwd = Path.Combine(root, "workspace"),
-            CreatedAt = 1_700_000_000_000,
-            IsSeeded = false,
-        };
+        var header = SessionLogFixture.HeaderIn(root);
         var session = Session.Create(header.Id, null, header);
         while (session.Seq < EventCount)
         {

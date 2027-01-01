@@ -14,7 +14,7 @@ public sealed class RemoteHostTcpListenerTests
     public async Task TcpListener_ServesAuthenticatedClientAndRejectsWrongToken()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
-        await using var backend = await RemoteHostCapabilityTests.FakeBackend.CreateAsync(cancellationToken);
+        await using var backend = await TestRemoteHostBackend.CreateAsync(cancellationToken);
         var token = Guid.NewGuid().ToString("N");
         var server = new RemoteHostServer(new RemoteHostServerOptions(token), backend);
         var bound = new TaskCompletionSource<IPEndPoint>(TaskCreationOptions.RunContinuationsAsynchronously);

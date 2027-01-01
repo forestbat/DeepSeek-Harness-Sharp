@@ -24,7 +24,7 @@ public sealed class SessionScaleBenchTests
     [InlineData(JsonlCompression.Zstd, 100_000)]
     public void LoadCost_GrowsLinearlyWithEventCount(JsonlCompression compression, int eventCount)
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-scale-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-scale");
         Directory.CreateDirectory(root);
         try
         {
@@ -75,7 +75,7 @@ public sealed class SessionScaleBenchTests
     public void WindowedRead_BeatsFullParseForTailAndMiddleWindows()
     {
         const int eventCount = 200_000;
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-window-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-window");
         Directory.CreateDirectory(root);
         try
         {

@@ -233,21 +233,9 @@ public sealed class SessionWindowedReplaceTests
         return new WindowedLog([.. session.SnapshotEvents()], checkpoint.Seq, shadowStart);
     }
 
-    private static string NewRoot()
-    {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-window-replace-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(root);
-        return root;
-    }
+    private static string NewRoot() => TempTree.CreateDirectory("dsh-window-replace");
 
-    private static SessionHeader NewHeader(string root) => new()
-    {
-        Version = SessionHeader.SessionFormatVersion,
-        Id = SessionId.Create(Guid.NewGuid().ToString("N")),
-        Cwd = Path.Combine(root, "workspace"),
-        CreatedAt = 0,
-        IsSeeded = false,
-    };
+    private static SessionHeader NewHeader(string root) => SessionLogFixture.HeaderIn(root, createdAt: 0);
 
     private static string WriteLog(string root, SessionHeader header, IReadOnlyList<SessionEvent> events)
     {

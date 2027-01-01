@@ -30,8 +30,8 @@ public sealed class RemoteHostCapabilityTests
     [Fact(Timeout = 5000)]
     public async Task SessionsToolsFilesAndMessageFlowOverTheWire()
     {
-        await using var backend = await FakeBackend.CreateAsync(Ct);
-        await using var fixture = await HostFixture.CreateAsync(backend, TestContext.Current.CancellationToken);
+        await using var backend = await TestRemoteHostBackend.CreateAsync(Ct);
+        await using var fixture = await ConnectHostAsync(backend, TestContext.Current.CancellationToken);
         var client = fixture.Client;
 
         Assert.Empty(await client.ListSessionsAsync(Ct));
@@ -78,8 +78,8 @@ public sealed class RemoteHostCapabilityTests
     [Fact(Timeout = 5000)]
     public async Task ApprovalRequestRoundTripsBack()
     {
-        await using var backend = await FakeBackend.CreateAsync(Ct);
-        await using var fixture = await HostFixture.CreateAsync(backend, TestContext.Current.CancellationToken);
+        await using var backend = await TestRemoteHostBackend.CreateAsync(Ct);
+        await using var fixture = await ConnectHostAsync(backend, TestContext.Current.CancellationToken);
         var received = new TaskCompletionSource<RemoteApprovalRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var subscription = CancellationTokenSource.CreateLinkedTokenSource(Ct);
         var pump = Task.Run(async () =>
@@ -108,8 +108,8 @@ public sealed class RemoteHostCapabilityTests
     [Fact(Timeout = 5000)]
     public async Task PtyEchoesInputOverTheWire()
     {
-        await using var backend = await FakeBackend.CreateAsync(Ct);
-        await using var fixture = await HostFixture.CreateAsync(backend, TestContext.Current.CancellationToken);
+        await using var backend = await TestRemoteHostBackend.CreateAsync(Ct);
+        await using var fixture = await ConnectHostAsync(backend, TestContext.Current.CancellationToken);
         var ptyId = await fixture.Client.Pty.StartPtyAsync(new RemotePtyStartRequest("/bin/sh", []), Ct);
 
         var pipe = new System.IO.Pipelines.Pipe();
@@ -130,8 +130,8 @@ public sealed class RemoteHostCapabilityTests
     [Fact(Timeout = 5000)]
     public async Task QuestionRequestRoundTripsBack()
     {
-        await using var backend = await FakeBackend.CreateAsync(Ct);
-        await using var fixture = await HostFixture.CreateAsync(backend, TestContext.Current.CancellationToken);
+        await using var backend = await TestRemoteHostBackend.CreateAsync(Ct);
+        await using var fixture = await ConnectHostAsync(backend, TestContext.Current.CancellationToken);
         var received = new TaskCompletionSource<RemoteQuestionRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var subscription = CancellationTokenSource.CreateLinkedTokenSource(Ct);
         var pump = Task.Run(async () =>
@@ -161,9 +161,9 @@ public sealed class RemoteHostCapabilityTests
     [Fact(Timeout = 30000)]
     public async Task GenericApprovalCancellationKeepsOldHostPendingUntilOrdinaryReject()
     {
-        await using var backend = await FakeBackend.CreateAsync(TestContext.Current.CancellationToken);
+        await using var backend = await TestRemoteHostBackend.CreateAsync(TestContext.Current.CancellationToken);
         // 同一个真实 host, 只是握手时不通告决策取消能力。
-        await using var fixture = await HostFixture.CreateAsync(new RemoteHostServerOptions(null, [DecisionProtocol.Capability]), backend, TestContext.Current.CancellationToken);
+        await using var fixture = await ConnectHostAsync(new RemoteHostServerOptions(null, [DecisionProtocol.Capability]), backend, TestContext.Current.CancellationToken);
         Assert.False(fixture.Client.Supports(DecisionProtocol.Capability));
         var waiting = backend.Pending.AskApprovalAsync(new RemoteApprovalRequest("legacy-approval", "session-1", "bash", null, "Approve?"), cancellationToken: Ct);
         var parameters = JsonSerializer.SerializeToElement(
@@ -181,9 +181,9 @@ public sealed class RemoteHostCapabilityTests
     [Fact(Timeout = 30000)]
     public async Task GenericQuestionDismissalKeepsOldHostPendingUntilOrdinaryAnswer()
     {
-        await using var backend = await FakeBackend.CreateAsync(TestContext.Current.CancellationToken);
+        await using var backend = await TestRemoteHostBackend.CreateAsync(TestContext.Current.CancellationToken);
         // 同一个真实 host, 只是握手时不通告决策取消能力。
-        await using var fixture = await HostFixture.CreateAsync(new RemoteHostServerOptions(null, [DecisionProtocol.Capability]), backend, TestContext.Current.CancellationToken);
+        await using var fixture = await ConnectHostAsync(new RemoteHostServerOptions(null, [DecisionProtocol.Capability]), backend, TestContext.Current.CancellationToken);
         Assert.False(fixture.Client.Supports(DecisionProtocol.Capability));
         var waiting = backend.Pending.AskQuestionAsync(new RemoteQuestionRequest("legacy-question", "session-1",
             [new RemoteQuestionItem("choice", "Choose.", null, null, [new RemoteQuestionOption("A", null), new RemoteQuestionOption("B", null)], false)]), cancellationToken: TestContext.Current.CancellationToken);
@@ -207,7 +207,7 @@ public sealed class RemoteHostCapabilityTests
         await using var environment = await GuiTestEnvironment.CreateAsync();
         await using var backend = await HarnessRemoteHostBackend.CreateAsync(environment.App, TestContext.Current.CancellationToken);
         IRemoteHostBackend composed = includeOptional ? backend : new CoreOnlyBackend(backend);
-        await using var fixture = await HostFixture.CreateAsync(composed, Ct);
+        await using var fixture = await ConnectHostAsync(composed, Ct);
         var client = fixture.Client;
         var info = await client.InfoAsync(Ct);
         Assert.Equal(client.Hello.Capabilities, info.Capabilities);
@@ -261,7 +261,7 @@ public sealed class RemoteHostCapabilityTests
     {
         await using var environment = await GuiTestEnvironment.CreateAsync();
         await using var backend = await HarnessRemoteHostBackend.CreateAsync(environment.App, TestContext.Current.CancellationToken);
-        await using var fixture = await HostFixture.CreateAsync(backend, Ct);
+        await using var fixture = await ConnectHostAsync(backend, Ct);
         await using var first = new TestForwardProxy(keepAlive: true);
         await using var second = new TestForwardProxy(keepAlive: true);
         var home = environment.App.Home;
@@ -296,7 +296,7 @@ public sealed class RemoteHostCapabilityTests
         await using var backend = await HarnessRemoteHostBackend.CreateAsync(environment.App, TestContext.Current.CancellationToken);
         await using var forwarding = new TestForwardProxy();
         var outbound = new OutboundOnlyNetwork(backend.Network!);
-        await using var fixture = await HostFixture.CreateAsync(new CoreOnlyBackend(backend, outbound), Ct);
+        await using var fixture = await ConnectHostAsync(new CoreOnlyBackend(backend, outbound), Ct);
         var client = fixture.Client;
         Assert.True(client.Supports(NetworkProtocol.Capability));
         Assert.False(client.Supports(NetworkProtocol.ReloadCapability));
@@ -334,204 +334,26 @@ public sealed class RemoteHostCapabilityTests
         public IRemoteNetworkBackend? Network => network;
     }
 
-    private static async Task WaitForAsync(Func<bool> condition, CancellationToken cancellationToken)
+    private static Task WaitForAsync(Func<bool> condition, CancellationToken cancellationToken) => TestWait.RequiredAsync(condition, cancellationToken, TimeSpan.FromMilliseconds(5000), "condition not met in time");
+
+    /** 旧名字: EditorBridgeTests/WebBridgeTests 按 RemoteHostCapabilityTests.FakeBackend 取替身; 实现在 TestRemoteHostBackend。 */
+    internal sealed class FakeBackend : TestRemoteHostBackend
     {
-        for (var attempt = 0; attempt < 500 && !condition(); attempt++)
-            await Task.Delay(10, cancellationToken);
-        Assert.True(condition(), "condition not met in time");
+        private FakeBackend(TestRemoteHostBackendOptions options, Opened opened) : base(options, opened)
+        {
+        }
+
+        public static new async Task<FakeBackend> CreateAsync(CancellationToken cancellationToken)
+            => new(FullOptions, await OpenAsync(FullOptions, cancellationToken));
     }
 
-    /** 记录/回放式的远端后端替身; 不依赖 harness。待决策队列、会话登记表、文件系统(限于 Root)与通知历史用真实实现。 */
-    internal sealed class FakeBackend : IRemoteHostBackend, IRemoteSessionBackend, IRemotePtyBackend, IAsyncDisposable
+    private static Task<LoopbackHostConnection> ConnectHostAsync(IRemoteHostBackend backend, CancellationToken cancellationToken)
+        => ConnectHostAsync(new RemoteHostServerOptions(null), backend, cancellationToken);
+
+    private static Task<LoopbackHostConnection> ConnectHostAsync(RemoteHostServerOptions options, IRemoteHostBackend backend, CancellationToken cancellationToken)
     {
-        private readonly string _directory;
-        private readonly Dictionary<string, RemoteSessionSummary> _sessions = [];
-        private readonly Dictionary<string, Channel<RemoteSessionEvent>> _events = [];
-        private readonly Dictionary<string, long> _sequences = [];
-        private readonly Dictionary<string, Channel<RemotePtyOutput>> _pty = [];
-
-        private FakeBackend(string directory, HostPendingDecisions pending, HostSessionRegistry sessions, HostNotificationCenter notifications)
-        {
-            _directory = directory;
-            Pending = pending;
-            Sessions = sessions;
-            Notifications = notifications;
-            Files = new HostFileSystem(new HostPathPolicy([directory], () => []));
-        Git = new HostGitService(Files.Policy, new GitService());
-        }
-
-        public static async Task<FakeBackend> CreateAsync(CancellationToken cancellationToken)
-        {
-            var directory = TempTree.CreateDirectory("rh-cap");
-            var pending = new HostPendingDecisions();
-            var sessions = await HostSessionRegistry.OpenAsync(Path.Combine(directory, "sessions.json"), pending, cancellationToken);
-            var notifications = await HostNotificationCenter.OpenAsync(Path.Combine(directory, HostNotificationCenter.FileName), sessions, pending, cancellationToken);
-            return new FakeBackend(directory, pending, sessions, notifications);
-        }
-
-        /** The only directory the fake host's file system may touch. */
-        public string Root => _directory;
-
-        public HostPendingDecisions Pending { get; }
-
-        public HostSessionRegistry Sessions { get; }
-
-        public HostFileSystem Files { get; }
-
-        public IRemoteSessionBackend Session => this;
-        public IRemotePtyBackend Pty => this;
-        public IRemoteAgentBackend? Agent => null;
-        public HostGitService Git { get; }
-        public IRemoteSessionEditingBackend? SessionEditing => null;
-        public IRemotePluginsBackend? Plugins => null;
-        public IRemoteNetworkBackend? Network => null;
-
-        public HostNotificationCenter Notifications { get; }
-
-        /** 后端完成订阅(挂好事件通道)时置位。 */
-        public TaskCompletionSource Subscribed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken)
-            => Task.FromResult(new HostInfo(HostProtocol.Version, "fake", "test", "/home"));
-
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
-            => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. _sessions.Values]);
-
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
-        {
-            var session = new RemoteSessionSummary($"session-{_sessions.Count + 1}", cwd, "Idle", 0, null, null, 0);
-            _sessions[session.Id] = session;
-            // Events are kept from creation on, like a real session log that a subscription from seq 0 replays.
-            _events[session.Id] = Channel.CreateUnbounded<RemoteSessionEvent>();
-            return Task.FromResult(session);
-        }
-
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
-        {
-            return Task.FromResult(_sessions.TryGetValue(sessionId, out var session) ? session : throw new KeyNotFoundException(sessionId));
-        }
-
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken) => throw new NotSupportedException();
-
-        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken)
-        {
-            var seq = _sequences.GetValueOrDefault(sessionId);
-            _sequences[sessionId] = seq + 1;
-            var item = new SessionEvent
-            {
-                Type = SessionEventTypes.UserMessage,
-                Seq = seq,
-                Time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                Data = new UserMessagePayload(MessageFactory.CreateUserText(text)),
-                SurfaceOp = new SurfaceOp.Append(),
-            };
-            _events[sessionId].Writer.TryWrite(new RemoteSessionEvent(sessionId, item));
-            return Task.CompletedTask;
-        }
-
-        public Task InterruptAsync(string sessionId, CancellationToken cancellationToken) => Task.CompletedTask;
-
-        public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken)
-            => Task.FromResult<IReadOnlyList<string>>(["read", "write"]);
-
-        public Task<string> StartPtyAsync(RemotePtyStartRequest request, CancellationToken cancellationToken)
-        {
-            var id = $"pty-{Guid.NewGuid():N}";
-            _pty[id] = Channel.CreateUnbounded<RemotePtyOutput>();
-            return Task.FromResult(id);
-        }
-
-        public Task WritePtyAsync(string ptyId, byte[] data, CancellationToken cancellationToken)
-        {
-            if (_pty.TryGetValue(ptyId, out var channel))
-                channel.Writer.TryWrite(new RemotePtyOutput(ptyId, Convert.ToBase64String(data), false));
-            return Task.CompletedTask;
-        }
-
-        public Task ResizePtyAsync(string ptyId, int columns, int rows, CancellationToken cancellationToken) => Task.CompletedTask;
-
-        public Task StopPtyAsync(string ptyId, CancellationToken cancellationToken)
-        {
-            if (_pty.Remove(ptyId, out var channel))
-                channel.Writer.TryComplete();
-            return Task.CompletedTask;
-        }
-
-        public Task<RemoteHostStream<RemoteSessionEvent>> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken)
-        {
-            var channel = _events.TryGetValue(sessionId, out var existing)
-                ? existing
-                : _events[sessionId] = Channel.CreateUnbounded<RemoteSessionEvent>();
-            Subscribed.TrySetResult();
-            return Task.FromResult(new RemoteHostStream<RemoteSessionEvent>(channel.Reader.ReadAllAsync(cancellationToken)));
-        }
-
-        public Task<RemoteHostStream<RemotePtyOutput>> AttachPtyAsync(string ptyId, CancellationToken cancellationToken)
-            => _pty.TryGetValue(ptyId, out var channel)
-                ? Task.FromResult(new RemoteHostStream<RemotePtyOutput>(channel.Reader.ReadAllAsync(cancellationToken)))
-                : throw new InvalidOperationException($"PTY session not found: {ptyId}");
-
-        /** Every live host connection holds one pending-decision subscription, so this counts open host connections. */
-        public int OpenConnections => Pending.SubscriberCount;
-
-        public async ValueTask DisposeAsync()
-        {
-            await Notifications.DisposeAsync();
-            Pending.Dispose();
-            await Sessions.DisposeAsync();
-            TempTree.Delete(_directory);
-        }
-    }
-
-    private sealed class HostFixture : IAsyncDisposable
-    {
-        private readonly TcpClient _serverClient;
-        private readonly TcpClient _client;
-        private readonly Task _serve;
-
-        private HostFixture(TcpClient serverClient, TcpClient client, Task serve, RemoteHostClient hostClient)
-        {
-            _serverClient = serverClient;
-            _client = client;
-            _serve = serve;
-            Client = hostClient;
-        }
-
-        public RemoteHostClient Client { get; }
-
-        public static Task<HostFixture> CreateAsync(IRemoteHostBackend backend, CancellationToken cancellationToken)
-            => CreateAsync(new RemoteHostServerOptions(null), backend, cancellationToken);
-
-        public static async Task<HostFixture> CreateAsync(RemoteHostServerOptions options, IRemoteHostBackend backend, CancellationToken cancellationToken)
-        {
-            var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-            var acceptTask = listener.AcceptTcpClientAsync(cancellationToken);
-            var client = new TcpClient();
-            await client.ConnectAsync(IPAddress.Loopback, port, cancellationToken);
-            var serverClient = await acceptTask;
-            listener.Stop();
-
-            var server = new RemoteHostServer(options, backend);
-            var serve = Task.Run(() => server.ServeAsync(serverClient.GetStream(), cancellationToken), cancellationToken);
-            var hostClient = await RemoteHostClient.ConnectAsync(client.GetStream(), options.Token, cancellationToken);
-            return new HostFixture(serverClient, client, serve, hostClient);
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await Client.DisposeAsync();
-            _serverClient.Dispose();
-            _client.Dispose();
-            try
-            {
-                await _serve.WaitAsync(TimeSpan.FromSeconds(5));
-            }
-            catch (Exception error) when (error is OperationCanceledException or TimeoutException)
-            {
-            }
-        }
+        var server = new RemoteHostServer(options, backend);
+        return LoopbackHostConnection.CreateAsync(server.ServeAsync, token: options.Token, cancellationToken: cancellationToken);
     }
 }
 

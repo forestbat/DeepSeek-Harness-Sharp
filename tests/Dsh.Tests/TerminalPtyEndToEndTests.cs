@@ -41,7 +41,7 @@ public class TerminalPtyEndToEndTests
         _ = new TerminalSessionService(ctx);
         using var registration = PtyTerminalPlugin.Register(ctx, FastConfig);
         TerminalTools.Register(ctx);
-        var agent = new TerminalFakeAgent(ctx, agents, Path.GetTempPath());
+        var agent = new TestAgent(ctx, Path.GetTempPath(), registry: agents);
         agent.Register();
 
         var opened = await TerminalTestTools.Execute(tools, "terminal_open", new { type = "shell" }, agent);
@@ -72,16 +72,13 @@ public class TerminalPtyEndToEndTests
 
     private static async Task<string> ReadUntilAsync(ToolRuntime tools, IAgent agent, string sessionId, string marker, TimeSpan timeout)
     {
-        var deadline = DateTime.UtcNow + timeout;
         var text = "";
-        while (DateTime.UtcNow < deadline)
+        _ = await TestWait.EventuallyAsync(async () =>
         {
             var read = await TerminalTestTools.Execute(tools, "terminal_read", new { sessionId, count = 500 }, agent);
             text = TerminalTestTools.TextOf(read);
-            if (text.Contains(marker, StringComparison.Ordinal))
-                return text;
-            await Task.Delay(50, TestContext.Current.CancellationToken);
-        }
+            return text.Contains(marker, StringComparison.Ordinal);
+        }, TestContext.Current.CancellationToken, timeout, TimeSpan.FromMilliseconds(50));
         return text;
     }
 

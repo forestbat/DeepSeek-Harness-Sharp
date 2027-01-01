@@ -39,7 +39,7 @@ public sealed class ChatWindowPaneTests : IDisposable
 
         Assert.Equal(2, chat.PaneCount);
         // 200 列: 分屏后每个窗格仍够宽, 两个会话 id 都能完整出现在各自窗格头里(窄屏下窗格头会被分隔线截断)。
-        var frame = DrawFrame(chat, 200);
+        var frame = TuiFrame.Text(chat, 200);
         Assert.Contains(first.Id.ToString(), frame);
         Assert.Contains(second.Id.ToString(), frame);
         Assert.Contains("> ", frame);
@@ -103,7 +103,7 @@ public sealed class ChatWindowPaneTests : IDisposable
     {
         var (chat, _, _, _, _) = await CreateChatWithTwoAgents();
 
-        Type(chat, "hello");
+        TuiKeys.Type(chat, "hello");
 
         Assert.Equal("hello", chat.PaneById(1).Input);
         Assert.Equal("", chat.PaneById(0).Input);
@@ -117,8 +117,8 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.O);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.O);
 
         Assert.Equal(0, chat.FocusedPaneId);
         chat.Dispose();
@@ -131,8 +131,8 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.LeftArrow);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.LeftArrow);
 
         Assert.Equal(0, chat.FocusedPaneId);
         chat.Dispose();
@@ -143,8 +143,8 @@ public sealed class ChatWindowPaneTests : IDisposable
     {
         var (chat, _, agents, _, second) = await CreateChatWithTwoAgents();
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.OemMinus);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.OemMinus);
 
         Assert.Equal(1, chat.PaneCount);
         Assert.Equal(0, chat.FocusedPaneId);
@@ -173,17 +173,17 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.W);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
         Assert.Contains("总览 Pty", frame);
         Assert.Contains("pane 0", frame);
         Assert.Contains(first.Id.ToString(), frame);
         Assert.Contains(second.Id.ToString(), frame);
 
-        Press(chat, ConsoleKey.Escape);
-        Assert.DoesNotContain("总览 Pty", DrawFrame(chat));
+        TuiKeys.Press(chat, ConsoleKey.Escape);
+        Assert.DoesNotContain("总览 Pty", TuiFrame.Text(chat));
         chat.Dispose();
     }
 
@@ -195,10 +195,10 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.W);
 
-        var lines = DrawFrame(chat).Split('\n');
+        var lines = TuiFrame.Text(chat).Split('\n');
         Assert.Contains(lines, line => line.Contains(first.Id.ToString()));
         Assert.Contains(lines, line => line.Contains(second.Id.ToString()));
         chat.Dispose();
@@ -211,15 +211,15 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
-        Press(chat, ConsoleKey.DownArrow);
-        Press(chat, ConsoleKey.DownArrow);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.W);
+        TuiKeys.Press(chat, ConsoleKey.DownArrow);
+        TuiKeys.Press(chat, ConsoleKey.DownArrow);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
         // 方向键只在可选行间移动: Enter 必然激活某个窗格/会话并关闭总览(None 行会被跳过)。
         Assert.Contains(chat.FocusedPaneId, new[] { 0, 1 });
-        Assert.DoesNotContain("总览 Pty", DrawFrame(chat));
+        Assert.DoesNotContain("总览 Pty", TuiFrame.Text(chat));
         chat.Dispose();
     }
 
@@ -230,7 +230,7 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
         // 宿主会先送一条 Shift 按下(无键名无字符), 随后 '+' 在 Unix/pty 上只带字符不带键名
         chat.HandleKey(new ConsoleKeyInfo('\0', ConsoleKey.NoName, true, false, false));
         chat.HandleKey(new ConsoleKeyInfo('+', ConsoleKey.NoName, true, false, false));
@@ -252,8 +252,8 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.OemPlus);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.OemPlus);
 
         for (var attempt = 0; attempt < 500 && chat.PaneCount < 3; attempt++)
         {
@@ -273,8 +273,8 @@ public sealed class ChatWindowPaneTests : IDisposable
         using (var chat = await CreateChatWithOneAgent())
         {
             _ = DrawFrameReturningGrid(chat, layout);
-            PressCtrl(chat, ConsoleKey.X);
-            Press(chat, ConsoleKey.H);
+            TuiKeys.PressCtrl(chat, ConsoleKey.X);
+            TuiKeys.Press(chat, ConsoleKey.H);
             for (var attempt = 0; attempt < 500 && chat.PaneCount < 2; attempt++)
             {
                 chat.DrainUi();
@@ -288,8 +288,8 @@ public sealed class ChatWindowPaneTests : IDisposable
         using (var chat = await CreateChatWithOneAgent())
         {
             _ = DrawFrameReturningGrid(chat, layout);
-            PressCtrl(chat, ConsoleKey.X);
-            Press(chat, ConsoleKey.V);
+            TuiKeys.PressCtrl(chat, ConsoleKey.X);
+            TuiKeys.Press(chat, ConsoleKey.V);
             for (var attempt = 0; attempt < 500 && chat.PaneCount < 2; attempt++)
             {
                 chat.DrainUi();
@@ -311,16 +311,16 @@ public sealed class ChatWindowPaneTests : IDisposable
         _ = DrawFrameReturningGrid(chat, layout);
         Assert.Equal(1, chat.FocusedPaneId);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.OemComma);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.OemComma);
         Assert.Equal(0, chat.FocusedPaneId);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.OemPeriod);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.OemPeriod);
         Assert.Equal(1, chat.FocusedPaneId);
 
         // Unix/pty 宿主只送字符不带键名: 归一化后仍应切换。
-        PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
         chat.HandleKey(new ConsoleKeyInfo(',', ConsoleKey.NoName, false, false, false));
         Assert.Equal(0, chat.FocusedPaneId);
         chat.Dispose();
@@ -337,7 +337,7 @@ public sealed class ChatWindowPaneTests : IDisposable
         chat.DrainUi();
 
         Assert.Equal(1, chat.FocusedPaneId);
-        Assert.Contains("后台消息", DrawFrame(chat));
+        Assert.Contains("后台消息", TuiFrame.Text(chat));
         chat.Dispose();
     }
 
@@ -355,22 +355,22 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.W);
         // daemon pty 列表是异步刷新的: 等它进总览。
-        for (var attempt = 0; attempt < 500 && !DrawFrame(chat).Contains("pty-remote"); attempt++)
+        for (var attempt = 0; attempt < 500 && !TuiFrame.Text(chat).Contains("pty-remote"); attempt++)
         {
             chat.DrainUi();
             await Task.Delay(5, TestContext.Current.CancellationToken);
         }
-        Assert.Contains("pty-remote", DrawFrame(chat));
+        Assert.Contains("pty-remote", TuiFrame.Text(chat));
 
         // 选中行不一定是 pty 行(初始选中当前焦点窗格所在行): 向上遍历可选行直到停在 pty 行。
         for (var attempt = 0; attempt < 20 && !SelectedOverviewLine(chat).Contains("pty-remote"); attempt++)
-            Press(chat, ConsoleKey.UpArrow);
+            TuiKeys.Press(chat, ConsoleKey.UpArrow);
         Assert.Contains("pty-remote", SelectedOverviewLine(chat));
 
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         for (var attempt = 0; attempt < 500 && chat.PaneCount < 3; attempt++)
         {
             chat.DrainUi();
@@ -395,8 +395,8 @@ public sealed class ChatWindowPaneTests : IDisposable
         Assert.Contains(backing.Written, entry => entry.Contains("ls"));
 
         // 退出这一层 = 退订, 不杀远端会话。
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.OemMinus);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.OemMinus);
         Assert.False(chat.InPtyLayer);
         Assert.Equal(2, chat.PaneCount);
         Assert.True(backing.Disposed);
@@ -421,17 +421,17 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
-        for (var attempt = 0; attempt < 500 && !DrawFrame(chat).Contains("pty-other"); attempt++)
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.W);
+        for (var attempt = 0; attempt < 500 && !TuiFrame.Text(chat).Contains("pty-other"); attempt++)
         {
             chat.DrainUi();
             await Task.Delay(5, TestContext.Current.CancellationToken);
         }
         for (var attempt = 0; attempt < 20 && !SelectedOverviewLine(chat).Contains("pty-other"); attempt++)
-            Press(chat, ConsoleKey.UpArrow);
+            TuiKeys.Press(chat, ConsoleKey.UpArrow);
 
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         for (var attempt = 0; attempt < 500 && !chat.InPtyLayer; attempt++)
         {
             chat.DrainUi();
@@ -443,14 +443,14 @@ public sealed class ChatWindowPaneTests : IDisposable
         // 别人的 pty 也不订阅镜像(它是 DSH, 不是 shell): 这一层的内容由 DSH 托的终端提供。
         Assert.Null(access.Entered);
         // 横幅把该 pty 的会话列表画出来(两个会话)。
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
         Assert.Contains("[pty pty-other] 层", frame);
         Assert.Contains("会话: 1:", frame);
         Assert.Contains("2:", frame);
 
         // Ctrl+X . 切到该 pty 的另一个会话: 请对面聚焦那个会话的窗格(既有的 focus 控制消息)。
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.OemPeriod);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.OemPeriod);
         for (var attempt = 0; attempt < 200 && !access.ControlSends.Any(send => send.Kind == "focus"); attempt++)
         {
             chat.DrainUi();
@@ -459,15 +459,15 @@ public sealed class ChatWindowPaneTests : IDisposable
         Assert.Contains(access.ControlSends, send => send.PtyId == "pty-other" && send.Kind == "focus" && send.PaneId == 1);
 
         // 这一层仍然整屏响应 Ctrl+X: W 开总览。
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.W);
         chat.DrainUi();
-        Assert.Contains("总览 Pty", DrawFrame(chat));
-        Press(chat, ConsoleKey.Escape);
+        Assert.Contains("总览 Pty", TuiFrame.Text(chat));
+        TuiKeys.Press(chat, ConsoleKey.Escape);
 
         // Ctrl+X - 退出这一层。
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.OemMinus);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.OemMinus);
         Assert.False(chat.InPtyLayer);
         chat.Dispose();
     }
@@ -485,18 +485,18 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
-        for (var attempt = 0; attempt < 500 && !DrawFrame(chat).Contains("pty-self"); attempt++)
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.W);
+        for (var attempt = 0; attempt < 500 && !TuiFrame.Text(chat).Contains("pty-self"); attempt++)
         {
             chat.DrainUi();
             await Task.Delay(5, TestContext.Current.CancellationToken);
         }
         for (var attempt = 0; attempt < 20 && !SelectedOverviewLine(chat).Contains("pty-self"); attempt++)
-            Press(chat, ConsoleKey.UpArrow);
+            TuiKeys.Press(chat, ConsoleKey.UpArrow);
         Assert.Contains("pty-self", SelectedOverviewLine(chat));
 
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         for (var attempt = 0; attempt < 500 && !chat.InPtyLayer; attempt++)
         {
             chat.DrainUi();
@@ -512,18 +512,18 @@ public sealed class ChatWindowPaneTests : IDisposable
         var panes = await DispatchAsync(chat, chat.SnapshotPanesAsync());
         Assert.DoesNotContain(panes, entry => entry.PtyId == "pty-self");
         // 状态行(底部横幅)标明当前在 pty 层。
-        Assert.Contains("[pty pty-self] 层", DrawFrame(chat));
+        Assert.Contains("[pty pty-self] 层", TuiFrame.Text(chat));
 
         // 这一层仍然响应 Ctrl+X(与 tmux 的前缀键同形): 按 Ctrl+X W 能开总览。
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.W);
         chat.DrainUi();
-        Assert.Contains("总览 Pty", DrawFrame(chat));
-        Press(chat, ConsoleKey.Escape);
+        Assert.Contains("总览 Pty", TuiFrame.Text(chat));
+        TuiKeys.Press(chat, ConsoleKey.Escape);
 
         // Ctrl+X - 退出这一层, 回到会话视图(窗格数不变, 只是不再整屏显示这一层)。
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.OemMinus);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.OemMinus);
         Assert.False(chat.InPtyLayer);
         Assert.Equal(2, chat.PaneCount);
         chat.Dispose();
@@ -541,17 +541,17 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
-        for (var attempt = 0; attempt < 500 && !DrawFrame(chat).Contains("pty-broken"); attempt++)
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.W);
+        for (var attempt = 0; attempt < 500 && !TuiFrame.Text(chat).Contains("pty-broken"); attempt++)
         {
             chat.DrainUi();
             await Task.Delay(5, TestContext.Current.CancellationToken);
         }
         for (var attempt = 0; attempt < 20 && !SelectedOverviewLine(chat).Contains("pty-broken"); attempt++)
-            Press(chat, ConsoleKey.UpArrow);
+            TuiKeys.Press(chat, ConsoleKey.UpArrow);
 
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         for (var attempt = 0; attempt < 500 && !chat.InPtyLayer; attempt++)
         {
             chat.DrainUi();
@@ -560,13 +560,13 @@ public sealed class ChatWindowPaneTests : IDisposable
 
         Assert.False(chat.ExitRequested);
         Assert.True(chat.InPtyLayer);
-        Assert.Contains("[pty pty-broken] 层", DrawFrame(chat));
+        Assert.Contains("[pty pty-broken] 层", TuiFrame.Text(chat));
 
         // 没有 shell 也照样响应 Ctrl+X。
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.W);
         chat.DrainUi();
-        Assert.Contains("总览 Pty", DrawFrame(chat));
+        Assert.Contains("总览 Pty", TuiFrame.Text(chat));
         chat.Dispose();
     }
 
@@ -592,15 +592,15 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
-        for (var attempt = 0; attempt < 500 && !DrawFrame(chat).Contains("pty-remote"); attempt++)
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.W);
+        for (var attempt = 0; attempt < 500 && !TuiFrame.Text(chat).Contains("pty-remote"); attempt++)
         {
             chat.DrainUi();
             await Task.Delay(5, TestContext.Current.CancellationToken);
         }
 
-        var lines = DrawFrame(chat).Split('\n').Select(line => line.TrimEnd()).ToList();
+        var lines = TuiFrame.Text(chat).Split('\n').Select(line => line.TrimEnd()).ToList();
         Assert.Contains(lines, line => line.Contains("> pty-remote (host)"));
         Assert.Contains(lines, line => line.Contains("  session-remote-a"));
         Assert.Contains(lines, line => line.Contains("    pane 0 - session-remote-a (remote)"));
@@ -633,13 +633,13 @@ public sealed class ChatWindowPaneTests : IDisposable
         {
             var layout = LayoutEngine.Calculate(120, 40);
             _ = DrawFrameReturningGrid(chat, layout);
-            PressCtrl(chat, ConsoleKey.X);
-            Press(chat, ConsoleKey.W);
+            TuiKeys.PressCtrl(chat, ConsoleKey.X);
+            TuiKeys.Press(chat, ConsoleKey.W);
             for (var attempt = 0; attempt < 20 && !SelectedOverviewLine(chat).Contains(session.Id.Value); attempt++)
-                Press(chat, ConsoleKey.UpArrow);
+                TuiKeys.Press(chat, ConsoleKey.UpArrow);
             Assert.Contains(session.Id.Value, SelectedOverviewLine(chat));
 
-            Press(chat, ConsoleKey.Enter);
+            TuiKeys.Press(chat, ConsoleKey.Enter);
             chat.DrainUi();
             Assert.True(chat.InPtyLayer);
             var paneId = chat.FocusedPaneId;
@@ -674,9 +674,9 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(160, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        Type(chat, "/session ");
+        TuiKeys.Type(chat, "/session ");
         chat.DrainUi();
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
 
         Assert.Contains("/session", frame);
         Assert.Matches(@"\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}", frame);
@@ -792,8 +792,8 @@ public sealed class ChatWindowPaneTests : IDisposable
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.OemPeriod);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.OemPeriod);
 
         for (var attempt = 0; attempt < 500 && chat.InputPane.Agent.Id != second.Id; attempt++)
         {
@@ -904,12 +904,7 @@ public sealed class ChatWindowPaneTests : IDisposable
     private async Task<(ChatWindow Chat, Context Ctx, AgentRegistry Agents, AgentLoopAgent First, AgentLoopAgent Second)> CreateChatWithTwoAgents(
         TuiSettings? settings = null)
     {
-        var ctx = new Context();
-        _ = new SessionStore(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
-        CommandsService.Register(ctx);
-        var first = await CreateAgent(agents);
+        var (ctx, agents, first) = await TuiChat.OpenAsync(TestContext.Current.CancellationToken);
         var second = await CreateAgent(agents);
         var chat = new ChatWindow(ctx, first, HarnessHome.Resolve(_homeDir), null, settings);
         chat.AddPane(second, SplitOrientation.Vertical);
@@ -918,12 +913,7 @@ public sealed class ChatWindowPaneTests : IDisposable
 
     private async Task<ChatWindow> CreateChatWithOneAgent()
     {
-        var ctx = new Context();
-        _ = new SessionStore(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
-        CommandsService.Register(ctx);
-        var first = await CreateAgent(agents);
+        var (ctx, _, first) = await TuiChat.OpenAsync(TestContext.Current.CancellationToken);
         return new ChatWindow(ctx, first, HarnessHome.Resolve(_homeDir));
     }
 
@@ -1056,52 +1046,13 @@ public sealed class ChatWindowPaneTests : IDisposable
         }
     }
 
-    private static async Task<AgentLoopAgent> CreateAgent(AgentRegistry agents)
-    {
-        var handle = await agents.Create(new CreateAgentOptions(
-            SessionId.Create($"session-{Guid.NewGuid():N}"),
-            null,
-            new AgentOptions("deepseek-official", "deepseek-v4-flash")));
-        var agent = (AgentLoopAgent)handle.Agent;
-        await agent.WhenIdle();
-        return agent;
-    }
+    private static Task<AgentLoopAgent> CreateAgent(AgentRegistry agents) => TuiChat.CreateAgentAsync(agents, TestContext.Current.CancellationToken);
 
-    private static void Type(ChatWindow chat, string text)
-    {
-        foreach (var character in text)
-            chat.HandleKey(new ConsoleKeyInfo(character, ConsoleKey.NoName, false, false, false));
-    }
 
-    private static void Press(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, false));
 
-    private static void PressCtrl(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, true));
 
-    private static CellGrid DrawFrameReturningGrid(ChatWindow chat, UiLayout layout)
-    {
-        var grid = new CellGrid(120, 40);
-        chat.Draw(grid, layout);
-        return grid;
-    }
+    private static CellGrid DrawFrameReturningGrid(ChatWindow chat, UiLayout layout) => TuiFrame.Grid(chat, layout, 120, 40);
 
-    private static string DrawFrame(ChatWindow chat, int width = 120, int height = 40)
-    {
-        var layout = LayoutEngine.Calculate(width, height);
-        var grid = new CellGrid(width, height);
-        chat.Draw(grid, layout);
-        var lines = new List<string>();
-        for (var y = 0; y < grid.Height; y++)
-        {
-            var chars = new char[grid.Width];
-            for (var x = 0; x < grid.Width; x++)
-                chars[x] = grid[x, y].Character;
-            lines.Add(new string(chars).Replace("\0", ""));
-        }
-
-        return string.Join('\n', lines);
-    }
 
     /** 阶段 4a: /timestamp revert 只追加一条回退事件(日志不变短), 并把被选消息回填输入区。 */
     [Fact]
@@ -1139,7 +1090,7 @@ public sealed class ChatWindowPaneTests : IDisposable
     /**
      * 终端把东亚宽度 Ambiguous 的字符(分隔线/浮层边框/几何符号)按两格渲染时(简中控制台常见),
      * 渲染输出必须仍与网格一一对齐 —— 布局按一格、终端按两格会让整行右移并在分屏里撕裂。
-     * 见 TerminalSafeGlyphs: 落屏前把这些字符换成等宽 ASCII。
+     * 见 TerminalSafeGlyphs: 落屏前把这些字符换成等宽 ASCII, 于是落屏的每个字形在任何宽度表下都只占本来那几格。
      */
     [Fact]
     public async Task Split_Menu_Renders_Aligned_On_Ambiguous_Wide_Terminal()
@@ -1155,9 +1106,21 @@ public sealed class ChatWindowPaneTests : IDisposable
             .RenderToBuffer(grid, chat.CursorScreenX, chat.CursorScreenY, forceFull: true)
             .ToString();
 
-        var screen = new TerminalScreenSim(120, 40, ambiguousWide: true);
+        var screen = new VtScreen(120, 40);
         screen.Feed(output);
-        Assert.True(screen.Matches(grid), screen.Explain(grid));
+        TerminalScreenAssert.MatchesGrid(screen, grid);
+        // 逐格对齐只是第一半: 依据是落屏的字形里没有"只有简中控制台才按两格渲染"的歧义宽度字符
+        // (界面自绘的分隔线/边框/几何符号已换成等宽 ASCII, 正文里的中文仍是宽字符)。
+        for (var y = 0; y < screen.Height; y++)
+        {
+            var row = screen.Row(y);
+            for (var x = 0; x < row.Length; x++)
+            {
+                var glyph = row[x].Character;
+                Assert.True(glyph is '\0' or ' ' || TerminalSafeGlyphs.AsciiSafe(glyph) == glyph,
+                    $"({x},{y}) 落屏了歧义宽度字形 '{glyph}': 按两格渲染的终端会把这一行后面的内容整体推移");
+            }
+        }
         chat.Dispose();
     }
 

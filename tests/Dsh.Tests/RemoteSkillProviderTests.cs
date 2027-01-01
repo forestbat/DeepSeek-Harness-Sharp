@@ -90,7 +90,7 @@ public sealed class RemoteSkillProviderTests
 
         public SkillSourceServer(string json)
         {
-            var port = FreePort();
+            var port = TestPort.FreeLoopback();
             Url = $"http://127.0.0.1:{port}/skills.json";
             _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
             _listener.Start();
@@ -117,15 +117,6 @@ public sealed class RemoteSkillProviderTests
         }
 
         public string Url { get; }
-
-        private static int FreePort()
-        {
-            using var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
-            probe.Start();
-            var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-            probe.Stop();
-            return port;
-        }
 
         public void Dispose() => _listener.Close();
     }

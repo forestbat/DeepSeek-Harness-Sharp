@@ -10,8 +10,14 @@ using Dsh.Runtime;
 namespace Dsh.Tests;
 
 /** Swift adapter: 先用手写 dump 守住解析与语义形状, 再用真实 swiftc 跑一遍跨文件解析。 */
-public sealed class LspSwiftTests
+[Collection(LspPluginSurfaceCollection.Name)]
+public sealed class LspSwiftTests(LspPluginSurfaceFixture plugin)
 {
+    /** 两个文件的模块: Use.swift 引用 Model.swift 里的类型。 */
+    private const string Model = "public struct Point {\n    public var x: Int\n    public var y: Int\n    public func sum() -> Int { x + y }\n}\n";
+
+    private const string Use = "func demo() {\n    let p = Point(x: 1, y: 2)\n    let n = p.sum()\n}\n";
+
     private const string Dump = """
         (source_file "C:\work\Sample.swift"
           (struct_decl range=[C:\work\Sample.swift:1:1 - line:1:60] "Point" interface_type="Point.Type" access=internal
@@ -109,44 +115,42 @@ public sealed class LspSwiftTests
     [Fact]
     public async Task Compiler_ResolvesTypesAcrossFilesAndFindsReferences()
     {
-        var fixture = new Fixture();
-        using (fixture)
-        {
-            var analyzer = new SwiftAnalyzer(new SwiftOptions());
-            if (!analyzer.IsAvailable)
-                Assert.Skip($"swiftc is unavailable: {analyzer.Unavailable()}");
+        using var workspace = TestLspWorkspace.Create("lsp-swift", "Use.swift", Use, ("Model.swift", Model));
+        var analyzer = new SwiftAnalyzer(new SwiftOptions());
+        if (!analyzer.IsAvailable)
+            Assert.Skip($"swiftc is unavailable: {analyzer.Unavailable()}");
 
-            // 引用点: `let n = p.sum()` 里的 `p`, 它的类型定义在另一个文件里。
-            var point = PositionOf(fixture.Document.Text, "p.sum");
-            var range = new LspRange(point, point);
-            var expression = await new SwiftTypeProvider(analyzer)
-                .ResolveAsync(fixture.Document, range, TestContext.Current.CancellationToken);
-            Assert.NotNull(expression);
-            Assert.Equal("Point", expression.Display);
-            Assert.Equal(["x", "y", "sum()"], expression.Members?.Select(member => member.Name));
+        var document = workspace.Document("swift");
+        // 引用点: `let n = p.sum()` 里的 `p`, 它的类型定义在另一个文件里。
+        var point = TestLspAnchor.Position(document, "p.sum");
+        var range = new LspRange(point, point);
+        var expression = await new SwiftTypeProvider(analyzer)
+            .ResolveAsync(document, range, TestContext.Current.CancellationToken);
+        Assert.NotNull(expression);
+        Assert.Equal("Point", expression.Display);
+        Assert.Equal(["x", "y", "sum()"], expression.Members?.Select(member => member.Name));
 
-            var declarations = await new SwiftDeclarationProvider(analyzer).ExtractAsync(
-                fixture.Document,
-                null,
-                new SymbolGraph(fixture.Document.Uri, fixture.Document.Version, [], []),
-                TestContext.Current.CancellationToken);
-            Assert.Contains(declarations, entry => entry.Name == "demo()" && entry.Kind == "func_decl");
+        var declarations = await new SwiftDeclarationProvider(analyzer).ExtractAsync(
+            document,
+            null,
+            new SymbolGraph(document.Uri, document.Version, [], []),
+            TestContext.Current.CancellationToken);
+        Assert.Contains(declarations, entry => entry.Name == "demo()" && entry.Kind == "func_decl");
 
-            // 引用点: `sum()` 的成员引用, 声明在 Model.swift 里 —— 定义边必须指到那个文件。
-            var memberPoint = PositionOf(fixture.Document.Text, "sum()");
-            var memberRange = new LspRange(memberPoint, new LspPosition(memberPoint.Line, memberPoint.Character + 5));
-            var edges = await new SwiftReferenceProvider(analyzer)
-                .ResolveAsync(fixture.Root, fixture.Document, memberRange, TestContext.Current.CancellationToken);
-            var definition = Assert.Single(edges, edge => edge.Kind == SymbolEdgeKind.Definition);
-            Assert.Equal(LspDocumentUri.FromPath(fixture.ModelPath), definition.Target.Uri);
-            Assert.Contains(edges, edge => edge.Kind == SymbolEdgeKind.Reference);
-        }
+        // 引用点: `sum()` 的成员引用, 声明在 Model.swift 里 —— 定义边必须指到那个文件。
+        var memberPoint = TestLspAnchor.Position(document, "sum()");
+        var memberRange = new LspRange(memberPoint, new LspPosition(memberPoint.Line, memberPoint.Character + 5));
+        var edges = await new SwiftReferenceProvider(analyzer)
+            .ResolveAsync(workspace.Root, document, memberRange, TestContext.Current.CancellationToken);
+        var definition = Assert.Single(edges, edge => edge.Kind == SymbolEdgeKind.Definition);
+        Assert.Equal(LspDocumentUri.FromPath(workspace.PathOf("Model.swift")), definition.Target.Uri);
+        Assert.Contains(edges, edge => edge.Kind == SymbolEdgeKind.Reference);
     }
 
     [Fact]
     public async Task Tools_AreRegisteredOnlyWithACompiler()
     {
-        using var surface = LspTestSurface.ForPlugin();
+        var surface = plugin.Surface;
         var names = surface.Names
             .Where(name => name.StartsWith("swift_", StringComparison.Ordinal))
             .ToArray();
@@ -176,49 +180,4 @@ public sealed class LspSwiftTests
         return await surface.CallAsync("capabilities", new { language = "swift", root });
     }
 
-    /** 锚点所在行列: 行 0 起始, 列按 UTF-16 计, 与 LSP 一致。 */
-    private static LspPosition PositionOf(string text, string anchor)
-    {
-        var index = text.IndexOf(anchor, StringComparison.Ordinal);
-        Assert.True(index >= 0, $"anchor '{anchor}' is missing from the fixture");
-        var lineStart = text.LastIndexOf('\n', index) + 1;
-        var line = text.AsSpan(0, index).Count('\n');
-        return new LspPosition(line, index - lineStart);
-    }
-
-    /** 两个文件的模块: Use.swift 引用 Model.swift 里的类型。 */
-    private sealed class Fixture : IDisposable
-    {
-        private readonly string _root;
-
-        public Fixture()
-        {
-            _root = Path.Combine(AppContext.BaseDirectory, "swift-fixtures", Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(_root);
-            ModelPath = Path.Combine(_root, "Model.swift");
-            File.WriteAllText(
-                ModelPath,
-                "public struct Point {\n    public var x: Int\n    public var y: Int\n    public func sum() -> Int { x + y }\n}\n");
-            var use = Path.Combine(_root, "Use.swift");
-            File.WriteAllText(use, "func demo() {\n    let p = Point(x: 1, y: 2)\n    let n = p.sum()\n}\n");
-            Document = LspDocument.Create(LspDocumentUri.FromPath(use), "swift", File.ReadAllText(use));
-        }
-
-        public string Root => _root;
-
-        public string ModelPath { get; }
-
-        public LspDocument Document { get; }
-
-        public void Dispose()
-        {
-            try
-            {
-                Directory.Delete(_root, recursive: true);
-            }
-            catch (IOException)
-            {
-            }
-        }
-    }
 }

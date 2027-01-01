@@ -19,12 +19,10 @@ using Dsh.Host;
 using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.Plugins;
-using Dsh.Plugins.Generator;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
 using Dsh.Workspace;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using TextBlock = Avalonia.Controls.TextBlock;
 
 namespace Dsh.Tests;
@@ -845,32 +843,17 @@ public sealed class PluginGuiExtensibilityTests
             }
             """;
 
-        var compilation = CSharpCompilation.Create(
-            assemblyName,
-            [CSharpSyntaxTree.ParseText(source)],
-            PluginReferences(),
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
-        CSharpGeneratorDriver.Create(new DshPluginCatalogGenerator())
-            .RunGeneratorsAndUpdateCompilation(compilation, out var generated, out var generatorDiagnostics);
-        Assert.DoesNotContain(generatorDiagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
-        var emit = generated.Emit(dllPath);
-        Assert.True(emit.Success, string.Join(Environment.NewLine, emit.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)));
+        TestPluginCompiler.Emit(dllPath, assemblyName, source, GuiPluginReferences());
         return dllPath;
     }
 
-    private static MetadataReference[] PluginReferences()
-    {
-        var trusted = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator);
-        string[] extra =
-        [
-            typeof(IDshPlugin).Assembly.Location,
-            typeof(Context).Assembly.Location,
-            typeof(GuiWorkbench).Assembly.Location,
-            typeof(Control).Assembly.Location,
-            typeof(Avalonia.AvaloniaObject).Assembly.Location,
-        ];
-        return [.. trusted.Concat(extra).Where(path => !string.IsNullOrEmpty(path)).Distinct(StringComparer.Ordinal).Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))];
-    }
+    private static MetadataReference[] GuiPluginReferences() =>
+    [
+        .. TestPluginCompiler.PluginContractReferences(),
+        MetadataReference.CreateFromFile(typeof(GuiWorkbench).Assembly.Location),
+        MetadataReference.CreateFromFile(typeof(Control).Assembly.Location),
+        MetadataReference.CreateFromFile(typeof(Avalonia.AvaloniaObject).Assembly.Location),
+    ];
 
     private static async Task<InProcessHostLease> StartInProcessHostAsync(HarnessApp app, string homeDir)
     {

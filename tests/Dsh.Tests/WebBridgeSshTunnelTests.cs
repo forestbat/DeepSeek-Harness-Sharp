@@ -60,6 +60,8 @@ public sealed class WebBridgeSshTunnelTests
 
             await first.CloseAsync(WebSocketCloseStatus.NormalClosure, "", ct);
             Assert.Equal(1, SshChildren(machine.Port));
+            Assert.Equal(remoteHome, (await WebSocketRpc.RequestAsync(second, 5, HostProtocol.MethodInfo, null)).GetProperty("HomeRoot").GetString());
+            Assert.Equal(1, SshChildren(machine.Port));
         }
         finally
         {

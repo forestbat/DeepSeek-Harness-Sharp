@@ -47,7 +47,7 @@ public class ModelCommandTests : IDisposable
         var agents = new AgentRegistry(ctx);
         _ = new AgentLoop(ctx);
         var commands = CommandsService.Register(ctx);
-        _ = new LlmRuntime(ctx).RegisterAdapter(["multi"], new MultiAdapter());
+        _ = new LlmRuntime(ctx).RegisterAdapter(["multi"], new ScriptedLlmAdapter("multi"));
         _ = ModelCommand.Register(ctx, HarnessHome.Resolve(_homeDir));
         var handle = await agents.Create(new CreateAgentOptions(
             SessionId.Create($"session-{Guid.NewGuid():N}"),
@@ -56,19 +56,6 @@ public class ModelCommandTests : IDisposable
         var agent = (AgentLoopAgent)handle.Agent;
         await agent.WhenIdle();
         return (commands, agent);
-    }
-
-    private sealed class MultiAdapter : LlmAdapter
-    {
-        public override LlmProviderInfo ProviderInfo { get; } = new("multi", "multi");
-
-        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
-
-        public override IAsyncEnumerable<StreamChunk> Stream(GenerateOptions options, CancellationToken cancellationToken)
-            => throw new NotSupportedException();
-
-        public override LlmResolvedModelInfo ResolveModel(string model)
-            => new("multi", model, model);
     }
 
     public void Dispose() => TempTree.Delete(_homeDir);

@@ -14,6 +14,8 @@ using Dsh.Workflow;
 using Dsh.Subprocess;
 using Dsh.Agent;
 
+using static Dsh.Tests.TestLlm;
+
 namespace Dsh.Tests;
 
 /**
@@ -182,20 +184,6 @@ public sealed class SessionEventGraphTests : IDisposable
             remove => inner.Deleted -= value;
         }
     }
-
-    private static IReadOnlyList<StreamChunk> TextAnswer(string text) =>
-    [
-        new StreamChunk.BlockStart(0, "text"),
-        new StreamChunk.TextDelta(0, text),
-        new StreamChunk.BlockEnd(0, new TextBlock(text)),
-        new StreamChunk.Finish(new FinishReason.Stop()),
-    ];
-
-    private static IReadOnlyList<StreamChunk> ToolCallAnswer(string callId, string name, string arguments) =>
-    [
-        new StreamChunk.ToolCallDelta(0, ToolCallId.Create(callId), name, arguments),
-        new StreamChunk.Finish(new FinishReason.ToolCalls()),
-    ];
 
     private static Func<GenerateOptions, IReadOnlyList<StreamChunk>> Probe(string callId, string text)
         => _ => ToolCallAnswer(callId, ProbeTool, JsonSerializer.Serialize(new { text }));

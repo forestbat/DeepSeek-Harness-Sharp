@@ -522,17 +522,7 @@ public class SubagentInterruptionTests
         }
     }
 
-    private static async Task WaitUntilAsync(Func<bool> condition, string because)
-    {
-        var deadline = DateTimeOffset.UtcNow + RunCompletionTimeout;
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            if (condition())
-                return;
-            await Task.Delay(10, TestContext.Current.CancellationToken);
-        }
-        throw new TimeoutException(because);
-    }
+    private static Task WaitUntilAsync(Func<bool> condition, string because) => TestWait.ThrowOnTimeoutAsync(condition, TestContext.Current.CancellationToken, RunCompletionTimeout, because, interval: TimeSpan.FromMilliseconds(10));
 
     private static string AssistantText(Session session)
         => string.Concat(session.SnapshotEvents()

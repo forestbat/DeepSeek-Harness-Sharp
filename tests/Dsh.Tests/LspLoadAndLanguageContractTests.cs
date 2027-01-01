@@ -11,7 +11,8 @@ using Dsh.Lsp.Workspace;
 namespace Dsh.Tests;
 
 /** 加载期等待与语言族开关: 进度等待不靠轮询, 外部分析器的堆栈不会塞进 metadata.missing。 */
-public sealed class LspLoadAndLanguageContractTests
+[Collection(LspPluginSurfaceCollection.Name)]
+public sealed class LspLoadAndLanguageContractTests(LspPluginSurfaceFixture plugin)
 {
     /** 容量上限的键必须在 settings.yaml 模板里可配置, 改值后要经 LspLimits.From 生效。 */
     [Fact]
@@ -249,7 +250,7 @@ public sealed class LspLoadAndLanguageContractTests
     [Fact]
     public void LanguageFamilies_ExposeDepthDetailAndWaitSwitches()
     {
-        using var surface = LspTestSurface.ForPlugin();
+        var surface = plugin.Surface;
         var checkedTools = 0;
         foreach (var (tool, property) in new (string Tool, string Property)[]
         {

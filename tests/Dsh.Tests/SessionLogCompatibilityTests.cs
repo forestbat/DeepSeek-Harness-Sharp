@@ -19,7 +19,7 @@ public sealed class SessionLogCompatibilityTests : IDisposable
     private const string RequiredType = "compat-probe/required";
     private const string UnknownPayloadName = nameof(UnknownSessionEventPayload);
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), $"dsh-compat-{Guid.NewGuid():N}");
+    private readonly string _root = TempTree.CreateDirectory("dsh-compat");
 
     static SessionLogCompatibilityTests()
     {
@@ -27,11 +27,7 @@ public sealed class SessionLogCompatibilityTests : IDisposable
         ProbePayload.Register(RequiredType, ignorable: false);
     }
 
-    public void Dispose()
-    {
-        if (Directory.Exists(_root))
-            Directory.Delete(_root, recursive: true);
-    }
+    public void Dispose() => TempTree.Delete(_root);
 
     [Fact]
     public void Append_MarksOnlyTypesRegisteredAsIgnorable()

@@ -51,39 +51,6 @@ public partial class ToolsTests : IDisposable
     private static string TextOf(ToolExecutionResult result)
         => string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text));
 
-    private sealed class FakeAgent : IAgent
-    {
-        public FakeAgent(Context ctx, string directory, AgentOptions? options = null)
-        {
-            Ctx = ctx;
-            Options = options ?? new AgentOptions();
-            var id = SessionId.Create($"session-{Guid.NewGuid():N}");
-            Session = Session.Create(id, null, new SessionHeader
-            {
-                Version = SessionHeader.SessionFormatVersion,
-                Id = id,
-                CreatedAt = 0,
-                Cwd = directory,
-                IsSeeded = false,
-            });
-        }
-
-        public SessionId Id => Session.Id;
-        public AgentId AgentId => Session.Header.AgentId ?? AgentId.FromSession(Id);
-        public Session Session { get; }
-        public ScopeKey ScopeKey { get; } = new();
-        public Context Ctx { get; }
-        public AgentStatus Status => AgentStatus.Idle;
-        public AgentOptions Options { get; }
-
-        public void Cancel(AgentCancelCause cause, bool keepInbox = false) { }
-        public Task WhenIdle() => Task.CompletedTask;
-        public void Send(UserMessage message, string target, bool wakeup) { }
-        public void Followup(UserMessage message) { }
-        public void Steer(UserMessage message) { }
-        public void Inject(UserMessage message) { }
-    }
-
     public sealed class Bash : IDisposable
     {
         private readonly ToolsTests _outer = new();
@@ -404,7 +371,7 @@ public partial class ToolsTests : IDisposable
         public async Task Glob_BasenamePatternMatchesAnyDepthAndSkipsVcs()
         {
             SeedTree();
-            var agent = new FakeAgent(_outer._ctx, _outer._tempDir);
+            var agent = new TestAgent(_outer._ctx, _outer._tempDir);
             var old = _outer.TempPath("alpha.txt");
             var recent = _outer.TempPath("sub/beta.txt");
             File.SetLastWriteTimeUtc(old, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
@@ -434,7 +401,7 @@ public partial class ToolsTests : IDisposable
             {
                 Assert.Skip("The test account lacks the Windows symbolic-link creation privilege.");
             }
-            var agent = new FakeAgent(_outer._ctx, alias);
+            var agent = new TestAgent(_outer._ctx, alias);
             var arguments = tool == "glob"
                 ? JsonSerializer.Serialize(new { pattern = "*.txt", path = "." }, DshJson.Options)
                 : JsonSerializer.Serialize(new { pattern = "alias-visible-needle", include = "*.txt", path = "." }, DshJson.Options);
@@ -458,7 +425,7 @@ public partial class ToolsTests : IDisposable
         public async Task Glob_NoMatches_RendersNoFilesFound()
         {
             SeedTree();
-            var agent = new FakeAgent(_outer._ctx, _outer._tempDir);
+            var agent = new TestAgent(_outer._ctx, _outer._tempDir);
             var result = await _outer.Execute("glob", JsonSerializer.Serialize(new { pattern = "*.csprojx", path = _outer._tempDir }, DshJson.Options), agent);
             Assert.Equal("No files found", TextOf(result));
         }
@@ -467,7 +434,7 @@ public partial class ToolsTests : IDisposable
         public async Task Grep_GroupsMatchesByFileWithLineNumbers()
         {
             SeedTree();
-            var agent = new FakeAgent(_outer._ctx, _outer._tempDir);
+            var agent = new TestAgent(_outer._ctx, _outer._tempDir);
             var result = await _outer.Execute("grep", JsonSerializer.Serialize(new { pattern = "needle", path = _outer._tempDir }, DshJson.Options), agent);
             Assert.False(result.IsError);
             var text = TextOf(result);
@@ -482,7 +449,7 @@ public partial class ToolsTests : IDisposable
         {
             File.WriteAllText(_outer.TempPath("a.txt"), "needle\n");
             File.WriteAllText(_outer.TempPath("a.md"), "needle\n");
-            var agent = new FakeAgent(_outer._ctx, _outer._tempDir);
+            var agent = new TestAgent(_outer._ctx, _outer._tempDir);
             var result = await _outer.Execute("grep", JsonSerializer.Serialize(new { pattern = "needle", path = _outer._tempDir, include = "*.txt" }, DshJson.Options), agent);
             var text = TextOf(result);
             Assert.StartsWith("Found 1 match\n\n", text);
@@ -494,7 +461,7 @@ public partial class ToolsTests : IDisposable
         public async Task Grep_NoMatches_RendersNoMatchesFound()
         {
             SeedTree();
-            var agent = new FakeAgent(_outer._ctx, _outer._tempDir);
+            var agent = new TestAgent(_outer._ctx, _outer._tempDir);
             var result = await _outer.Execute("grep", JsonSerializer.Serialize(new { pattern = "zzz-absent", path = _outer._tempDir }, DshJson.Options), agent);
             Assert.Equal("No matches found", TextOf(result));
         }
@@ -504,7 +471,7 @@ public partial class ToolsTests : IDisposable
         {
             SeedTree();
             File.WriteAllText(_outer.TempPath("frame.png"), "needle inside a png\n");
-            var agent = new FakeAgent(_outer._ctx, _outer._tempDir);
+            var agent = new TestAgent(_outer._ctx, _outer._tempDir);
             var result = await _outer.Execute("grep", JsonSerializer.Serialize(new { pattern = "needle", path = _outer._tempDir }, DshJson.Options), agent);
             var text = TextOf(result);
             Assert.StartsWith("Found 2 matches", text);
@@ -518,7 +485,7 @@ public partial class ToolsTests : IDisposable
             const int oversized = 5 * 1024 * 1024;
             File.WriteAllText(_outer.TempPath("huge.log"), new string('x', oversized) + "\nneedle in the tail\n");
             File.WriteAllText(_outer.TempPath("small.txt"), "needle in a small file\n");
-            var agent = new FakeAgent(_outer._ctx, _outer._tempDir);
+            var agent = new TestAgent(_outer._ctx, _outer._tempDir);
             var result = await _outer.Execute("grep", JsonSerializer.Serialize(new { pattern = "needle", path = _outer._tempDir }, DshJson.Options), agent);
             var text = TextOf(result);
             Assert.StartsWith("Found 1 match", text);
@@ -532,7 +499,7 @@ public partial class ToolsTests : IDisposable
         {
             for (var index = 0; index < 300; index += 1)
                 File.WriteAllText(_outer.TempPath($"file-{index:D3}.txt"), "needle\n");
-            var agent = new FakeAgent(_outer._ctx, _outer._tempDir);
+            var agent = new TestAgent(_outer._ctx, _outer._tempDir);
             var result = await _outer.Execute("grep", JsonSerializer.Serialize(new { pattern = "needle", path = _outer._tempDir }, DshJson.Options), agent);
             var value = Assert.IsType<ToolExecutionResult.Success>(result).Value;
             Assert.Equal(250, value.GetProperty("matches").GetArrayLength());
@@ -551,7 +518,7 @@ public partial class ToolsTests : IDisposable
             WriteFile(repo, "obj/tmp.txt", "needle in obj\n");
             WriteFile(repo, "node_modules/pkg/index.js", "needle in node_modules\n");
             WriteFile(repo, ".git/ignored.txt", "needle in git\n");
-            var agent = new FakeAgent(_outer._ctx, repo);
+            var agent = new TestAgent(_outer._ctx, repo);
             var result = await _outer.Execute("grep", JsonSerializer.Serialize(new { pattern = "needle" }, DshJson.Options), agent);
             Assert.False(result.IsError, TextOf(result));
             var value = Assert.IsType<ToolExecutionResult.Success>(result).Value;
@@ -567,7 +534,7 @@ public partial class ToolsTests : IDisposable
             var repo = Directory.CreateDirectory(_outer.TempPath("repo")).FullName;
             WriteFile(repo, "artifacts/build.log", "needle in artifacts\n");
             WriteFile(repo, "bin/Debug/out.txt", "needle in bin\n");
-            var agent = new FakeAgent(_outer._ctx, repo);
+            var agent = new TestAgent(_outer._ctx, repo);
             var result = await _outer.Execute("grep", JsonSerializer.Serialize(new { pattern = "needle", path = "artifacts" }, DshJson.Options), agent);
             Assert.False(result.IsError, TextOf(result));
             var value = Assert.IsType<ToolExecutionResult.Success>(result).Value;
@@ -601,7 +568,7 @@ public partial class ToolsTests : IDisposable
             // 1 ms 预算 + 400 个文件: 从第二个文件起必然超时, 断言的是"超时会收场并说明", 不是精确耗时。
             for (var index = 0; index < 400; index += 1)
                 File.WriteAllText(_outer.TempPath($"file-{index:D3}.txt"), "needle\n");
-            var agent = new FakeAgent(_outer._ctx, _outer._tempDir);
+            var agent = new TestAgent(_outer._ctx, _outer._tempDir);
             var result = await _outer.Execute("grep", JsonSerializer.Serialize(new { pattern = "needle", path = _outer._tempDir }, DshJson.Options), agent);
             var value = Assert.IsType<ToolExecutionResult.Success>(result).Value;
             Assert.True(value.GetProperty("stoppedEarly").GetBoolean());
@@ -624,7 +591,7 @@ public partial class ToolsTests : IDisposable
         [Fact]
         public async Task TodoWrite_AppendsSnapshotAndRendersCounts()
         {
-            var agent = new FakeAgent(_outer._ctx, _outer._tempDir);
+            var agent = new TestAgent(_outer._ctx, _outer._tempDir);
             var result = await _outer.Execute("todo_write", """
                 {"todos":[{"content":"plan","status":"completed"},{"content":"build","status":"in_progress"},{"content":"test","status":"pending"}]}
                 """, agent);
@@ -637,7 +604,7 @@ public partial class ToolsTests : IDisposable
         [Fact]
         public async Task TodoWrite_DuplicateContent_Fails()
         {
-            var agent = new FakeAgent(_outer._ctx, _outer._tempDir);
+            var agent = new TestAgent(_outer._ctx, _outer._tempDir);
             var result = await _outer.Execute("todo_write", """
                 {"todos":[{"content":"same","status":"pending"},{"content":"same","status":"completed"}]}
                 """, agent);

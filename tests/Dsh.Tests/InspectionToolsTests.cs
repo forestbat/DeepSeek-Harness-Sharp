@@ -15,7 +15,7 @@ public sealed class InspectionToolsTests
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
 
         var success = Assert.IsType<ToolExecutionResult.Success>(
             await harness.Execute("creative_inspect_list", "{}", agent));
@@ -56,7 +56,7 @@ public sealed class InspectionToolsTests
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
 
         var data = await Query(harness, agent, """{"category":"service","name":"seed-provided"}""");
 
@@ -70,7 +70,7 @@ public sealed class InspectionToolsTests
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
 
         var data = await Query(harness, agent, """{"category":"tool","name":"creative_inspect_query"}""");
 
@@ -84,7 +84,7 @@ public sealed class InspectionToolsTests
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
 
         var data = await Query(harness, agent, """{"category":"config","name":"global_default_model"}""");
 
@@ -98,7 +98,7 @@ public sealed class InspectionToolsTests
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
 
         var data = await Query(harness, agent, """{"category":"config","name":"providers.my-provider.options.baseUrl"}""");
 
@@ -111,7 +111,7 @@ public sealed class InspectionToolsTests
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
 
         var data = await Query(harness, agent, """{"category":"config","name":"plugins.\"@deepseek-ai/dsh-toon\".output"}""");
 
@@ -124,7 +124,7 @@ public sealed class InspectionToolsTests
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
 
         var result = await harness.Execute("creative_inspect_query", """{"category":"event","name":"anything"}""", agent);
 
@@ -137,7 +137,7 @@ public sealed class InspectionToolsTests
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
 
         var result = await harness.Execute("creative_inspect_query", """{"category":"service","name":"no-such-service"}""", agent);
 
@@ -149,7 +149,7 @@ public sealed class InspectionToolsTests
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
 
         Assert.IsType<ToolExecutionResult.Success>(
             await harness.Execute("creative_inspect_list", "{}", agent));
@@ -164,8 +164,8 @@ public sealed class InspectionToolsTests
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
-        var restricted = InspectionTestAgent.Open(harness.Ctx);
-        var other = InspectionTestAgent.Open(harness.Ctx);
+        var restricted = new TestAgent(harness.Ctx, openTurn: true);
+        var other = new TestAgent(harness.Ctx, openTurn: true);
         using var restriction = harness.Tools.Restrict(
             new ToolRestriction(Deny: ["creative_inspect_query"]), restricted.ScopeKey);
 
@@ -185,7 +185,7 @@ public sealed class InspectionToolsTests
     {
         using var harness = new Harness();
         var activation = await harness.ComposeAsync();
-        var agent = InspectionTestAgent.Open(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx, openTurn: true);
         Assert.IsType<ToolExecutionResult.Success>(
             await harness.Execute("creative_inspect_list", "{}", agent));
 
@@ -213,7 +213,7 @@ public sealed class InspectionToolsTests
     {
         public Harness()
         {
-            Root = Path.Combine(Path.GetTempPath(), $"dsh-inspection-{Guid.NewGuid():N}");
+            Root = TempTree.CreateDirectory("dsh-inspection");
             Directory.CreateDirectory(Root);
             File.WriteAllText(Path.Combine(Root, "settings.yaml"), """
                 global_default_model: my-provider/some-model

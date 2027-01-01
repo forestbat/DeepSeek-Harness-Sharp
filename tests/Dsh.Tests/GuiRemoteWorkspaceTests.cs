@@ -155,7 +155,7 @@ public sealed class GuiRemoteWorkspaceTests
             return;
         }
 
-        var tarPath = Path.Combine(Path.GetTempPath(), $"dsharp-deploy-{Guid.NewGuid():N}.tar");
+        var tarPath = Path.Combine(TempTree.CreateDirectory("dsharp-deploy"), "deploy.tar");
         TarFile.CreateFromDirectory(publish, tarPath, includeBaseDirectory: false);
         try
         {
