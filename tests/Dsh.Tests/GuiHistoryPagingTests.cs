@@ -218,7 +218,7 @@ public sealed class GuiHistoryPagingTests
     [Fact]
     public async Task PrefixProjection_IsSavedAndLoaded_ButAGappedOneIsNot()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-partial-cache-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-partial-cache");
         Directory.CreateDirectory(root);
         try
         {
@@ -499,7 +499,7 @@ public sealed class GuiHistoryPagingTests
         };
 
     private static ProjectionCache NewCache()
-        => new(Path.Combine(Path.GetTempPath(), $"dsh-paging-cache-{Guid.NewGuid():N}"));
+        => new(TempTree.CreateDirectory("dsh-paging-cache"));
 
     /** 投影缓存的写入是后台任务: 轮询到它出现为止, 不把"文件什么时候落盘"当成被测行为。 */
     private static async Task<ProjectionSnapshot?> WaitForCacheAsync(

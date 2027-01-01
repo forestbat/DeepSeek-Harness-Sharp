@@ -13,7 +13,7 @@ public sealed class LinkedWorktreeGitTests : IDisposable
 
     public LinkedWorktreeGitTests()
     {
-        _tempDir = Path.Combine(Path.GetTempPath(), $"dsh-wt-git-{Guid.NewGuid():N}");
+        _tempDir = TempTree.CreateDirectory("dsh-wt-git");
         Directory.CreateDirectory(_tempDir);
     }
 

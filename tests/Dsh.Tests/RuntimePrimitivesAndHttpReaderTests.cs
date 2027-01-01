@@ -20,7 +20,7 @@ public sealed class RuntimePrimitivesAndHttpReaderTests : IDisposable
             TypeInfoResolver = new DefaultJsonTypeInfoResolver(),
         }.GetTypeInfo(typeof(TestSnapshot));
 
-    private readonly string _tempRoot = Path.Combine(Path.GetTempPath(), $"dsh-rt-primitives-{Guid.NewGuid():N}");
+    private readonly string _tempRoot = TempTree.CreateDirectory("dsh-rt-primitives");
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 

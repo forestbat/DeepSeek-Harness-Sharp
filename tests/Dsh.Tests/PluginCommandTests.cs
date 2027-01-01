@@ -28,7 +28,7 @@ public sealed class PluginCommandTests
     [Fact]
     public async Task PluginsList_ShowsLoadFailureGroup_AndDoctorExplainsIt()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-plugins-cmd-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-plugins-cmd");
         var plugins = Path.Combine(root, "plugins");
         Directory.CreateDirectory(Path.Combine(plugins, "bogus"));
         await File.WriteAllTextAsync(Path.Combine(plugins, "bogus", "bogus.dll"), "not a plugin",
@@ -38,7 +38,7 @@ public sealed class PluginCommandTests
             using var app = await HarnessComposer.Compose(new HarnessOptions(
                 new HarnessHome(Path.Combine(root, "home")), root, PluginsDirectory: plugins), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
-            var agent = new FakeAgent(app.Ctx);
+            var agent = new TestAgent(app.Ctx);
 
             var list = await commands.Execute(agent, "/plugins list", TestContext.Current.CancellationToken);
             var listText = Assert.IsType<CommandResult.Success>(list!.Result).Text ?? "";
@@ -66,14 +66,14 @@ public sealed class PluginCommandTests
     [Fact]
     public async Task PluginsRemove_WithOnlyForceFlag_ReturnsUsage()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-plugins-cmd-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-plugins-cmd");
         try
         {
             using var app = await HarnessComposer.Compose(new HarnessOptions(
                 new HarnessHome(Path.Combine(root, "home")), root, PluginsDirectory: Path.Combine(root, "plugins")), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
 
-            var removed = await commands.Execute(new FakeAgent(app.Ctx), "/plugins remove --force", TestContext.Current.CancellationToken);
+            var removed = await commands.Execute(new TestAgent(app.Ctx), "/plugins remove --force", TestContext.Current.CancellationToken);
 
             Assert.Contains("usage:", Assert.IsType<CommandResult.Error>(removed!.Result).Text);
         }
@@ -92,13 +92,13 @@ public sealed class PluginCommandTests
     [Fact]
     public async Task PluginsReload_ValidatesArguments_AndReloadsActivePackage()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-plugins-cmd-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-plugins-cmd");
         try
         {
             using var app = await HarnessComposer.Compose(new HarnessOptions(
                 new HarnessHome(Path.Combine(root, "home")), root, PluginsDirectory: Path.Combine(root, "plugins")), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
-            var agent = new FakeAgent(app.Ctx);
+            var agent = new TestAgent(app.Ctx);
 
             var missingArgs = await commands.Execute(agent, "/plugins reload", TestContext.Current.CancellationToken);
             Assert.Contains("usage:", Assert.IsType<CommandResult.Error>(missingArgs!.Result).Text);
@@ -120,50 +120,4 @@ public sealed class PluginCommandTests
         }
     }
 
-    private sealed class FakeAgent : IAgent
-    {
-        public FakeAgent(Context ctx)
-        {
-            Ctx = ctx;
-            var id = SessionId.Create($"session-{Guid.NewGuid():N}");
-            Session = Session.Create(id, null, new SessionHeader
-            {
-                Version = SessionHeader.SessionFormatVersion,
-                Id = id,
-                CreatedAt = 0,
-                Cwd = Path.GetTempPath(),
-                IsSeeded = false,
-            });
-        }
-
-        public SessionId Id => Session.Id;
-        public AgentId AgentId => Session.Header.AgentId ?? AgentId.FromSession(Id);
-        public Session Session { get; }
-        public ScopeKey ScopeKey { get; } = new();
-        public Context Ctx { get; }
-        public AgentStatus Status => AgentStatus.Idle;
-        public AgentOptions Options { get; } = new();
-
-        public void Cancel(AgentCancelCause cause, bool keepInbox = false)
-        {
-        }
-
-        public Task WhenIdle() => Task.CompletedTask;
-
-        public void Send(UserMessage message, string target, bool wakeup)
-        {
-        }
-
-        public void Followup(UserMessage message)
-        {
-        }
-
-        public void Steer(UserMessage message)
-        {
-        }
-
-        public void Inject(UserMessage message)
-        {
-        }
-    }
 }

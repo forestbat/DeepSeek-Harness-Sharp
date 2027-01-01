@@ -233,9 +233,8 @@ public sealed class FleetReconnectLimitTests
             var transitions = 0;
             connection.StateChanged += _ => Interlocked.Increment(ref transitions);
             connection.Start();
-            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-            while (DateTime.UtcNow < deadline && Volatile.Read(ref transitions) < 80)
-                await Task.Delay(20, Ct);
+            await TestWait.EventuallyAsync(
+                () => Volatile.Read(ref transitions) >= 80, Ct, TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(20));
             var stateChanges = Volatile.Read(ref transitions);
             Assert.True(stateChanges >= 80, $"expected repeated transition cycles, got {stateChanges}");
             var lines = logging.Memory.Snapshot()

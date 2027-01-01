@@ -16,36 +16,36 @@ public sealed class LspTests
     [Fact(Timeout = 5000)]
     public async Task Initialize_ReturnsCapabilitiesAndServerInfo()
     {
-        var input = new StringReader("""
+        var result = await AskAsync("""
             {"jsonrpc":"2.0","id":"1","method":"initialize","params":{"processId":1,"capabilities":{}}}
-            """);
-        var output = new JsonRpcLineCapture();
-        await using var transport = new JsonRpcLineTransport(input, output);
-        var server = new LspServer();
-        transport.RequestHandler = server.HandleRequestAsync;
-        transport.Start();
-        using var document = await output.NextMessageAsync(TestContext.Current.CancellationToken);
-        var result = document.RootElement.GetProperty("result");
+            """, TestContext.Current.CancellationToken);
+
         Assert.True(result.GetProperty("capabilities").GetProperty("hoverProvider").GetBoolean());
         Assert.Equal("dsh-lsp", result.GetProperty("serverInfo").GetProperty("name").GetString());
-        await transport.StopAsync();
     }
 
     [Fact(Timeout = 5000)]
     public async Task Hover_ReturnsPlainText()
     {
-        var input = new StringReader("""
+        var result = await AskAsync("""
             {"jsonrpc":"2.0","id":"2","method":"textDocument/hover","params":{"textDocument":{"uri":"file:///a.cs"},"position":{"line":0,"character":0}}}
-            """);
+            """, TestContext.Current.CancellationToken);
+
+        Assert.Equal("plaintext", result.GetProperty("contents").GetProperty("kind").GetString());
+    }
+
+    /** 一条行分隔的 JSON-RPC 请求走真实行传输: 服务器回的那条消息里 result 那一段。 */
+    private static async Task<JsonElement> AskAsync(string request, CancellationToken cancellationToken)
+    {
         var output = new JsonRpcLineCapture();
-        await using var transport = new JsonRpcLineTransport(input, output);
+        await using var transport = new JsonRpcLineTransport(new StringReader(request), output);
         var server = new LspServer();
         transport.RequestHandler = server.HandleRequestAsync;
         transport.Start();
-        using var document = await output.NextMessageAsync(TestContext.Current.CancellationToken);
-        var result = document.RootElement.GetProperty("result");
-        Assert.Equal("plaintext", result.GetProperty("contents").GetProperty("kind").GetString());
+        using var document = await output.NextMessageAsync(cancellationToken);
+        var result = document.RootElement.GetProperty("result").Clone();
         await transport.StopAsync();
+        return result;
     }
 
     [Fact]

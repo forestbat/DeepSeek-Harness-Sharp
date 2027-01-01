@@ -87,18 +87,7 @@ public sealed class HostChatSendTests
     }, TimeSpan.FromSeconds(600));
 
     /** 轮询等待: 超时按"没发生"报错, 并带上当时的界面/宿主状态。 */
-    private static async Task WaitUntilAsync(Func<bool> ready, TimeSpan budget, Func<string> diagnostics)
-    {
-        var clock = Stopwatch.StartNew();
-        while (clock.Elapsed < budget)
-        {
-            if (ready())
-                return;
-            await Task.Delay(10, TestContext.Current.CancellationToken);
-        }
-        if (!ready())
-            throw new TimeoutException($"等待 {budget.TotalSeconds:0}s 仍未满足条件; {diagnostics()}");
-    }
+    private static Task WaitUntilAsync(Func<bool> ready, TimeSpan budget, Func<string> diagnostics) => TestWait.ThrowOnTimeoutAsync(ready, TestContext.Current.CancellationToken, budget, $"等待 {budget.TotalSeconds:0}s 仍未满足条件; {diagnostics()}");
 
     private static bool IsThePrompt(SessionEvent sessionEvent)
         => sessionEvent.Data is UserMessagePayload { Message.Source: UserMessageSource } user

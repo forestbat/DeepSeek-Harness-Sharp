@@ -5,7 +5,7 @@ namespace Dsh.Tests;
 
 public sealed class GuiSettingsTests : IDisposable
 {
-    private readonly string _home = Path.Combine(Path.GetTempPath(), "dsh-gui-settings", Guid.NewGuid().ToString("N"));
+    private readonly string _home = TempTree.CreateDirectory("dsh-gui-settings");
 
     public GuiSettingsTests() => Directory.CreateDirectory(_home);
 

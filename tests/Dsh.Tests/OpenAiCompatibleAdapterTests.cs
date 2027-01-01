@@ -135,7 +135,7 @@ public class OpenAiCompatibleAdapterTests
 
     private static async Task<string> CaptureReasoningBodyAsync(string effort, bool useResponses)
     {
-        var handler = new CapturingHandler();
+        var handler = new SseHttpHandler(VisionChatSse);
         var adapter = new OpenAiCompatibleAdapter(
             "relay",
             "https://example.invalid/v1",
@@ -189,7 +189,7 @@ public class OpenAiCompatibleAdapterTests
               "supported_parameters":["reasoning_effort"]
             }]}
             """;
-        var handler = new StaticJsonHandler(payload);
+        var handler = new JsonHttpHandler(payload);
         var adapter = new OpenAiCompatibleAdapter(
             "openrouter-stepfun",
             "https://openrouter.ai/api/v1",
@@ -290,7 +290,7 @@ public class OpenAiCompatibleAdapterTests
     [Fact]
     public async Task Responses_Replays_Plaintext_Reasoning_As_Content_ReasoningText()
     {
-        var handler = new CapturingHandler();
+        var handler = new SseHttpHandler(VisionChatSse);
         var adapter = new OpenAiCompatibleAdapter(
             "relay", "https://openrouter.ai/api/v1", "sk-test",
             httpMessageHandler: handler, useResponses: true,
@@ -316,7 +316,7 @@ public class OpenAiCompatibleAdapterTests
     [Fact]
     public async Task Responses_Keeps_EncryptedReasoning_Items_Unchanged()
     {
-        var handler = new CapturingHandler();
+        var handler = new SseHttpHandler(VisionChatSse);
         var adapter = new OpenAiCompatibleAdapter(
             "relay", "https://openrouter.ai/api/v1", "sk-test",
             httpMessageHandler: handler, useResponses: true,
@@ -341,7 +341,7 @@ public class OpenAiCompatibleAdapterTests
     [Fact]
     public async Task Responses_Leaves_NonOpenRouter_SummaryOnly_Reasoning_Unchanged()
     {
-        var handler = new CapturingHandler();
+        var handler = new SseHttpHandler(VisionChatSse);
         var adapter = new OpenAiCompatibleAdapter(
             "deepseek-ly", "https://newapi.celestia.ac.cn/v1", "sk-test",
             httpMessageHandler: handler, useResponses: true,
@@ -388,7 +388,7 @@ public class OpenAiCompatibleAdapterTests
         var image = new ImageAttachmentRef("img-1", "image/png", png.Length, 1, 1, "shot.png");
         var callId = ToolCallId.Create("call_1");
         var parallelId = ToolCallId.Create("call_2");
-        var handler = new CapturingHandler();
+        var handler = new SseHttpHandler(VisionChatSse);
         var adapter = new OpenAiCompatibleAdapter(
             "relay", "https://example.invalid/v1", "sk-test",
             httpClient: new HttpClient(handler), useResponses: useResponses,
@@ -476,41 +476,19 @@ public class OpenAiCompatibleAdapterTests
             });
     }
 
-    private sealed class CapturingHandler : HttpMessageHandler
-    {
-        private const string Sse = """
-            data: {"id":"c1","object":"chat.completion.chunk","created":0,"model":"vision-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}]}
+    /** 一次正常回复: 用例只看发出去的请求体里视觉模型参数是怎么表达的。 */
+    private const string VisionChatSse = """
+        data: {"id":"c1","object":"chat.completion.chunk","created":0,"model":"vision-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}]}
 
-            data: {"id":"c1","object":"chat.completion.chunk","created":0,"model":"vision-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+        data: {"id":"c1","object":"chat.completion.chunk","created":0,"model":"vision-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
 
-            data: [DONE]
+        data: [DONE]
 
-            """;
-
-        public string? Body { get; private set; }
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            Body = await request.Content!.ReadAsStringAsync(cancellationToken);
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent($"{Sse}\n", Encoding.UTF8, "text/event-stream"),
-            };
-        }
-    }
+        """;
 
     private sealed class NoReasoningSource : IModelReasoningSource
     {
         public LlmModelReasoningInfo? ReasoningFor(string model) => null;
-    }
-
-    private sealed class StaticJsonHandler(string json) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(json, Encoding.UTF8, "application/json"),
-            });
     }
 
     private sealed class ModelAndEndpointHandler(string modelsJson, string endpointsJson) : HttpMessageHandler

@@ -114,12 +114,7 @@ public sealed class A2aTests
         public A2aFixture(string llmBaseUrl, string? authToken = null, A2aHostOptions? options = null)
         {
             Ctx = new Context();
-            _ = new SessionStore(Ctx);
-            _ = new SystemPrompt(Ctx, new SystemPromptConfig());
-            _ = new ToolRuntime(Ctx);
-            var llm = new LlmRuntime(Ctx);
-            _ = new AgentRegistry(Ctx);
-            _ = new AgentLoop(Ctx);
+            var (_, _, llm, _) = TestAgentRuntime.Compose(Ctx);
             var connection = new Dsh.Llm.DeepSeek.DeepSeekConnectionOptions(
                 llmBaseUrl,
                 "TEST_KEY",

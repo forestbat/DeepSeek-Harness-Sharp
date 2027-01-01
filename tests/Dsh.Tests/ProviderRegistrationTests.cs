@@ -166,7 +166,7 @@ public sealed class ProviderRegistrationTests
     {
         public TestHome(string settings)
         {
-            Root = Path.Combine(Path.GetTempPath(), $"dsh-provider-{Guid.NewGuid():N}");
+            Root = TempTree.CreateDirectory("dsh-provider");
             Directory.CreateDirectory(Root);
             File.WriteAllText(Path.Combine(Root, "settings.yaml"), settings);
             Home = new HarnessHome(Root);

@@ -15,7 +15,8 @@ namespace Dsh.Tests;
  * 清单来自在 BuildBoneyard 仓库里做死字段审计的那一次:
  * references 在坐标没落在符号上时返回 total: 0, 差点据此删掉一个有 46 处使用的属性。
  */
-public sealed class LspCoordinateContractTests
+[Collection(LspPluginSurfaceCollection.Name)]
+public sealed class LspCoordinateContractTests(LspPluginSurfaceFixture plugin)
 {
     /** 拿不到编译期语义时也要能验坐标: 这一层不依赖服务器。 */
     private const string Sample = """
@@ -153,7 +154,7 @@ public sealed class LspCoordinateContractTests
         Assert.Equal(new LspPosition(4, 10), position);
     }
 
-    /** 输出坐标是 1-based: 拿 references 的 range.start 原样调 symbol 必须落在同一个符号上。 */
+    /** 基准必须自述: 模型只能从工具自己的说明里知道输出坐标是 1-based 的。 */
     [Fact]
     public void CoordinateDescription_StatesTheSharedBase()
     {
@@ -184,7 +185,7 @@ public sealed class LspCoordinateContractTests
     [Fact]
     public void LanguagePointQueryTools_KeepCharacterOptional()
     {
-        using var surface = LspTestSurface.ForPlugin();
+        var surface = plugin.Surface;
         var pointQueries = surface.Surface.Tools
             .Where(tool => tool.Parameters["required"] is { } required
                 && required.AsArray().Any(item => item!.GetValue<string>() == "line"))
@@ -262,7 +263,7 @@ public sealed class LspCoordinateContractTests
     [Fact]
     public void LanguageTools_DoNotAdvertiseCharacterWithoutLine()
     {
-        using var surface = LspTestSurface.ForPlugin();
+        var surface = plugin.Surface;
         var offenders = surface.Surface.Tools
             .Where(tool => tool.Parameters["properties"] is { } properties
                 && properties.AsObject().ContainsKey("character")
@@ -277,7 +278,7 @@ public sealed class LspCoordinateContractTests
     [Fact]
     public void FlowTools_DoNotRequireUnusedRangeEnds()
     {
-        using var surface = LspTestSurface.ForPlugin();
+        var surface = plugin.Surface;
         var flows = surface.Surface.Tools
             .Where(tool => tool.Name.EndsWith("_flow", StringComparison.Ordinal))
             .ToArray();

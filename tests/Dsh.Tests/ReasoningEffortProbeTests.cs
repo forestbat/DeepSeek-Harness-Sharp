@@ -28,7 +28,7 @@ public sealed class ReasoningEffortProbeTests
     [Fact]
     public async Task Probe_Adopts_Standard_Efforts_After_One_Accepted_Request()
     {
-        var endpoint = new StubEndpoint(_ => Text(HttpStatusCode.OK, ChatSse, "text/event-stream"));
+        var endpoint = new RecordingPostHandler(_ => Text(HttpStatusCode.OK, ChatSse, "text/event-stream"));
         var adapter = CreateAdapter(endpoint);
 
         Assert.Null(adapter.ResolveModel("relay-model").Reasoning);
@@ -45,7 +45,7 @@ public sealed class ReasoningEffortProbeTests
     [Fact]
     public async Task Probe_Drops_Efforts_When_Endpoint_Rejects_Them()
     {
-        var endpoint = new StubEndpoint(_ => Text(
+        var endpoint = new RecordingPostHandler(_ => Text(
             HttpStatusCode.BadRequest,
             """{"error":{"message":"unsupported reasoning effort: \"low\"","type":"new_api_error"}}""",
             "application/json"));
@@ -75,7 +75,7 @@ public sealed class ReasoningEffortProbeTests
             data: {"type":"response.incomplete","response":{"id":"resp_1","object":"response","created_at":0,"model":"relay-model","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"input_tokens":1,"output_tokens":16,"total_tokens":17}},"sequence_number":1}
 
             """;
-        var endpoint = new StubEndpoint(_ => Text(HttpStatusCode.OK, $"{truncated}\n", "text/event-stream"));
+        var endpoint = new RecordingPostHandler(_ => Text(HttpStatusCode.OK, $"{truncated}\n", "text/event-stream"));
         var adapter = CreateAdapter(endpoint, useResponses: true);
 
         Assert.Null(adapter.ResolveModel("relay-model").Reasoning);
@@ -96,13 +96,13 @@ public sealed class ReasoningEffortProbeTests
         try
         {
             var cacheFile = Path.Combine(root, "reasoning-efforts.json");
-            var first = new StubEndpoint(_ => Text(HttpStatusCode.OK, ChatSse, "text/event-stream"));
+            var first = new RecordingPostHandler(_ => Text(HttpStatusCode.OK, ChatSse, "text/event-stream"));
             var probed = CreateAdapter(first, new ReasoningEffortsCache(cacheFile));
             Assert.Null(probed.ResolveModel("relay-model").Reasoning);
             await WaitForReasoningAsync(probed);
             Assert.Equal(1, first.Posts);
 
-            var second = new StubEndpoint(_ => Text(HttpStatusCode.InternalServerError, "{}", "application/json"));
+            var second = new RecordingPostHandler(_ => Text(HttpStatusCode.InternalServerError, "{}", "application/json"));
             var restarted = CreateAdapter(second, new ReasoningEffortsCache(cacheFile));
 
             Assert.Equal(
@@ -120,7 +120,7 @@ public sealed class ReasoningEffortProbeTests
     [Fact]
     public void Catalogued_Model_Without_Reasoning_Is_Not_Probed()
     {
-        var endpoint = new StubEndpoint(_ => Text(HttpStatusCode.OK, ChatSse, "text/event-stream"));
+        var endpoint = new RecordingPostHandler(_ => Text(HttpStatusCode.OK, ChatSse, "text/event-stream"));
         var adapter = new OpenAiCompatibleAdapter(
             "openrouter",
             "https://openrouter.ai/api/v1",
@@ -131,7 +131,7 @@ public sealed class ReasoningEffortProbeTests
         Assert.Equal(0, endpoint.Posts);
     }
 
-    private static OpenAiCompatibleAdapter CreateAdapter(StubEndpoint endpoint, ReasoningEffortsCache? cache = null, bool useResponses = false)
+    private static OpenAiCompatibleAdapter CreateAdapter(RecordingPostHandler endpoint, ReasoningEffortsCache? cache = null, bool useResponses = false)
         => new(
             "relay",
             Endpoint,
@@ -143,33 +143,9 @@ public sealed class ReasoningEffortProbeTests
     private static async Task WaitForReasoningAsync(LlmAdapter adapter)
         => await WaitUntilAsync(() => adapter.ResolveModel("relay-model")?.Reasoning is not null);
 
-    private static async Task WaitUntilAsync(Func<bool> condition)
-    {
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(20);
-        while (!condition() && DateTimeOffset.UtcNow < deadline)
-            await Task.Delay(50, TestContext.Current.CancellationToken);
-    }
+    private static Task WaitUntilAsync(Func<bool> condition) => TestWait.EventuallyAsync(condition, TestContext.Current.CancellationToken, TimeSpan.FromSeconds(20), interval: TimeSpan.FromMilliseconds(50));
 
     private static HttpResponseMessage Text(HttpStatusCode status, string body, string contentType)
         => new(status) { Content = new StringContent(body, Encoding.UTF8, contentType) };
 
-    private sealed class StubEndpoint(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
-    {
-        private int _posts;
-
-        /** 只数对话请求: 适配器启动时还会 GET /models 取模型清单, 那不是探测。 */
-        public int Posts => Volatile.Read(ref _posts);
-
-        public string? LastBody { get; private set; }
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            if (request.Method == HttpMethod.Post)
-            {
-                LastBody = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
-                Interlocked.Increment(ref _posts);
-            }
-            return respond(request);
-        }
-    }
 }

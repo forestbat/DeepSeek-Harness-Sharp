@@ -16,14 +16,12 @@ namespace Dsh.Tests;
 [Collection("TuiTheme")]
 public sealed class ChatPaneScrollStabilityTests : IDisposable
 {
-    private readonly string _homeDir = Path.Combine(
-        Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-homes"),
-        Guid.NewGuid().ToString("N"));
+    private readonly string _homeDir = TempTree.CreateDirectory("tui-scroll-stability");
 
     [Fact]
     public async Task SystemText_DoesNotResumeBottomFollowing()
     {
-        var (ctx, agent, home) = await CreateAgent();
+        var (ctx, agent, home) = await TestTuiChatPane.OpenAsync(_homeDir, TestContext.Current.CancellationToken);
         using var chat = new ChatWindow(ctx, agent, home);
         var pane = chat.InputPane;
         pane.HandleMouseWheel(3);
@@ -36,7 +34,7 @@ public sealed class ChatPaneScrollStabilityTests : IDisposable
     [Fact]
     public async Task StreamingAnswer_DoesNotResumeBottomFollowing()
     {
-        var (ctx, agent, home) = await CreateAgent();
+        var (ctx, agent, home) = await TestTuiChatPane.OpenAsync(_homeDir, TestContext.Current.CancellationToken);
         using var chat = new ChatWindow(ctx, agent, home);
         var pane = chat.InputPane;
         pane.HandleMouseWheel(3);
@@ -54,7 +52,7 @@ public sealed class ChatPaneScrollStabilityTests : IDisposable
     [Fact]
     public async Task ScrollingBackToBottom_ResumesFollowing()
     {
-        var (ctx, agent, home) = await CreateAgent();
+        var (ctx, agent, home) = await TestTuiChatPane.OpenAsync(_homeDir, TestContext.Current.CancellationToken);
         using var chat = new ChatWindow(ctx, agent, home);
         var pane = chat.InputPane;
         for (var index = 0; index < 40; index++)
@@ -62,13 +60,13 @@ public sealed class ChatPaneScrollStabilityTests : IDisposable
         chat.DrainUi();
 
         pane.HandleMouseWheel(3);
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.False(pane.StickToBottom);
 
         for (var attempt = 0; attempt < 60 && !pane.StickToBottom; attempt++)
         {
             pane.HandleMouseWheel(-3);
-            Draw(chat);
+            TuiFrame.Draw(chat);
         }
         Assert.True(pane.StickToBottom);
     }
@@ -77,21 +75,21 @@ public sealed class ChatPaneScrollStabilityTests : IDisposable
     [Fact]
     public async Task PageDownToTail_ResumesFollowing()
     {
-        var (ctx, agent, home) = await CreateAgent();
+        var (ctx, agent, home) = await TestTuiChatPane.OpenAsync(_homeDir, TestContext.Current.CancellationToken);
         using var chat = new ChatWindow(ctx, agent, home);
         var pane = chat.InputPane;
         for (var index = 0; index < 60; index++)
             agent.Session.Append(new AssistantChunkPayload(1, index, new StreamChunk.TextDelta(0, $"第 {index} 行")));
-        Draw(chat);
+        TuiFrame.Draw(chat);
 
         pane.HandleMouseWheel(3);
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.False(pane.StickToBottom);
 
         for (var attempt = 0; attempt < 60 && !pane.StickToBottom; attempt++)
         {
             pane.HandleKey(new ConsoleKeyInfo('\0', ConsoleKey.PageDown, false, false, false));
-            Draw(chat);
+            TuiFrame.Draw(chat);
         }
 
         Assert.True(pane.StickToBottom);
@@ -101,22 +99,22 @@ public sealed class ChatPaneScrollStabilityTests : IDisposable
     [Fact]
     public async Task JumpThenSend_ResumesFollowing()
     {
-        var (ctx, agent, home) = await CreateAgent();
+        var (ctx, agent, home) = await TestTuiChatPane.OpenAsync(_homeDir, TestContext.Current.CancellationToken);
         using var chat = new ChatWindow(ctx, agent, home);
         var pane = chat.InputPane;
         for (var index = 0; index < 60; index++)
             agent.Session.Append(new AssistantChunkPayload(1, index, new StreamChunk.TextDelta(0, $"第 {index} 行")));
-        Draw(chat);
+        TuiFrame.Draw(chat);
 
         // 等价于一次 jump: 滚到非底部并停止跟随。
         pane.StickToBottom = false;
         pane.ScrollOffset = 0;
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.False(pane.StickToBottom);
 
         pane.Input = "下一条";
         pane.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
-        Draw(chat);
+        TuiFrame.Draw(chat);
 
         Assert.True(pane.StickToBottom);
     }
@@ -128,7 +126,7 @@ public sealed class ChatPaneScrollStabilityTests : IDisposable
     [Fact]
     public async Task Jump_LandsOnTheRequestedMessage_NotAnEarlierIdenticalLine()
     {
-        var (ctx, agent, home) = await CreateAgent();
+        var (ctx, agent, home) = await TestTuiChatPane.OpenAsync(_homeDir, TestContext.Current.CancellationToken);
         using var chat = new ChatWindow(ctx, agent, home);
         var pane = chat.InputPane;
         // 同一句话先作为普通输出出现在上面(旧实现按文本会跳到这里)。
@@ -142,7 +140,7 @@ public sealed class ChatPaneScrollStabilityTests : IDisposable
         chat.DrainUi();
         for (var index = 20; index < 60; index++)
             agent.Session.Append(new AssistantChunkPayload(2, index, new StreamChunk.TextDelta(0, $"后续 {index}")));
-        Draw(chat);
+        TuiFrame.Draw(chat);
 
         Assert.True(pane.TryScrollToUserMessage(0, 1));
         var messageOffset = pane.ScrollOffset;
@@ -151,28 +149,6 @@ public sealed class ChatPaneScrollStabilityTests : IDisposable
         Assert.False(pane.StickToBottom);
     }
 
-    private static void Draw(ChatWindow chat)
-    {
-        chat.DrainUi();
-        var grid = new CellGrid(100, 30);
-        chat.Draw(grid, LayoutEngine.Calculate(100, 30));
-    }
-
-    private async Task<(Context Ctx, AgentLoopAgent Agent, HarnessHome Home)> CreateAgent()
-    {
-        var ctx = new Context();
-        _ = new SessionStore(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
-        CommandsService.Register(ctx);
-        var handle = await agents.Create(new CreateAgentOptions(
-            SessionId.Create($"session-{Guid.NewGuid():N}"),
-            null,
-            new AgentOptions("deepseek-official", "deepseek-v4-flash")));
-        var agent = (AgentLoopAgent)handle.Agent;
-        await agent.WhenIdle();
-        return (ctx, agent, HarnessHome.Resolve(_homeDir));
-    }
 
     public void Dispose() => TempTree.Delete(_homeDir);
 }

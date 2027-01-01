@@ -61,7 +61,7 @@ public sealed class E2bTests
         [Fact]
         public async Task Compose_RegistersE2bToolWhenConfigured()
         {
-            var root = Path.Combine(Path.GetTempPath(), $"dsh-e2b-{Guid.NewGuid():N}");
+            var root = TempTree.CreateDirectory("dsh-e2b");
             Directory.CreateDirectory(root);
             try
             {

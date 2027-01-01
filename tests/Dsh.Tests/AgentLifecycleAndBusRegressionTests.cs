@@ -29,25 +29,6 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
 
     public void Dispose() => TempTree.Delete(_root);
 
-    private sealed class StubAgent(SessionId id, AgentId agentId, Session session) : IAgent
-    {
-        public SessionId Id { get; } = id;
-        public AgentId AgentId { get; } = agentId;
-        public AgentOptions Options { get; } = new();
-        public Session Session { get; } = session;
-        public ScopeKey ScopeKey { get; } = new();
-        public Context Ctx { get; } = new();
-        public Inbox Inbox { get; } = new(session, new InboxNotifications());
-        public AgentStatus Status => AgentStatus.Idle;
-        public void Send(UserMessage message, string target, bool wakeup) => Inbox.Splice(target, int.MaxValue, 0, [message]);
-        public void Followup(UserMessage message) => Send(message, InboxTargets.NextTurn, true);
-        public void Steer(UserMessage message) => Send(message, InboxTargets.NextStep, true);
-        public void Inject(UserMessage message) => Send(message, InboxTargets.NextStep, false);
-        public void Cancel(AgentCancelCause cause, bool keepInbox = false) { }
-        public Task<T> RunMaintenance<T>(Func<CancellationToken, Task<T>> job) => job(CancellationToken.None);
-        public Task WhenIdle() => Task.CompletedTask;
-    }
-
     private sealed class FlakyWakeManager(IAgent targetAgent, AgentProfile profile, int failuresBeforeSuccess)
         : IPersistentAgentManager
     {
@@ -491,7 +472,8 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         var agents = new AgentRegistry(ctx);
         var agentId = AgentId.Create("agent-flaky-wake");
         var sessionId = SessionId.Create(Guid.NewGuid().ToString("N"));
-        var stub = new StubAgent(sessionId, agentId, Session.Create(sessionId));
+        var stub = new TestAgent(ctx, session: Session.Create(
+            sessionId, header: SessionLogFixture.HeaderFor(sessionId) with { AgentId = agentId }));
         var profile = new AgentProfile(agentId, "flaky", null, AgentBackendKind.Local, sessionId, [sessionId], AgentLifecycleState.Suspended);
         var manager = new FlakyWakeManager(stub, profile, failuresBeforeSuccess: 1);
         ctx.Provide(IPersistentAgentManager.ServiceName, manager);
@@ -1088,12 +1070,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
 
         // Unscheduled windowed session incurs 0 page faults when armed by ScheduleService.
         var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        _ = new LlmRuntime(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (_, _, _, agents) = TestAgentRuntime.Compose(ctx);
         var time = new FakeTimeProvider(BaseTime);
         using var schedules = new ScheduleService(ctx, time, Path.Combine(_root, "f25-wake.json"));
 

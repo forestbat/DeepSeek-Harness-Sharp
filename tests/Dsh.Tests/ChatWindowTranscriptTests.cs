@@ -29,10 +29,10 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         chat.DrainUi();
 
         // 工具调用/结果默认折叠成一个"⚙ bash"折叠头: 展开后再核对内容只出现一次。
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
         Assert.Equal(1, Count(frame, "你好世界"));
         Assert.Equal(1, Count(frame, "流式回答甲"));
         Assert.Equal(1, Count(frame, "⚙ bash"));
@@ -47,22 +47,22 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         AppendTurn(agent, "继续任务丙", "回答丁");
         chat.DrainUi();
 
-        Type(chat, "/new");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/new");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         var frame = await PumpUntilAsync(chat, text => text.Contains("new session:", StringComparison.Ordinal));
         Assert.Contains("new session:", frame);
         Assert.DoesNotContain("回答丁", frame);
 
-        Type(chat, $"/resume {agent.Id.Value}");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, $"/resume {agent.Id.Value}");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         frame = await PumpUntilAsync(chat, text => text.Contains("resumed:", StringComparison.Ordinal));
         Assert.Contains("resumed:", frame);
         Assert.Equal(1, Count(frame, "继续任务丙"));
         Assert.Equal(1, Count(frame, "回答丁"));
         // 工具结果在折叠头里: 展开后确认回放没有重复。
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
-        frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        frame = TuiFrame.Text(chat);
         Assert.Equal(1, Count(frame, "工具输出乙"));
     }
 
@@ -79,7 +79,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
 
         chat.DrainUi();
 
-        Assert.Equal(1, Count(DrawFrame(chat), "非流式回答戊"));
+        Assert.Equal(1, Count(TuiFrame.Text(chat), "非流式回答戊"));
     }
 
     /**
@@ -98,7 +98,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
 
         chat.DrainUi();
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
         Assert.Contains("正在压缩上下文", frame, StringComparison.Ordinal);
         Assert.Contains("compacting context", frame, StringComparison.Ordinal);
     }
@@ -132,7 +132,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
 
         chat.DrainUi();
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
         Assert.Equal(1, Count(frame, "压缩摘要正文丁"));
         Assert.Contains("收起 3 条历史", frame, StringComparison.Ordinal);
     }
@@ -147,7 +147,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         using var chat = new ChatWindow(ctx, agent, home);
         chat.DrainUi();
 
-        Assert.DoesNotContain("compacting context", DrawFrame(chat), StringComparison.Ordinal);
+        Assert.DoesNotContain("compacting context", TuiFrame.Text(chat), StringComparison.Ordinal);
     }
 
     /** 压缩失败要显示失败原因, 并把状态位交还给"就绪"。 */
@@ -162,7 +162,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
 
         chat.DrainUi();
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
         Assert.Contains("压缩失败", frame, StringComparison.Ordinal);
         Assert.Contains("upstream exploded", frame, StringComparison.Ordinal);
         Assert.DoesNotContain("compacting context", frame, StringComparison.Ordinal);
@@ -190,12 +190,12 @@ public sealed class ChatWindowTranscriptTests : IDisposable
             },
         });
         using var chat = new ChatWindow(ctx, agent, home);
-        Type(chat, "/slowcommand");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/slowcommand");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await PumpUntilAsync(chat, _ => started.Task.IsCompleted);
 
-        Type(chat, "/new");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/new");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         var frame = await PumpUntilAsync(chat, text => text.Contains("new session:", StringComparison.Ordinal));
         Assert.Contains("new session:", frame, StringComparison.Ordinal);
 
@@ -203,7 +203,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         await Task.Delay(50, TestContext.Current.CancellationToken);
         chat.DrainUi();
 
-        Assert.DoesNotContain("慢命令结果乙", DrawFrame(chat), StringComparison.Ordinal);
+        Assert.DoesNotContain("慢命令结果乙", TuiFrame.Text(chat), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -220,7 +220,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
 
         chat.DrainUi();
 
-        Assert.Equal(1, Count(DrawFrame(chat), "流式回答甲"));
+        Assert.Equal(1, Count(TuiFrame.Text(chat), "流式回答甲"));
     }
 
     [Fact]
@@ -235,7 +235,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         ctx.Events.Emit(ctx, new SessionEventNotification(agent.Session, appended));
         chat.DrainUi();
 
-        Assert.Equal(1, Count(DrawFrame(chat), "唯一片段"));
+        Assert.Equal(1, Count(TuiFrame.Text(chat), "唯一片段"));
     }
 
     [Fact]
@@ -251,11 +251,11 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         var outcomeTask = approval.Request(request, CancellationToken.None);
         chat.DrainUi();
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
         Assert.Contains("rm -rf ./build", frame);
         Assert.Contains("可能删除文件", frame);
 
-        Press(chat, ConsoleKey.Y);
+        TuiKeys.Press(chat, ConsoleKey.Y);
         Assert.Equal(ApprovalOutcome.AllowedOnce, await outcomeTask);
     }
 
@@ -272,11 +272,11 @@ public sealed class ChatWindowTranscriptTests : IDisposable
 
         var answerTask = userQuestions.Ask(new AskUserQuestionRequest([question], agent), TestContext.Current.CancellationToken);
         chat.DrainUi();
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
         Assert.Contains("选择策略", frame);
 
-        Type(chat, "2");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "2");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
         var item = Assert.Single((await answerTask).Answers);
         Assert.Equal("q1", item.Id);
@@ -299,9 +299,9 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         var answerTask = userQuestions.Ask(new AskUserQuestionRequest([question], agent), TestContext.Current.CancellationToken);
         chat.DrainUi();
 
-        Type(chat, "1");
-        Type(chat, "3");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "1");
+        TuiKeys.Type(chat, "3");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
         var item = Assert.Single((await answerTask).Answers);
         Assert.Equal(["甲", "丙"], item.Selected);
@@ -322,13 +322,13 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         var answerTask = userQuestions.Ask(new AskUserQuestionRequest([first, second], agent), TestContext.Current.CancellationToken);
         chat.DrainUi();
 
-        Type(chat, "2");
-        Press(chat, ConsoleKey.Enter);
-        var frame = DrawFrame(chat);
+        TuiKeys.Type(chat, "2");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        var frame = TuiFrame.Text(chat);
         Assert.Contains("补充说明", frame);
 
-        Type(chat, "按方案二来");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "按方案二来");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
         var answer = await answerTask;
         Assert.Equal(2, answer.Answers.Count);
@@ -346,7 +346,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
 
         var answerTask = userQuestions.Ask(new AskUserQuestionRequest([question], agent), TestContext.Current.CancellationToken);
         chat.DrainUi();
-        Press(chat, ConsoleKey.Escape);
+        TuiKeys.Press(chat, ConsoleKey.Escape);
 
         var answer = await answerTask;
         Assert.Equal("dismissed", answer.Status);
@@ -368,7 +368,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         using var chat = new ChatWindow(ctx, agent, home);
         chat.DrainUi();
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
         Assert.Equal(1, Count(frame, "[交付物]"));
         Assert.Equal(1, Count(frame, $"{report} - 季度报告"));
         Assert.Contains(TranscriptRenderer.DeliverablesHint, frame);
@@ -393,15 +393,15 @@ public sealed class ChatWindowTranscriptTests : IDisposable
             [callSeq]);
         chat.DrainUi();
 
-        var collapsed = DrawFrame(chat);
+        var collapsed = TuiFrame.Text(chat);
         Assert.Contains("▸ bash", collapsed);
         Assert.DoesNotContain("seq 1 45", collapsed);
         Assert.DoesNotContain("page-row-01", collapsed);
 
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        var expanded = DrawFrame(chat);
+        var expanded = TuiFrame.Text(chat);
         Assert.Contains("seq 1 45", expanded);
         Assert.Contains("page-row-01", expanded);
         Assert.Contains($"第 1-{DiffCardDisplay.PageLines} 行 / 共 ", expanded);
@@ -412,7 +412,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         var headerRow = RowOf(expanded, "seq 1 45");
         var offsetBefore = chat.InputPane.ScrollOffset;
         chat.HandleMouseWheel(-3, 20, headerRow + 2, layout);
-        var scrolled = DrawFrame(chat);
+        var scrolled = TuiFrame.Text(chat);
 
         Assert.Equal(offsetBefore, chat.InputPane.ScrollOffset);
         Assert.DoesNotContain("page-row-01", scrolled);
@@ -421,7 +421,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         // 继续滚到末尾后, 再滚一格交给整篇记录(不会卡死在卡片上)。
         for (var step = 0; step < 20; step++)
             chat.HandleMouseWheel(-3, 20, headerRow + 2, layout);
-        var tail = DrawFrame(chat);
+        var tail = TuiFrame.Text(chat);
         Assert.Contains("page-row-45", tail);
         chat.HandleMouseWheel(-3, 20, headerRow + 2, layout);
         Assert.NotEqual(offsetBefore, chat.InputPane.ScrollOffset);
@@ -450,8 +450,8 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         chat.DrainUi();
 
         var layout = LayoutEngine.Calculate(120, 40);
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         var expanded = DrawRows(chat, layout);
         Assert.Contains(expanded, row => row.Contains("page-row-01", StringComparison.Ordinal));
         var headerRow = expanded.FindIndex(row => row.Contains("▾ bash", StringComparison.Ordinal));
@@ -482,8 +482,8 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         Assert.DoesNotContain(afterSelect, row => row.Contains($"第 {DiffCardDisplay.PageLines + 1}-", StringComparison.Ordinal));
 
         // 分页改由键盘(Tab 选中折叠 + Enter 翻页)触发。
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         var paged = DrawRows(chat, layout);
         Assert.Contains(paged, row => row.Contains($"第 {DiffCardDisplay.PageLines + 1}-", StringComparison.Ordinal));
         Assert.Contains(paged, row => row.Contains($"page-row-{DiffCardDisplay.PageLines + 1:D2}", StringComparison.Ordinal));
@@ -498,11 +498,11 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         using var chat = new ChatWindow(ctx, agent, home);
         chat.DrainUi();
 
-        Type(chat, "第一行");
+        TuiKeys.Type(chat, "第一行");
         chat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, true, false, false));
-        Type(chat, "第二行");
+        TuiKeys.Type(chat, "第二行");
         chat.HandleKey(new ConsoleKeyInfo('\n', ConsoleKey.J, false, false, true));
-        Type(chat, "第三行");
+        TuiKeys.Type(chat, "第三行");
 
         Assert.Equal("第一行\n第二行\n第三行", chat.InputPane.Input);
         // 两次换行都没有把消息发出去(草稿还在输入区)。
@@ -564,19 +564,19 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         using var chat = new ChatWindow(ctx, agent, home);
         chat.DrainUi();
         // 先发一条, 让历史里有东西可切。
-        Type(chat, "上一条消息");
+        TuiKeys.Type(chat, "上一条消息");
         chat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
         await PumpUntilAsync(chat, frame => frame.Contains("上一条消息", StringComparison.Ordinal));
 
-        Type(chat, "第一行");
+        TuiKeys.Type(chat, "第一行");
         chat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, true, false, false));
-        Type(chat, "第二行");
+        TuiKeys.Type(chat, "第二行");
         var draft = chat.InputPane.Input;
         Assert.Equal("第一行\n第二行", draft);
         // 光标停在首行中间(不是开头):
         chat.InputPane.Cursor = 2;
 
-        Press(chat, ConsoleKey.UpArrow);
+        TuiKeys.Press(chat, ConsoleKey.UpArrow);
 
         // 首行之上没有视觉行: 这次按键什么都不做 —— 但绝不能把草稿换成历史。
         Assert.Equal(draft, chat.InputPane.Input);
@@ -590,17 +590,17 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         var (ctx, agent, home) = await CreateAgent();
         using var chat = new ChatWindow(ctx, agent, home);
         chat.DrainUi();
-        Type(chat, "历史里的消息");
+        TuiKeys.Type(chat, "历史里的消息");
         chat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
         await PumpUntilAsync(chat, frame => frame.Contains("历史里的消息", StringComparison.Ordinal));
 
-        Type(chat, "还没发出去的草稿");
+        TuiKeys.Type(chat, "还没发出去的草稿");
         chat.InputPane.Cursor = 0;
-        Press(chat, ConsoleKey.UpArrow);
+        TuiKeys.Press(chat, ConsoleKey.UpArrow);
         Assert.Equal("历史里的消息", chat.InputPane.Input);
 
         // ↓ 越过最新一条就回到草稿本身, 连光标位置一起还原(不是回到空串)。
-        Press(chat, ConsoleKey.DownArrow);
+        TuiKeys.Press(chat, ConsoleKey.DownArrow);
         Assert.Equal("还没发出去的草稿", chat.InputPane.Input);
         Assert.Equal(0, chat.InputPane.Cursor);
     }
@@ -612,21 +612,21 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         var (ctx, agent, home) = await CreateAgent();
         using var chat = new ChatWindow(ctx, agent, home);
         chat.DrainUi();
-        Type(chat, "历史消息");
+        TuiKeys.Type(chat, "历史消息");
         chat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
         await PumpUntilAsync(chat, frame => frame.Contains("历史消息", StringComparison.Ordinal));
 
         var longLine = new string('长', 300);
-        Type(chat, longLine);
+        TuiKeys.Type(chat, longLine);
         var draft = chat.InputPane.Input;
         Assert.Equal(longLine, draft);
         // 画一帧: 按行移动要用绘制时的输入区宽度。
-        DrawFrame(chat);
+        TuiFrame.Text(chat);
 
-        Press(chat, ConsoleKey.UpArrow);
+        TuiKeys.Press(chat, ConsoleKey.UpArrow);
         Assert.Equal(draft, chat.InputPane.Input);
         Assert.True(chat.InputPane.Cursor < draft.Length, "↑ 应当把光标挪到上一视觉行, 而不是切历史");
-        Press(chat, ConsoleKey.DownArrow);
+        TuiKeys.Press(chat, ConsoleKey.DownArrow);
         Assert.Equal(draft, chat.InputPane.Input);
         Assert.Equal(draft.Length, chat.InputPane.Cursor);
     }
@@ -642,19 +642,9 @@ public sealed class ChatWindowTranscriptTests : IDisposable
 
     private async Task<(Context Ctx, AgentLoopAgent Agent, HarnessHome Home)> CreateAgent()
     {
-        var ctx = new Context();
-        _ = new SessionStore(ctx);
         // 上下文整理的进度行由插件提供的中立接缝驱动; 测试里显式装上它, 才能断言这些行。
-        _ = CompactionMaintenancePresenter.Register(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
-        CommandsService.Register(ctx);
-        var handle = await agents.Create(new CreateAgentOptions(
-            SessionId.Create($"session-{Guid.NewGuid():N}"),
-            null,
-            new AgentOptions("deepseek-official", "deepseek-v4-flash")));
-        var agent = (AgentLoopAgent)handle.Agent;
-        await agent.WhenIdle();
+        var (ctx, _, agent) = await TuiChat.OpenAsync(
+            TestContext.Current.CancellationToken, context => _ = CompactionMaintenancePresenter.Register(context));
         return (ctx, agent, HarnessHome.Resolve(_homeDir));
     }
 
@@ -729,8 +719,8 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         var expanded = DrawRows(chat, layout);
         Assert.Contains(expanded, row => row.Contains("代码甲", StringComparison.Ordinal));
 
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         var recollapsed = DrawRows(chat, layout);
         Assert.DoesNotContain(recollapsed, row => row.Contains("代码甲", StringComparison.Ordinal));
     }
@@ -796,8 +786,8 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         chat.DrainUi();
 
         // diff 卡片默认折叠: 先用键盘展开, 再在正文里拖动选择。
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         var layout = LayoutEngine.Calculate(120, 40);
         var grid = new CellGrid(120, 40);
         chat.Draw(grid, layout);
@@ -863,8 +853,8 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         Assert.DoesNotContain(folded, row => row.Contains("改过的第二行", StringComparison.Ordinal));
 
         // diff 卡片默认折叠: Tab 选中 + Enter 展开后再断言配色
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         var expanded = new CellGrid(120, 40);
         chat.Draw(expanded, layout);
         var rows = Rows(expanded);
@@ -1033,7 +1023,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         Assert.Null(chat.HandleMouseRelease(dragX, dragY, layout));
         Assert.True(pane.HasChoicePrompt);
         Assert.False(pending.Task.IsCompleted);
-        Press(chat, ConsoleKey.Escape);
+        TuiKeys.Press(chat, ConsoleKey.Escape);
         Assert.False(pane.HasChoicePrompt);
         Assert.True(pending.Task.IsCompleted);
         var before = BorderRows();
@@ -1196,27 +1186,9 @@ public sealed class ChatWindowTranscriptTests : IDisposable
     }
 
 
-    private static List<string> Rows(CellGrid grid)
-    {
-        var lines = new List<string>();
-        for (var y = 0; y < grid.Height; y++)
-        {
-            var chars = new char[grid.Width];
-            for (var x = 0; x < grid.Width; x++)
-                chars[x] = grid[x, y].Character;
-            lines.Add(new string(chars).Replace("\0", ""));
-        }
-        return lines;
-    }
+    private static List<string> Rows(CellGrid grid) => TuiFrame.Lines(grid);
 
-    private static void Type(ChatWindow chat, string text)
-    {
-        foreach (var character in text)
-            chat.HandleKey(new ConsoleKeyInfo(character, ConsoleKey.NoName, false, false, false));
-    }
 
-    private static void Press(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, false));
 
     private static async Task<string> PumpUntilAsync(ChatWindow chat, Func<string, bool> predicate)
     {
@@ -1224,7 +1196,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         for (var attempt = 0; attempt < 1000; attempt++)
         {
             chat.DrainUi();
-            frame = DrawFrame(chat);
+            frame = TuiFrame.Text(chat);
             if (predicate(frame))
                 return frame;
             await Task.Delay(5, TestContext.Current.CancellationToken);
@@ -1232,8 +1204,6 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         return frame;
     }
 
-    private static string DrawFrame(ChatWindow chat)
-        => string.Join('\n', DrawRows(chat, LayoutEngine.Calculate(120, 40)));
 
     private static List<string> DrawRows(ChatWindow chat, UiLayout layout)
     {

@@ -25,13 +25,7 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
     public void Core_Inbox_ReplaceText_PreservesNonTextContentAndReturnsFalseOnceClaimed()
     {
         var id = SessionId.Create(Guid.NewGuid().ToString("N"));
-        var session = Session.Create(id, header: new SessionHeader
-        {
-            Version = SessionHeader.SessionFormatVersion,
-            Id = id,
-            CreatedAt = 1700000000000,
-            IsSeeded = false,
-        });
+        var session = Session.Create(id, header: SessionLogFixture.HeaderFor(id));
         var inbox = new Inbox(session, new InboxNotifications());
         var image = new ImageBlock(new ImageAttachmentRef("att-1", "image/png", 10, 2, 2, "shot.png"));
         var queued = MessageFactory.CreateUserMessage([new TextBlock("initial"), image]);
@@ -98,10 +92,10 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
         using var chat = new ChatWindow(ctx, agentA, home);
         chat.DrainUi();
 
-        Type(chat, $"/attach {imagePath}");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, $"/attach {imagePath}");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.DrainUi();
-        Type(chat, "draft alpha");
+        TuiKeys.Type(chat, "draft alpha");
         Assert.Single(chat.InputPane.PendingAttachments);
 
         agentA.Session.Append(new TurnStartPayload(1));
@@ -112,7 +106,7 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
         Assert.Equal("", chat.InputPane.Input);
         Assert.Empty(chat.InputPane.PendingAttachments);
 
-        Press(chat, ConsoleKey.Y);
+        TuiKeys.Press(chat, ConsoleKey.Y);
         Assert.Equal(ApprovalOutcome.AllowedOnce, await approvalTask);
         Assert.Equal("draft alpha", chat.InputPane.Input);
         Assert.Equal("draft alpha".Length, chat.InputPane.Cursor);
@@ -122,7 +116,7 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
         chat.DrainUi();
         Assert.Equal("", chat.InputPane.Input);
         Assert.Empty(chat.InputPane.PendingAttachments);
-        Type(chat, "draft beta");
+        TuiKeys.Type(chat, "draft beta");
 
         chat.InputPane.SwitchAgent(agentA);
         chat.DrainUi();
@@ -148,10 +142,10 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
         using var chat = new ChatWindow(ctx, agent, home);
         chat.DrainUi();
 
-        Type(chat, $"/attach {imagePath}");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, $"/attach {imagePath}");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.DrainUi();
-        Type(chat, "keep existing text");
+        TuiKeys.Type(chat, "keep existing text");
         Assert.Single(chat.InputPane.PendingAttachments);
 
         using var cancelSource = CancellationTokenSource.CreateLinkedTokenSource(Ct);
@@ -164,9 +158,9 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
             cancelSource.Token);
         chat.DrainUi();
 
-        Type(chat, "2");
-        Press(chat, ConsoleKey.Enter);
-        Type(chat, "unfinished custom note");
+        TuiKeys.Type(chat, "2");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "unfinished custom note");
 
         await cancelSource.CancelAsync();
         var questionError = await Assert.ThrowsAsync<UserQuestionException>(() => askTask);
@@ -191,8 +185,8 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
         using var chat = new ChatWindow(ctx, agent, home);
         chat.DrainUi();
 
-        Type(chat, $"/attach {imagePath}");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, $"/attach {imagePath}");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.DrainUi();
         chat.InputPane.Input = "keep existing text";
         chat.InputPane.Cursor = 4;
@@ -202,7 +196,7 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
             Ct);
         chat.DrainUi();
         chat.HandlePaste("discarded custom");
-        Press(chat, ConsoleKey.Escape);
+        TuiKeys.Press(chat, ConsoleKey.Escape);
 
         var singleAnswer = await singleTask;
         Assert.True(singleAnswer.IsDismissed);
@@ -219,10 +213,10 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
             ], agent),
             Ct);
         chat.DrainUi();
-        Type(chat, "2");
-        Press(chat, ConsoleKey.Enter);
-        Type(chat, "discarded second");
-        Press(chat, ConsoleKey.Escape);
+        TuiKeys.Type(chat, "2");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "discarded second");
+        TuiKeys.Press(chat, ConsoleKey.Escape);
 
         var multiAnswer = await multiTask;
         Assert.True(multiAnswer.IsDismissed);
@@ -245,10 +239,10 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
         using var chat = new ChatWindow(ctx, agentA, home);
         chat.DrainUi();
 
-        Type(chat, $"/attach {imagePath}");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, $"/attach {imagePath}");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.DrainUi();
-        Type(chat, "draft alpha");
+        TuiKeys.Type(chat, "draft alpha");
 
         var askTask = questions.Ask(
             new AskUserQuestionRequest(
@@ -259,8 +253,8 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
             Ct);
         chat.DrainUi();
 
-        Type(chat, "2");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "2");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.HandlePaste("pasted unfinished note");
 
         chat.InputPane.SwitchAgent(agentB);
@@ -286,13 +280,13 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
         agent.Inbox.Append(InboxTargets.NextTurn, queued);
         chat.DrainUi();
 
-        Type(chat, "composer draft");
+        TuiKeys.Type(chat, "composer draft");
         chat.RunSlashCommand(chat.InputPane, "/queue edit");
         Assert.Equal("queued original", chat.InputPane.Input);
 
         chat.InputPane.Input = "queued revised";
         chat.InputPane.Cursor = chat.InputPane.Input.Length;
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await WaitUntilAsync(
             () => agent.Inbox.NextTurn is [var first]
                 && first.Content.OfType<TextBlock>().Any(block => block.Text == "queued revised"),
@@ -322,22 +316,22 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
         agentA.Inbox.Append(InboxTargets.NextTurn, queued);
         chat.DrainUi();
 
-        Assert.Contains("⏸ 已排队: queued original", DrawFrame(chat), StringComparison.Ordinal);
+        Assert.Contains("⏸ 已排队: queued original", TuiFrame.Text(chat), StringComparison.Ordinal);
 
         chat.InputPane.SwitchAgent(agentB);
         chat.DrainUi();
-        Assert.DoesNotContain("queued original", DrawFrame(chat), StringComparison.Ordinal);
+        Assert.DoesNotContain("queued original", TuiFrame.Text(chat), StringComparison.Ordinal);
 
         chat.InputPane.SwitchAgent(agentA);
         chat.DrainUi();
-        Assert.Contains("⏸ 已排队: queued original", DrawFrame(chat), StringComparison.Ordinal);
+        Assert.Contains("⏸ 已排队: queued original", TuiFrame.Text(chat), StringComparison.Ordinal);
 
         chat.RunSlashCommand(chat.InputPane, "/queue edit");
         chat.InputPane.Input = "queued revised";
         chat.InputPane.Cursor = chat.InputPane.Input.Length;
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await WaitUntilAsync(
-            () => DrawFrame(chat).Contains("⏸ 已排队: queued revised", StringComparison.Ordinal),
+            () => TuiFrame.Text(chat).Contains("⏸ 已排队: queued revised", StringComparison.Ordinal),
             () => chat.DrainUi());
     }
 
@@ -353,54 +347,12 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
         return (ctx, agents, agent, HarnessHome.Resolve(_homeDir));
     }
 
-    private static async Task<AgentLoopAgent> CreateAgentAsync(AgentRegistry agents)
-    {
-        var handle = await agents.Create(new CreateAgentOptions(
-            SessionId.Create($"session-{Guid.NewGuid():N}"),
-            null,
-            new AgentOptions("deepseek-official", "deepseek-v4-flash")),
-            Ct);
-        var agent = (AgentLoopAgent)handle.Agent;
-        await agent.WhenIdle();
-        return agent;
-    }
+    private static Task<AgentLoopAgent> CreateAgentAsync(AgentRegistry agents) => TuiChat.CreateAgentAsync(agents, Ct);
 
-    private static void Type(ChatWindow chat, string text)
-    {
-        foreach (var character in text)
-            chat.HandleKey(new ConsoleKeyInfo(character, ConsoleKey.NoName, false, false, false));
-    }
 
-    private static void Press(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, false));
 
-    private static string DrawFrame(ChatWindow chat)
-    {
-        var layout = LayoutEngine.Calculate(120, 40);
-        var grid = new CellGrid(120, 40);
-        chat.Draw(grid, layout);
-        var lines = new List<string>(grid.Height);
-        for (var y = 0; y < grid.Height; y++)
-        {
-            var chars = new char[grid.Width];
-            for (var x = 0; x < grid.Width; x++)
-                chars[x] = grid[x, y].Character;
-            lines.Add(new string(chars).Replace("\0", ""));
-        }
-        return string.Join('\n', lines);
-    }
 
-    private static async Task WaitUntilAsync(Func<bool> condition, Action? pump = null)
-    {
-        for (var attempt = 0; attempt < 400; attempt++)
-        {
-            pump?.Invoke();
-            if (condition())
-                return;
-            await Task.Delay(10, Ct);
-        }
-        Assert.Fail("condition was not met in time");
-    }
+    private static Task WaitUntilAsync(Func<bool> condition, Action? pump = null) => TestWait.RequiredAsync(condition, Ct, TimeSpan.FromMilliseconds(4000), "condition was not met in time", pump: pump);
 
     public void Dispose() => TempTree.Delete(_homeDir);
 }

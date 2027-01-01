@@ -14,40 +14,14 @@ public sealed class DatabaseSessionLogChunkTests : IDisposable
     private const string TestCwd = "/tmp/dsh-db-chunk";
     private readonly List<string> _roots = [];
 
-    private string NewRoot()
-    {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-chunk-{Guid.NewGuid():N}");
-        _roots.Add(dir);
-        Directory.CreateDirectory(dir);
-        return dir;
-    }
+    private string NewRoot() => TempTree.CreateTracked(_roots, "dsh-chunk");
 
     public void Dispose()
     {
-        foreach (var root in _roots)
-        {
-            try
-            {
-                Directory.Delete(root, recursive: true);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-            }
-        }
+        TempTree.DeleteAll(_roots);
     }
 
-    private static SessionHeader NewHeader()
-    {
-        var id = SessionId.Create(Guid.NewGuid().ToString("N"));
-        return new SessionHeader
-        {
-            Version = SessionHeader.SessionFormatVersion,
-            Id = id,
-            CreatedAt = 1700000000000,
-            Cwd = TestCwd,
-            IsSeeded = false,
-        };
-    }
+    private static SessionHeader NewHeader() => SessionLogFixture.Header(TestCwd);
 
     private static Session BuildSession(SessionHeader header, int chunks)
     {

@@ -13,7 +13,7 @@ public sealed class SessionResumeTests
     [Fact]
     public async Task Resume_AppendsToExistingLogWithoutDuplicating()
     {
-        var directory = Path.Combine(Path.GetTempPath(), $"dsh-resume-{Guid.NewGuid():N}");
+        var directory = TempTree.CreateDirectory("dsh-resume");
         Directory.CreateDirectory(directory);
         try
         {
@@ -63,7 +63,7 @@ public sealed class SessionResumeTests
     [Fact]
     public async Task Resume_RepairsInterruptedTurnWithoutDuplicatingTail()
     {
-        var directory = Path.Combine(Path.GetTempPath(), $"dsh-resume-{Guid.NewGuid():N}");
+        var directory = TempTree.CreateDirectory("dsh-resume");
         Directory.CreateDirectory(directory);
         try
         {
@@ -115,7 +115,7 @@ public sealed class SessionResumeTests
     [Fact]
     public async Task Resume_WritesFoldCheckpoint_ForTheNextOpen()
     {
-        var directory = Path.Combine(Path.GetTempPath(), $"dsh-resume-{Guid.NewGuid():N}");
+        var directory = TempTree.CreateDirectory("dsh-resume");
         Directory.CreateDirectory(directory);
         try
         {

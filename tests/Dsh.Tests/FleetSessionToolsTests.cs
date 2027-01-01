@@ -227,16 +227,7 @@ public sealed class FleetSessionToolsTests
         }
     }
 
-    private static async Task WaitForAsync(Func<bool> condition)
-    {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-        while (!condition())
-        {
-            if (DateTime.UtcNow > deadline)
-                Assert.Fail("condition never became true");
-            await Task.Delay(20, Ct);
-        }
-    }
+    private static Task WaitForAsync(Func<bool> condition) => TestWait.RequiredAsync(condition, Ct, TimeSpan.FromSeconds(10), "condition never became true", interval: TimeSpan.FromMilliseconds(20));
 
     private sealed class Harness : IDisposable
     {

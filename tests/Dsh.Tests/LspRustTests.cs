@@ -1,11 +1,5 @@
-using System.Text.Json;
-using Dsh.Agent;
-using Dsh.Core;
-using Dsh.Llm;
-using Dsh.Lsp;
-using Dsh.Lsp.Analysis;
+using Dsh.Lsp.Client;
 using Dsh.Lsp.Tools;
-using Dsh.Runtime;
 
 namespace Dsh.Tests;
 
@@ -13,54 +7,18 @@ namespace Dsh.Tests;
  * Rust 的 C 档: 语义来自 rust-analyzer 的自定义请求 (HIR、宏展开、crate 图)。
  *
  * 这里真的起一个 rust-analyzer, 走完整的 LSP 会话; 没装 rust-analyzer 或 cargo 时 Skip。
+ * crate 与工具面由 LspRustFixture 在类级共享, 免得每个用例各起一份服务器。
  */
-public sealed class LspRustTests
+public sealed class LspRustTests(LspRustFixture rust) : IClassFixture<LspRustFixture>
 {
-    private const string Crate = """
-        struct Point {
-            x: i32,
-            y: i32,
-        }
-
-        impl Point {
-            fn move_by(&self, dx: i32, dy: i32) -> Point {
-                let next = Point { x: self.x + dx, y: self.y + dy };
-                if dx > 0 {
-                    return Point { x: next.x + 1, y: next.y };
-                }
-                next
-            }
-        }
-
-        fn classify(n: i32) -> &'static str {
-            if n < 0 {
-                "negative"
-            } else {
-                "non-negative"
-            }
-        }
-
-        macro_rules! twice {
-            ($value:expr) => {
-                $value * 2
-            };
-        }
-
-        fn main() {
-            let p = Point { x: 1, y: 2 };
-            let moved = p.move_by(3, 4);
-            println!("{} {} {}", moved.x, classify(1), twice!(21));
-        }
-        """;
-
     [Fact]
-    public async Task Tools_AppearOnlyWithRustAnalyzerAndAskForAPositionWhereNeeded()
+    public void Tools_AppearOnlyWithRustAnalyzerAndAskForAPositionWhereNeeded()
     {
-        using var surface = LspTestSurface.ForPlugin();
+        var surface = rust.Surface;
         var names = surface.Names
             .Where(name => name.StartsWith("rust_", StringComparison.Ordinal))
             .ToArray();
-        if (!RustAnalyzerAvailable())
+        if (!RustToolchain.Available())
         {
             // 没有 rust-analyzer 时没有编译期语义, 由 Dsh.Lsp 注册该语言的 profile 工具。
             Assert.DoesNotContain("rust_types", names);
@@ -72,166 +30,45 @@ public sealed class LspRustTests
         var crates = surface.Tool("rust_crates");
         Assert.False(crates.Parameters["properties"]!.AsObject().ContainsKey("line"));
         Assert.True(surface.Tool("rust_macro").Parameters["properties"]!.AsObject().ContainsKey("line"));
-        await Task.CompletedTask;
     }
 
     [Fact]
     public async Task Types_ReportTheInferredTypesTheServerDraws()
     {
-        var (root, cleanup) = Fixture();
-        using (cleanup)
+        if (!RustToolchain.Available())
+            Assert.Skip("rust-analyzer is not on PATH");
+
+        var crate = rust.Document();
+        var start = TestLspAnchor.Position(crate, "struct Point");
+        var types = await rust.WaitForItemsAsync("rust_types", start.Line + 1, start.Character + 1, "types");
+        var hints = types["types"] as System.Text.Json.Nodes.JsonArray;
+        if (hints is not { Count: > 0 })
+            Assert.Skip($"rust-analyzer produced no type hints: {types["metadata"]!["missing"]}");
+
+        // 推断出的类型是服务器自己画的注解: 局部变量的类型由 rust-analyzer 推断并标注。
+        foreach (var hint in hints)
         {
-            if (!RustAnalyzerAvailable())
-                Assert.Skip("rust-analyzer is not on PATH");
-
-            var text = await File.ReadAllTextAsync(Path.Combine(root, "src", "main.rs"), TestContext.Current.CancellationToken);
-            using var harness = new Harness(root);
-            var types = await harness.WaitForItemsAsync("rust_types", 1, 1, "types");
-            var hints = types["types"] as System.Text.Json.Nodes.JsonArray;
-            if (hints is not { Count: > 0 })
-                Assert.Skip($"rust-analyzer produced no type hints: {types["metadata"]!["missing"]}");
-
-            // 推断出的类型是服务器自己画的注解: 局部变量的类型由 rust-analyzer 推断并标注。
-            foreach (var hint in hints)
-            {
-                var label = hint!["type"]!.GetValue<string>();
-                Assert.StartsWith(":", label, StringComparison.Ordinal);
-                Assert.NotNull(hint["position"]);
-            }
-
-            Assert.Contains(hints, hint => hint!["type"]!.GetValue<string>().Contains("Point", StringComparison.Ordinal));
-            _ = text;
+            var label = hint!["type"]!.GetValue<string>();
+            Assert.StartsWith(":", label, StringComparison.Ordinal);
+            Assert.NotNull(hint["position"]);
         }
+
+        Assert.Contains(hints, hint => hint!["type"]!.GetValue<string>().Contains("Point", StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task Macro_ExpandsTheInvocation()
     {
-        var (root, cleanup) = Fixture();
-        using (cleanup)
-        {
-            if (!RustAnalyzerAvailable())
-                Assert.Skip("rust-analyzer is not on PATH");
+        if (!RustToolchain.Available())
+            Assert.Skip("rust-analyzer is not on PATH");
 
-            var text = await File.ReadAllTextAsync(Path.Combine(root, "src", "main.rs"), TestContext.Current.CancellationToken);
-            var anchor = text.IndexOf("twice!(", StringComparison.Ordinal);
-            Assert.True(anchor > 0, "the fixture lost its macro invocation");
-            var line = LineOf(text, "twice!(");
-            var column = anchor - text.LastIndexOf('\n', anchor) + 1;
-            using var harness = new Harness(root);
-            var expansion = await harness.WaitForAsync("rust_macro", line, column, "expansion");
-            if (expansion["expansion"] is null)
-                Assert.Skip($"rust-analyzer did not expand the macro: {expansion["metadata"]!["missing"]}");
+        var crate = rust.Document();
+        var invocation = TestLspAnchor.Position(crate, "twice!(");
+        var expansion = await rust.WaitForAsync("rust_macro", invocation.Line + 1, invocation.Character + 1, "expansion");
+        if (expansion["expansion"] is null)
+            Assert.Skip($"rust-analyzer did not expand the macro: {expansion["metadata"]!["missing"]}");
 
-            // twice!(21) 展开成 21 * 2。
-            Assert.Contains("21", expansion["expansion"]!.GetValue<string>(), StringComparison.Ordinal);
-        }
-    }
-
-    private static bool RustAnalyzerAvailable() => RustToolchain.Available();
-
-    private static int LineOf(string text, string anchor)
-    {
-        var index = text.IndexOf(anchor, StringComparison.Ordinal);
-        Assert.True(index >= 0, $"anchor '{anchor}' is missing from the fixture");
-        var line = 0;
-        for (var position = 0; position < index; position++)
-        {
-            if (text[position] == '\n')
-                line++;
-        }
-
-        return line + 1;
-    }
-
-    /** 一个会话跑多次请求: 每次都重开会把 rust-analyzer 反复杀掉, 它永远装不完 crate。 */
-    private sealed class Harness : IDisposable
-    {
-        private readonly LspTestSurface _surface;
-        private readonly string _root;
-
-        public Harness(string root)
-        {
-            _root = root;
-            _surface = LspTestSurface.ForPlugin();
-        }
-
-        public async Task<System.Text.Json.Nodes.JsonNode> WaitForAsync(
-            string tool,
-            int line,
-            int character,
-            string field)
-        {
-            var deadline = DateTime.UtcNow.AddSeconds(120);
-            System.Text.Json.Nodes.JsonNode last;
-            do
-            {
-                last = await RunAsync(tool, line, character);
-                if (last[field] is not null)
-                    return last;
-                await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
-            }
-            while (DateTime.UtcNow < deadline);
-
-            return last;
-        }
-
-        /** 等到结果里的数组不为空: 服务器加载 crate 之前会先回空数组。 */
-        public async Task<System.Text.Json.Nodes.JsonNode> WaitForItemsAsync(
-            string tool,
-            int line,
-            int character,
-            string field)
-        {
-            var deadline = DateTime.UtcNow.AddSeconds(120);
-            System.Text.Json.Nodes.JsonNode last;
-            do
-            {
-                last = await RunAsync(tool, line, character);
-                if (last[field] is System.Text.Json.Nodes.JsonArray items && items.Count > 0)
-                    return last;
-                await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
-            }
-            while (DateTime.UtcNow < deadline);
-
-            return last;
-        }
-
-        public Task<System.Text.Json.Nodes.JsonNode> RunOnceAsync(string tool, int line, int character)
-            => RunAsync(tool, line, character);
-
-        /** 调试用: 同一位置的 hover 结果, 用来区分「crate 没装好」与「HIR 请求不被支持」。 */
-        public async Task<string> HoverAsync(int line, int character)
-            => (await RunAsync("types", line, character)).ToJsonString();
-
-        private async Task<System.Text.Json.Nodes.JsonNode> RunAsync(string tool, int line, int character)
-        {
-            var result = await _surface.CallAsync(tool, new { path = "src/main.rs", root = _root, line, character });
-            Assert.NotNull(result);
-            return result;
-        }
-
-        public void Dispose() => _surface.Dispose();
-    }
-
-    private static (string Root, IDisposable Cleanup) Fixture()
-    {
-        var root = TempTree.CreateDirectory("lsp-rust");
-        Directory.CreateDirectory(Path.Combine(root, "src"));
-        File.WriteAllText(
-            Path.Combine(root, "Cargo.toml"),
-            """
-            [package]
-            name = "rust_fixture"
-            version = "0.1.0"
-            edition = "2021"
-            """);
-        File.WriteAllText(Path.Combine(root, "src", "main.rs"), Crate);
-        return (root, new Cleanup(root));
-    }
-
-    private sealed class Cleanup(string directory) : IDisposable
-    {
-        public void Dispose() => TempTree.Delete(directory);
+        // twice!(21) 展开成 21 * 2。
+        Assert.Contains("21", expansion["expansion"]!.GetValue<string>(), StringComparison.Ordinal);
     }
 }

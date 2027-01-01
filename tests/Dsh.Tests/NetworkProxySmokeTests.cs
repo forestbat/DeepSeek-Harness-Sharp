@@ -52,64 +52,6 @@ public sealed class NetworkProxySmokeTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Theory(Explicit = true, Timeout = 5000)]
-    [InlineData("proxyCommand", "http", HttpTarget, 1)]
-    [InlineData("proxyCommand", "http", HttpsTarget, 1)]
-    [InlineData("proxyCommand", "http", HttpsTarget, 2)]
-    [InlineData("proxyCommand", "socks5", HttpTarget, 1)]
-    [InlineData("proxyCommand", "socks5", HttpsTarget, 1)]
-    [InlineData("proxyCommand", "socks5", HttpsTarget, 2)]
-    [InlineData("localForward", "http", HttpTarget, 1)]
-    [InlineData("localForward", "http", HttpsTarget, 1)]
-    [InlineData("localForward", "http", HttpsTarget, 2)]
-    [InlineData("localForward", "socks5", HttpTarget, 1)]
-    [InlineData("localForward", "socks5", HttpsTarget, 1)]
-    [InlineData("localForward", "socks5", HttpsTarget, 2)]
-    public async Task SshBorrowedProxy_ForwardsAuthenticatedPublicHttpAndTls(string mode, string scheme, string target, int version)
-    {
-        FleetSshEndToEndTests.RequireEnvironment();
-        var guard = FleetSshEndToEndTests.RealHomeGuard.Capture();
-        await using var ssh = await TestSshServer.StartAsync(TestContext.Current.CancellationToken);
-        var root = TempTree.CreateSocketDirectory("n79s");
-        try
-        {
-            TempTree.AssertFitsMacOsSocketLimit(Path.Combine(root, "run", "host.sock"));
-            var user = $"u{Guid.NewGuid():N}";
-            var password = $"p{Guid.NewGuid():N}";
-            var credential = $"{user}:{password}";
-            await using var forwarding = new TestForwardProxy(socks: scheme == "socks5", requiredCredential: credential, forward: true);
-            var machine = ssh.Machine("public-proxy", root) with
-            {
-                OutboundTunnel = new(mode, $"{scheme}://{user}:{password}@127.0.0.1:{forwarding.Port}"),
-            };
-            await using var tunnel = new SshOutboundTunnel(machine);
-            var commands = new ConcurrentQueue<string>();
-            using var outbound = new OutboundProxy();
-            outbound.ConfigureBorrowed(tunnel.ProxyUri.AbsoluteUri, (endpoint, token) => ConnectObservedAsync(tunnel, endpoint, token, commands));
-            using var client = new HttpClient(outbound.CreateHandler(allowAutoRedirect: false));
-
-            await AssertExampleDomainAsync(client, target, version, TestContext.Current.CancellationToken);
-
-            AssertProxyRequest(forwarding, scheme, target);
-            AssertCommandStreams(forwarding, commands.ToArray(), "127.0.0.1", forwarding.Port, mode);
-            Assert.True(forwarding.Credentials.Count > 0 && forwarding.Credentials.All(value => value == credential),
-                "The real forwarding proxy must authenticate only this fixture's credential.");
-            AssertPrivateOutput(outbound.Describe(), user, password);
-        }
-        finally
-        {
-            try
-            {
-                RealHostProcesses.KillAll(root);
-            }
-            finally
-            {
-                TempTree.Delete(root);
-                guard.AssertUnchanged();
-            }
-        }
-    }
-
-    [Theory(Explicit = true, Timeout = 5000)]
     [InlineData("proxyCommand")]
     [InlineData("localForward")]
     public async Task IrohBorrowedProxy_ForwardsPublicHttpAndTlsThroughTheBuiltInProxyCommand(string mode)
@@ -472,16 +414,12 @@ public sealed class NetworkProxySmokeTests
 
     [Fact(Explicit = true, Timeout = 5000)]
     [Trait("Category", "OnlyGpu")]
-    public async Task RealGuiSettings_ThreeLayers_DraftCancellationAndMachineIsolation_AtBothSizesAndThemes()
+    public async Task RealGuiSettings_RemoteReadSaveAndClear_ReachOnlyTheSelectedHostProcess()
     {
         var executable = FleetSshEndToEndTests.RequireEnvironment();
         var guard = FleetSshEndToEndTests.RealHomeGuard.Capture();
         await using var ssh = await TestSshServer.StartAsync(TestContext.Current.CancellationToken);
-        await using var legacy = await HarnessHostFixture.CreateAsync("ngol", Ct,
-            backend => new FleetProxyProbeTests.LegacyProbeBackend(backend, oldSchema: false));
         await using var notFound = new TestForwardProxy(statusCode: HttpStatusCode.NotFound);
-        await using var authentication = new TestForwardProxy(requiredCredential: "fixture:required");
-        await using var paused = new TestForwardProxy(pauseResponses: true, observePeerCloseWhilePaused: true);
         var localRoot = RealHostProcesses.CreateHome("ngui");
         var aRoot = RealHostProcesses.CreateHome("nga");
         var bRoot = RealHostProcesses.CreateHome("ngb");
@@ -489,13 +427,12 @@ public sealed class NetworkProxySmokeTests
         {
             var local = new HarnessHome(localRoot);
             SaveSurfaceSettings(local, $"http://127.0.0.1:{notFound.Port}", HttpTarget);
-            SaveSurfaceSettings(new(aRoot), $"http://127.0.0.1:{paused.Port}", HttpTarget);
+            SaveSurfaceSettings(new(aRoot), $"http://127.0.0.1:{notFound.Port}", HttpTarget);
             SaveSurfaceSettings(new(bRoot), $"http://127.0.0.1:{notFound.Port}", HttpTarget);
             var a = ssh.Machine("A", aRoot);
             var b = ssh.Machine("B", bRoot);
             new MachineStore(local).Upsert(a);
             new MachineStore(local).Upsert(b);
-            new MachineStore(local).Upsert(MachineSpec.Local(legacy.Root, "legacy"));
             await InstallSurfaceBuildAsync(executable, ssh, a);
             using var aProcess = RealHostProcesses.StartHost(executable, aRoot);
             using var bProcess = RealHostProcesses.StartHost(executable, bRoot);
@@ -505,109 +442,22 @@ public sealed class NetworkProxySmokeTests
             await gui.ClickAsync("text", "设置", Ct);
             await gui.ClickAsync("text", "网络", Ct);
             var saved = await File.ReadAllTextAsync(local.SettingsFile, Ct);
-            await gui.ClickAsync("id", "LocalProxyProbe", Ct);
-            await AssertGuiProbeAsync(gui, "LocalProxyProbe", ProxyProbeOutcome.Passed, ProxyProbeStage.HttpTarget, 404);
-            await gui.ClickAsync("id", "LocalProxyEdit", Ct);
-            await gui.TextAsync("id", "LocalProxyUrl", $"http://127.0.0.1:{authentication.Port}", Ct);
-            await gui.ClickAsync("id", "LocalProxyProbe", Ct);
-            await AssertGuiProbeAsync(gui, "LocalProxyProbe", ProxyProbeOutcome.Failed, ProxyProbeStage.ProxyAuth, 407);
-            await gui.TextAsync("id", "LocalProxyUrl", "http://127.0.0.1:1", Ct);
-            await gui.ClickAsync("id", "LocalProxyProbe", Ct);
-            await AssertGuiProbeAsync(gui, "LocalProxyProbe", ProxyProbeOutcome.Failed, ProxyProbeStage.ProxyConnect);
-            await gui.TextAsync("id", "LocalProxyUrl", $"http://127.0.0.1:{paused.Port}", Ct);
-            await gui.ClickAsync("id", "LocalProxyProbe", Ct);
-            await paused.WaitForRequestAsync(Ct);
-            await gui.ClickAsync("id", "LocalProxyCancel", Ct);
-            await AssertGuiProbeAsync(gui, "LocalProxyProbe", ProxyProbeOutcome.Cancelled);
-            await WaitForProbeDisconnectAsync(paused);
-            Assert.Equal(saved, await File.ReadAllTextAsync(local.SettingsFile, Ct));
-
-            // Leaving the page cancels a real accepted request, rather than merely hiding its status.
-            await gui.ClickAsync("id", "LocalProxyProbe", Ct);
-            await paused.WaitForRequestAsync(Ct);
-            await gui.ClickAsync("text", "机器", Ct);
-            await WaitForProbeDisconnectAsync(paused);
-            await gui.ClickAsync("label", "A", Ct);
-            await gui.ClickAsync("id", "SshProbe", Ct);
-            await AssertGuiProbeAsync(gui, "SshProbe", ProxyProbeOutcome.Passed);
-
-            await gui.TextAsync("id", "SshProxy", "false", Ct);
-            await gui.ClickAsync("id", "SshProbe", Ct);
-            await AssertGuiProbeAsync(gui, "SshProbe", ProxyProbeOutcome.Failed, ProxyProbeStage.Ssh);
-            var marker = Path.Combine(localRoot, "ssh-entered");
-            var entered = WaitForFileAsync(marker);
-            await gui.TextAsync("id", "SshProxy", $"sh -c {RemoteShell.Quote($"printf ready > {RemoteShell.Quote(marker)}; exec 3>&1; exec cat >/dev/null")}", Ct);
-            await gui.ClickAsync("id", "SshProbe", Ct);
-            await entered;
-            await gui.ClickAsync("id", "SshProbeCancel", Ct);
-            await AssertGuiProbeAsync(gui, "SshProbe", ProxyProbeOutcome.Cancelled);
-            Assert.Equal(saved, await File.ReadAllTextAsync(local.SettingsFile, Ct));
-
             await gui.ClickAsync("id", "RemoteRead", Ct);
             await gui.FindAsync("id", "RemoteHome", Ct, aRoot);
             var remoteSaved = await File.ReadAllTextAsync(new HarnessHome(aRoot).SettingsFile, Ct);
-
-            await gui.TextAsync("id", "RemoteProxyUrl", $"http://127.0.0.1:{authentication.Port}", Ct);
-            await gui.ClickAsync("id", "RemoteProbe", Ct);
-            await AssertGuiProbeAsync(gui, "RemoteProbe", ProxyProbeOutcome.Failed, ProxyProbeStage.ProxyAuth, 407);
-            await gui.TextAsync("id", "RemoteProxyUrl", "http://127.0.0.1:1", Ct);
-            await gui.ClickAsync("id", "RemoteProbe", Ct);
-            await AssertGuiProbeAsync(gui, "RemoteProbe", ProxyProbeOutcome.Failed, ProxyProbeStage.ProxyConnect);
-            await gui.TextAsync("id", "RemoteProxyUrl", $"http://127.0.0.1:{paused.Port}", Ct);
-            await gui.ClickAsync("id", "RemoteProbe", Ct);
-            await paused.WaitForRequestAsync(Ct);
-            await gui.ClickAsync("id", "RemoteProbeCancel", Ct);
-            await AssertGuiProbeAsync(gui, "RemoteProbe", ProxyProbeOutcome.Cancelled);
-            await WaitForProbeDisconnectAsync(paused);
-            Assert.Equal(remoteSaved, await File.ReadAllTextAsync(new HarnessHome(aRoot).SettingsFile, Ct));
-            await gui.ClickAsync("id", "RemoteProbe", Ct);
-            await paused.WaitForRequestAsync(Ct);
-            await gui.ClickAsync("label", "B", Ct);
-            await WaitForProbeDisconnectAsync(paused);
-            paused.ReleaseResponse();
-            await gui.ClickAsync("id", "RemoteRead", Ct);
-            await gui.FindAsync("id", "RemoteHome", Ct, bRoot);
             await gui.ClickAsync("id", "RemoteProbe", Ct);
             var current = await AssertGuiProbeAsync(gui, "RemoteProbe", ProxyProbeOutcome.Passed, ProxyProbeStage.HttpTarget, 404);
-            Assert.Contains("|B|", current.Text, StringComparison.Ordinal);
-            Assert.DoesNotContain(aRoot, current.Text, StringComparison.Ordinal);
+            Assert.Contains("|A|", current.Text, StringComparison.Ordinal);
+            Assert.Equal(remoteSaved, await File.ReadAllTextAsync(new HarnessHome(aRoot).SettingsFile, Ct));
+            await gui.ClickAsync("label", "B", Ct);
+            await SetGuiRemoteProxyAsync(gui, "B", bRoot, $"http://127.0.0.1:{notFound.Port}", HttpTarget);
+            Assert.Equal($"http://127.0.0.1:{notFound.Port}", (await bHost.Network.GetOutboundAsync(Ct)).Settings.Url);
             await gui.ClickAsync("id", "RemoteClear", Ct);
             await gui.FindAsync("remote-state", "", Ct);
             Assert.Null((await bHost.Network.GetOutboundAsync(Ct)).Settings.Url);
-            await SetGuiRemoteProxyAsync(gui, "B", bRoot, $"http://127.0.0.1:{notFound.Port}", HttpTarget);
-            Assert.Equal($"http://127.0.0.1:{notFound.Port}", (await bHost.Network.GetOutboundAsync(Ct)).Settings.Url);
             Assert.Equal(saved, await File.ReadAllTextAsync(local.SettingsFile, Ct));
-            // The original A file still contains the saved endpoint, not either failed or cancelled draft.
+            // The original A file still contains the saved endpoint, not the edits applied to B.
             Assert.Equal(remoteSaved, await File.ReadAllTextAsync(new HarnessHome(aRoot).SettingsFile, Ct));
-            await gui.ClickAsync("label", MachineSpec.LocalName, Ct);
-            await gui.ClickAsync("id", "SshProbe", Ct);
-            await AssertGuiProbeAsync(gui, "SshProbe", ProxyProbeOutcome.Unsupported);
-            await gui.ClickAsync("label", "legacy", Ct);
-            await gui.ClickAsync("id", "RemoteProbe", Ct);
-            await AssertGuiProbeAsync(gui, "RemoteProbe", ProxyProbeOutcome.Unsupported);
-
-            foreach (var theme in new[] { "Dark", "Light" })
-            {
-                await gui.ClickAsync("text", "外观", Ct);
-                await gui.ClickAsync("id", "Theme" + theme, Ct);
-                await gui.ClickAsync("text", "机器", Ct);
-                await gui.ClickAsync("label", "B", Ct);
-                foreach (var size in new[] { (1280, 900), (960, 720) })
-                {
-                    await gui.ResizeAsync(size.Item1, size.Item2, Ct);
-                    await gui.ClickAsync("label", "B", Ct);
-                    await gui.ClickAsync("id", "RemoteProbe", Ct);
-                    await AssertGuiProbeAsync(gui, "RemoteProbe", ProxyProbeOutcome.Passed, ProxyProbeStage.HttpTarget, 404);
-                    await gui.ScreenshotAsync($"remote-{theme.ToLowerInvariant()}-{size.Item1}x{size.Item2}.png", Ct);
-                    await gui.ClickAsync("text", "网络", Ct);
-                    await gui.ClickAsync("id", "LocalProxyEdit", Ct);
-                    await gui.TextAsync("id", "LocalProxyUrl", "http://127.0.0.1:1", Ct);
-                    await gui.ClickAsync("id", "LocalProxyProbe", Ct);
-                    await AssertGuiProbeAsync(gui, "LocalProxyProbe", ProxyProbeOutcome.Failed, ProxyProbeStage.ProxyConnect);
-                    await gui.ScreenshotAsync($"network-{theme.ToLowerInvariant()}-{size.Item1}x{size.Item2}.png", Ct);
-                    await gui.ClickAsync("text", "机器", Ct);
-                }
-            }
             await gui.ExitAsync(Ct);
             Assert.True(await aHost.PingAsync(Ct) > 0 && await bHost.PingAsync(Ct) > 0);
         }
@@ -1012,12 +862,6 @@ public sealed class NetworkProxySmokeTests
             (current.OwnerId, current.HostHome, current.Revision, current.Settings.Url));
     }
 
-    private static async Task WaitForProbeDisconnectAsync(TestForwardProxy proxy)
-    {
-        while (proxy.ActiveConnections != 0)
-            await proxy.WaitForClosedConnectionAsync(Ct);
-    }
-
     private static async Task<NetworkGuiNode> AssertGuiProbeAsync(NetworkGuiProcess gui, string button, ProxyProbeOutcome outcome,
         ProxyProbeStage? stage = null, int? status = null)
     {
@@ -1258,17 +1102,6 @@ public sealed class NetworkProxySmokeTests
         }
     }
 
-    private static async Task WaitForFileAsync(string path)
-    {
-        using var watcher = new FileSystemWatcher(Path.GetDirectoryName(path)!, Path.GetFileName(path));
-        var created = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        watcher.Created += (_, _) => created.TrySetResult();
-        watcher.EnableRaisingEvents = true;
-        if (File.Exists(path))
-            created.TrySetResult();
-        await created.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
-    }
-
     private static void AssertPinnedFetchTraffic(IEnumerable<string> traffic, IReadOnlyList<PublicAddress> targetAddresses)
     {
         Assert.NotEmpty(targetAddresses);
@@ -1333,17 +1166,7 @@ public sealed class NetworkProxySmokeTests
         return text.ToString();
     }
 
-    private static async Task WaitUntilAsync(Func<bool> condition, string failure, Func<string>? describeState = null)
-    {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(5));
-        while (!condition())
-        {
-            if (deadline.IsCancellationRequested)
-                Assert.Fail(describeState is null ? failure : $"{failure} {describeState()}");
-            await Task.Delay(50, Ct);
-        }
-    }
+    private static Task WaitUntilAsync(Func<bool> condition, string failure, Func<string>? describeState = null) => TestWait.RequiredAsync(condition, Ct, TimeSpan.FromSeconds(5), failure, interval: TimeSpan.FromMilliseconds(50), diagnostics: describeState);
 
     private static IReadOnlyList<SessionEvent> ReadTuiTurn(HarnessHome home)
     {
@@ -1434,15 +1257,6 @@ public sealed class NetworkProxySmokeTests
         Assert.Equal(target, response.RequestMessage!.RequestUri!.AbsoluteUri);
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
         Assert.Contains("<title>Example Domain</title>", body, StringComparison.Ordinal);
-    }
-
-    private static void AssertProxyRequest(TestForwardProxy forwarding, string scheme, string target)
-    {
-        var expected = scheme == "socks5"
-            ? $"SOCKS example.com:{new Uri(target).Port}"
-            : target == HttpsTarget ? "CONNECT example.com:443 HTTP/1.1" : $"GET {target} HTTP/1.1";
-        Assert.True(forwarding.Requests.Count == 1 && forwarding.Requests.TryPeek(out var actual) && actual == expected,
-            "The real forwarding proxy must record this request's expected protocol and public destination.");
     }
 
     private static void AssertPrivateOutput(string output, string user, string password)

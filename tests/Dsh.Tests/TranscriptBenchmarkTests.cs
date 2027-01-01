@@ -14,7 +14,7 @@ namespace Dsh.Tests;
 [Trait("Category", "RenderBench")]
 public class TranscriptBenchmarkTests : IDisposable
 {
-    private readonly string _homeDir = Path.Combine(Path.GetTempPath(), $"dsh-transcript-bench-{Guid.NewGuid():N}");
+    private readonly string _homeDir = TempTree.CreateDirectory("dsh-transcript-bench");
 
     [Fact]
     public async Task Incremental_Wrap_Cache_Matches_Full_Rebuild()
@@ -42,8 +42,8 @@ public class TranscriptBenchmarkTests : IDisposable
         var full1 = DrawFrameAt(chat, width, height);
         Assert.Equal(full1, incremental1);
 
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.DrainUi();
         agent.Session.Append(new TurnStartPayload(2));
         agent.Session.Append(new AssistantChunkPayload(2, 1, new StreamChunk.TextDelta(0, "折叠后继续流式的一行。\n")));
@@ -144,8 +144,6 @@ public class TranscriptBenchmarkTests : IDisposable
         return builder.ToString();
     }
 
-    private static void Press(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, false));
 
     private static double Pctl(long[] values, double p)
     {

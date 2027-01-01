@@ -15,8 +15,7 @@ namespace Dsh.Tests;
  */
 public sealed class TuiLoginCommandTests : IDisposable
 {
-    private readonly string _homeDir = Path.Combine(
-        Path.GetTempPath(), $"dsh-tui-login-{Guid.NewGuid():N}");
+    private readonly string _homeDir = TempTree.CreateDirectory("dsh-tui-login");
 
     public TuiLoginCommandTests() => Directory.CreateDirectory(_homeDir);
 
@@ -70,9 +69,9 @@ public sealed class TuiLoginCommandTests : IDisposable
         using var chat = await CreateChat(account);
 
         chat.RunSlashCommand(chat.InputPane, "/login");
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("登录成功"));
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("登录成功"));
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("platform.deepseek.com/dsh/authorize", frame);
         Assert.Contains("127.0.0.1:51234", frame);
         Assert.Contains("登录成功", frame);
@@ -98,11 +97,11 @@ public sealed class TuiLoginCommandTests : IDisposable
         using var chat = await CreateChat(account);
 
         chat.RunSlashCommand(chat.InputPane, "/login");
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("已登录"));
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("已登录"));
 
         Assert.Equal(0, signIns);
-        Assert.Contains("已登录: 小明", DrawFrame(chat));
-        Assert.Contains("12.34", DrawFrame(chat));
+        Assert.Contains("已登录: 小明", TuiFrame.Text(chat, 100, 30));
+        Assert.Contains("12.34", TuiFrame.Text(chat, 100, 30));
     }
 
     /** 插件不在时命令表里没有 /login, 手动输入仍要给出原因, 不能静默当成普通消息。 */
@@ -112,9 +111,9 @@ public sealed class TuiLoginCommandTests : IDisposable
         using var chat = await CreateChat(account: null);
 
         chat.RunSlashCommand(chat.InputPane, "/login");
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("plugin is not loaded"));
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("plugin is not loaded"));
 
-        Assert.Contains("dsh-account", DrawFrame(chat));
+        Assert.Contains("dsh-account", TuiFrame.Text(chat, 100, 30));
     }
 
     private async Task<ChatWindow> CreateChat(IAccountService? account)
@@ -150,19 +149,4 @@ public sealed class TuiLoginCommandTests : IDisposable
         Assert.True(condition(), "condition not reached in time");
     }
 
-    private static string DrawFrame(ChatWindow chat)
-    {
-        var layout = LayoutEngine.Calculate(100, 30);
-        var grid = new CellGrid(100, 30);
-        chat.Draw(grid, layout);
-        var lines = new List<string>();
-        for (var y = 0; y < grid.Height; y++)
-        {
-            var chars = new char[grid.Width];
-            for (var x = 0; x < grid.Width; x++)
-                chars[x] = grid[x, y].Character;
-            lines.Add(new string(chars).Replace("\0", ""));
-        }
-        return string.Join('\n', lines);
-    }
 }

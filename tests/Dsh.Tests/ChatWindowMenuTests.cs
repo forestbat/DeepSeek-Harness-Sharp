@@ -27,9 +27,9 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "/");
+        TuiKeys.Type(chat, "/");
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("model", frame);
         Assert.Contains("mcp", frame);
         Assert.Contains("session", frame);
@@ -45,9 +45,9 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, typed);
+        TuiKeys.Type(chat, typed);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains(typed[1..], frame);
     }
 
@@ -71,8 +71,8 @@ public class ChatWindowMenuTests : IDisposable
     public async Task Slash_Menu_Shows_Command_Descriptions()
     {
         using var chat = await CreateChat();
-        Type(chat, "/");
-        var frame = DrawFrame(chat);
+        TuiKeys.Type(chat, "/");
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("exit", frame);
         Assert.Contains("退出 TUI", frame);
         Assert.Contains("detach", frame);
@@ -85,7 +85,7 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
         var layout = LayoutEngine.Calculate(100, 30);
-        Type(chat, "/");
+        TuiKeys.Type(chat, "/");
         var grid = DrawGrid(chat, 100, 30);
         var before = SelectedRow(grid, layout);
         Assert.True(before >= 0, "浮层应有选中项");
@@ -117,9 +117,9 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "/");
+        TuiKeys.Type(chat, "/");
 
-        var lines = DrawFrame(chat).Split('\n');
+        var lines = TuiFrame.Text(chat, 100, 30).Split('\n');
         var top = Array.FindIndex(lines, line => line.Contains('┌'));
         Assert.True(top >= 0, "命令浮层未绘制");
         Assert.Contains('┐', lines[top]);
@@ -139,14 +139,14 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success(cjk)),
         }));
 
-        Type(chat, "/cjk");
-        Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("项目记忆"));
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/cjk");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("项目记忆"));
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await Task.Delay(30, TestContext.Current.CancellationToken);
 
-        Type(chat, "/");
+        TuiKeys.Type(chat, "/");
         var grid = DrawGrid(chat, 100, 30);
 
         int top = -1, left = -1, right = -1, bottom = -1;
@@ -184,9 +184,9 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success(cjk)),
         }));
 
-        Type(chat, "/cjk");
-        Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("项目记忆"));
+        TuiKeys.Type(chat, "/cjk");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("项目记忆"));
 
         const int width = 200;
         const int height = 50;
@@ -214,9 +214,9 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success(cjk)),
         }));
 
-        Type(chat, "/cjk");
-        Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("项目记忆"));
+        TuiKeys.Type(chat, "/cjk");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("项目记忆"));
 
         const int width = 200;
         const int height = 25;
@@ -246,9 +246,9 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success(string.Concat(Enumerable.Repeat("项目记忆与快捷键测试", 10)))),
         }));
 
-        Type(chat, "/cjk");
-        Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("项目记忆"));
+        TuiKeys.Type(chat, "/cjk");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("项目记忆"));
 
         for (var width = 40; width <= 260; width++)
         {
@@ -276,16 +276,16 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success("第一行\n第二行\r\n第三行")),
         }));
 
-        Type(chat, "/multi");
-        Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("第一行"));
+        TuiKeys.Type(chat, "/multi");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("第一行"));
 
         var grid = DrawGrid(chat, 100, 30);
         for (var y = 0; y < grid.Height; y++)
             for (var x = 0; x < grid.Width; x++)
                 Assert.True(grid[x, y].Character is not ('\n' or '\r'), $"网格 ({x},{y}) 含控制字符");
 
-        var rows = DrawFrame(chat).Split('\n');
+        var rows = TuiFrame.Text(chat, 100, 30).Split('\n');
         Assert.Contains(rows, row => row.Contains("第一行"));
         Assert.Contains(rows, row => row.Contains("第二行"));
         Assert.Contains(rows, row => row.Contains("第三行"));
@@ -317,9 +317,9 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "/m");
+        TuiKeys.Type(chat, "/m");
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> mcp", frame);
         Assert.Contains("model", frame);
         Assert.DoesNotContain("> session", frame);
@@ -330,14 +330,14 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "/model");
-        Press(chat, ConsoleKey.Tab);
+        TuiKeys.Type(chat, "/model");
+        TuiKeys.Press(chat, ConsoleKey.Tab);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("deepseek-official/deepseek-v4-flash", frame);
 
-        Type(chat, "pro");
-        frame = DrawFrame(chat);
+        TuiKeys.Type(chat, "pro");
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> deepseek-official/deepseek-v4-pro", frame);
         Assert.DoesNotContain("> deepseek-official/deepseek-v4-flash", frame);
     }
@@ -347,11 +347,11 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "/model");
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Escape);
+        TuiKeys.Type(chat, "/model");
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Escape);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("Commands", frame);
         Assert.Contains("mcp", frame);
     }
@@ -362,11 +362,11 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "/xyz");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/xyz");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await SettleAsync(chat, () => SentUserTexts().Contains("/xyz"));
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.DoesNotContain("unknown command", frame);
         Assert.DoesNotContain("> /xyz", frame);
         Assert.Contains(SentUserTexts(), text => text == "/xyz");
@@ -378,24 +378,24 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "/gpu");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/gpu");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
         var labels = GpuCatalog.SelectionLabels();
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains(labels[0], frame);
         // 不是直接执行: 停在参数选单, 没有打印 usage/note。
         Assert.DoesNotContain("usage: /gpu <number|name>", frame);
 
         // 选中高亮项(auto) > 只回填命令, 不执行。
-        Press(chat, ConsoleKey.Enter);
-        frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains($"> /gpu {labels[0]}", frame);
 
         // 再回车才执行并写入。
-        Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("gpu: selected"));
-        Assert.Contains("gpu: selected auto (system default)", DrawFrame(chat));
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("gpu: selected"));
+        Assert.Contains("gpu: selected auto (system default)", TuiFrame.Text(chat, 100, 30));
         Assert.Equal(GpuCatalog.AutoAdapter, GpuCatalog.LoadSelectedAdapter(HarnessHome.Resolve(_homeDir)));
 
         // 有卡环境: 选第二项(第一张卡)并验证落盘。
@@ -403,14 +403,14 @@ public class ChatWindowMenuTests : IDisposable
         if (adapters.Count == 0 || labels.Count < 2)
             return;
 
-        Type(chat, "/gpu");
-        Press(chat, ConsoleKey.Enter);
-        Press(chat, ConsoleKey.DownArrow);
-        Press(chat, ConsoleKey.Enter);
-        Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("gpu: selected"));
+        TuiKeys.Type(chat, "/gpu");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.DownArrow);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("gpu: selected"));
         var stored = GpuCatalog.SelectionIdOf(adapters[0]);
-        Assert.Contains($"gpu: selected {stored}", DrawFrame(chat));
+        Assert.Contains($"gpu: selected {stored}", TuiFrame.Text(chat, 100, 30));
         Assert.Equal(stored, GpuCatalog.LoadSelectedAdapter(HarnessHome.Resolve(_homeDir)));
     }
 
@@ -419,12 +419,12 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "/gpu 999");
-        Press(chat, ConsoleKey.Enter);
-        Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("gpu: invalid selection '999'"));
+        TuiKeys.Type(chat, "/gpu 999");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("gpu: invalid selection '999'"));
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("gpu: invalid selection '999'", frame);
         Assert.Equal(GpuCatalog.AutoAdapter, GpuCatalog.LoadSelectedAdapter(HarnessHome.Resolve(_homeDir)));
     }
@@ -434,12 +434,12 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        PressCtrl(chat, ConsoleKey.C);
-        var frame = DrawFrame(chat);
+        TuiKeys.PressCtrl(chat, ConsoleKey.C);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("再按一次 Ctrl+C 退出", frame);
         Assert.False(chat.ExitRequested);
 
-        PressCtrl(chat, ConsoleKey.C);
+        TuiKeys.PressCtrl(chat, ConsoleKey.C);
         Assert.True(chat.ExitRequested);
     }
 
@@ -448,10 +448,10 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.S);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.S);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("Session id or title", frame);
     }
 
@@ -461,29 +461,29 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat((ctx, commands) =>
         {
-            _ = new LlmRuntime(ctx).RegisterAdapter(["deepseek-official"], new EffortAdapter());
+            _ = new LlmRuntime(ctx).RegisterAdapter(["deepseek-official"], EffortAdapter());
             _ = ReasoningCommand.Register(ctx);
         });
 
-        Type(chat, "/reasoning");
-        Press(chat, ConsoleKey.Tab);
+        TuiKeys.Type(chat, "/reasoning");
+        TuiKeys.Press(chat, ConsoleKey.Tab);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("Reasoning effort", frame);
         Assert.Contains("low", frame);
         Assert.Contains("high", frame);
 
-        Press(chat, ConsoleKey.DownArrow);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.DownArrow);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        frame = DrawFrame(chat);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> /reasoning high", frame);
         Assert.DoesNotContain("reasoning effort set to high", frame);
 
-        Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("reasoning effort set to high"));
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("reasoning effort set to high"));
 
-        frame = DrawFrame(chat);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("reasoning effort set to high", frame);
     }
 
@@ -492,18 +492,18 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat((ctx, commands) =>
         {
-            _ = new LlmRuntime(ctx).RegisterAdapter(["deepseek-official"], new EffortAdapter());
+            _ = new LlmRuntime(ctx).RegisterAdapter(["deepseek-official"], EffortAdapter());
             _ = ModelCommand.Register(ctx, HarnessHome.Resolve(_homeDir));
         }, model: "m-a", stubModelCommand: false);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("model: deepseek-official/m-a", frame);
 
-        Type(chat, "/model deepseek-official/m-b");
-        Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("model: deepseek-official/m-b"));
+        TuiKeys.Type(chat, "/model deepseek-official/m-b");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("model: deepseek-official/m-b"));
 
-        frame = DrawFrame(chat);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("model: deepseek-official/m-b", frame);
         Assert.Contains("deepseek-official - m-b", frame);
         Assert.DoesNotContain("m-a", frame);
@@ -520,18 +520,18 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success(rows)),
         }));
 
-        Type(chat, "/dump");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/dump");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await SettleAsync(chat, () => chat.InputPane.Result.IsActive);
 
         // 命令结果进浮层(Info), 转录里不出现: 两者混在一起用户分不清哪句是自己说的。
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("row-1", frame);
         Assert.True(chat.InputPane.Result.IsActive);
 
-        Press(chat, ConsoleKey.Escape);
+        TuiKeys.Press(chat, ConsoleKey.Escape);
 
-        frame = DrawFrame(chat);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.DoesNotContain("row-1", frame);
         Assert.False(chat.InputPane.Result.IsActive);
     }
@@ -543,10 +543,10 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "/model");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/model");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("Provider/model", frame);
         Assert.False(chat.ExitRequested);
     }
@@ -557,11 +557,11 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "/");
-        Press(chat, ConsoleKey.DownArrow);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/");
+        TuiKeys.Press(chat, ConsoleKey.DownArrow);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> /model", frame);
         Assert.Contains("Provider/model", frame);
     }
@@ -572,10 +572,10 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "/m");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/m");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> /mcp", frame);
         Assert.DoesNotContain("mcp command ran", frame);
     }
@@ -586,23 +586,23 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "/model");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/model");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("Provider/model", frame);
 
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        frame = DrawFrame(chat);
+        frame = TuiFrame.Text(chat, 100, 30);
         // 候选 = 声明 ∪ models.dev 目录, 排序后首个 id 随目录变化, 这里只校验"回填成完整命令"这件事。
         Assert.Matches(@"> /model deepseek-official/\S+", frame);
         Assert.DoesNotContain("Provider/model", frame);
 
-        Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => !DrawFrame(chat).Contains("> /model"));
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => !TuiFrame.Text(chat, 100, 30).Contains("> /model"));
 
-        frame = DrawFrame(chat);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.DoesNotContain("> /model", frame);
     }
 
@@ -622,39 +622,39 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success()),
         }));
 
-        Type(chat, "/provdemo");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/provdemo");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("Provider name", frame);
         Assert.Contains("Base URL", frame);
         Assert.Contains("(必填)", frame);
         Assert.Contains("> name", frame);
         Assert.DoesNotContain("(空)", frame);
 
-        Type(chat, "kilo");
-        frame = DrawFrame(chat);
+        TuiKeys.Type(chat, "kilo");
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("= kilo", frame);
 
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
         // 回车采纳 name 后落到下一条必填参数, 面板继续留在参数阶段。
-        frame = DrawFrame(chat);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> --base-url", frame);
         Assert.Contains("(必填)", frame);
 
-        Type(chat, "https://example.com");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "https://example.com");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
         // 必填参数全部填完 > 回填完整命令但先不发送(浮层已关)。
-        frame = DrawFrame(chat);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> /provdemo kilo --base-url https://example.com", frame);
         Assert.DoesNotContain("(必填)", frame);
 
-        Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => !DrawFrame(chat).Contains("> /provdemo"));
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => !TuiFrame.Text(chat, 100, 30).Contains("> /provdemo"));
 
-        frame = DrawFrame(chat);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.DoesNotContain("> /provdemo", frame);
     }
 
@@ -669,32 +669,32 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success()),
         }));
 
-        Type(chat, "/provider");
-        Press(chat, ConsoleKey.Enter);
-        Type(chat, "add");
-        Press(chat, ConsoleKey.Enter);
-        Type(chat, "acme");
-        Press(chat, ConsoleKey.Tab);
+        TuiKeys.Type(chat, "/provider");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "add");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "acme");
+        TuiKeys.Press(chat, ConsoleKey.Tab);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> --base-url", frame);
         Assert.Contains("Tab 下一个参数", frame);
 
-        Press(chat, ConsoleKey.Tab);
-        frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> --api-key", frame);
 
         // api-key 留空也能继续走(采纳失败不阻塞), 且可选参数同样在循环里。
-        Press(chat, ConsoleKey.Tab);
-        frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> --type", frame);
 
-        Press(chat, ConsoleKey.Tab);
-        frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> --model-ids", frame);
 
-        Press(chat, ConsoleKey.Tab);
-        frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> name", frame);
         Assert.Contains("= acme", frame);
     }
@@ -705,9 +705,9 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "/zzz");
+        TuiKeys.Type(chat, "/zzz");
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.DoesNotContain("无匹配", frame);
         Assert.DoesNotContain("(空)", frame);
     }
@@ -719,26 +719,26 @@ public class ChatWindowMenuTests : IDisposable
         SeedModels(400);
         using var chat = await CreateChat();
 
-        Type(chat, "/model");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/model");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("1/400", frame);
 
-        Type(chat, "0033");
-        frame = DrawFrame(chat);
+        TuiKeys.Type(chat, "0033");
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("1/1", frame);
         Assert.Contains("deepseek-official/model-0033", frame);
 
-        Press(chat, ConsoleKey.Backspace);
-        Press(chat, ConsoleKey.Backspace);
-        Press(chat, ConsoleKey.Backspace);
-        Press(chat, ConsoleKey.Backspace);
-        frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.Backspace);
+        TuiKeys.Press(chat, ConsoleKey.Backspace);
+        TuiKeys.Press(chat, ConsoleKey.Backspace);
+        TuiKeys.Press(chat, ConsoleKey.Backspace);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("1/400", frame);
 
-        Press(chat, ConsoleKey.PageDown);
-        frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.PageDown);
+        frame = TuiFrame.Text(chat, 100, 30);
         var position = Regex.Match(frame, @"(\d+)/400");
         Assert.True(position.Success, "PgDn 后标题应带位置计数");
         Assert.True(int.Parse(position.Groups[1].Value) > 10,
@@ -752,15 +752,15 @@ public class ChatWindowMenuTests : IDisposable
         SeedModels(400);
         using var chat = await CreateChat();
 
-        Type(chat, "/model");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/model");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        Press(chat, ConsoleKey.End);
-        var frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.End);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("400/400", frame);
 
-        Press(chat, ConsoleKey.Home);
-        frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.Home);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("1/400", frame);
     }
 
@@ -778,8 +778,8 @@ public class ChatWindowMenuTests : IDisposable
                 FollowupPrompt: invocation.RawInput.Trim())),
         }));
 
-        Type(chat, "/cmddemo 帮我重构");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/cmddemo 帮我重构");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await SettleAsync(chat, () => SentUserTexts().Contains("帮我重构"));
 
         Assert.Contains("帮我重构", SentUserTexts());
@@ -799,12 +799,12 @@ public class ChatWindowMenuTests : IDisposable
                 invocation.RawInput.Trim())),
         }));
 
-        Type(chat, "/faildemo 继续做");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/faildemo 继续做");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await SettleAsync(chat, () => SentUserTexts().Contains("继续做"));
 
         Assert.Contains("继续做", SentUserTexts());
-        Assert.Contains("faildemo failed", DrawFrame(chat));
+        Assert.Contains("faildemo failed", TuiFrame.Text(chat, 100, 30));
     }
 
     /** Ctrl+P: 已输入提示词后唤出"能跟提示词"的命令选单, 选中后命令落到首 token、原文本成为提示词。 */
@@ -830,19 +830,19 @@ public class ChatWindowMenuTests : IDisposable
             });
         });
 
-        Type(chat, "帮我重构");
-        PressCtrl(chat, ConsoleKey.P);
+        TuiKeys.Type(chat, "帮我重构");
+        TuiKeys.PressCtrl(chat, ConsoleKey.P);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("promptdemo", frame);
         Assert.DoesNotContain("argdemo", frame);
 
-        Press(chat, ConsoleKey.Enter);
-        frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("Pick one", frame);
 
-        Press(chat, ConsoleKey.Enter);
-        frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> /promptdemo alpha 帮我重构", frame);
         Assert.DoesNotContain("Pick one", frame);
     }
@@ -859,11 +859,11 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success()),
         }));
 
-        Type(chat, "帮我重构");
-        PressCtrl(chat, ConsoleKey.P);
-        Press(chat, ConsoleKey.Escape);
+        TuiKeys.Type(chat, "帮我重构");
+        TuiKeys.PressCtrl(chat, ConsoleKey.P);
+        TuiKeys.Press(chat, ConsoleKey.Escape);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> 帮我重构", frame);
     }
 
@@ -881,18 +881,18 @@ public class ChatWindowMenuTests : IDisposable
 
         chat.InputPane.Renderer.AppendRaw(string.Join('\n', Enumerable.Range(1, 40).Select(index => $"row-{index:D2}")) + "\n");
         chat.InputPane.Renderer.BumpVersion();
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("row-40"));
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("row-40"));
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("row-40", frame);
         Assert.DoesNotContain("row-01", frame);
 
-        Press(chat, ConsoleKey.Home);
-        frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.Home);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("row-01", frame);
 
-        Press(chat, ConsoleKey.End);
-        frame = DrawFrame(chat);
+        TuiKeys.Press(chat, ConsoleKey.End);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("row-40", frame);
     }
 
@@ -911,10 +911,10 @@ public class ChatWindowMenuTests : IDisposable
 
         chat.InputPane.Renderer.AppendRaw(string.Join('\n', Enumerable.Range(1, RowCount).Select(index => $"row-{index:D2}")) + "\n");
         chat.InputPane.Renderer.BumpVersion();
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("row-40"));
+        await SettleAsync(chat, () => TuiFrame.Text(chat, 100, 30).Contains("row-40"));
 
         var layout = LayoutEngine.Calculate(100, 30);
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("row-40", frame);
 
         // Acceleration depends on wall-clock gaps between notches: under CI load 12 notches stayed at 1x and stopped short of row-01.
@@ -922,7 +922,7 @@ public class ChatWindowMenuTests : IDisposable
         for (var notch = 0; notch < RowCount; notch++)
             chat.HandleMouseWheel(1f, 20, 10, layout);
 
-        frame = DrawFrame(chat);
+        frame = TuiFrame.Text(chat, 100, 30);
         Assert.DoesNotContain("row-40", frame);
         Assert.Contains("row-01", frame);
     }
@@ -942,12 +942,12 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success()),
         }));
 
-        Type(chat, "/provider");
-        Press(chat, ConsoleKey.Enter);
-        Type(chat, "add");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/provider");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "add");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("Provider name", frame);
         Assert.Contains("zhipuai-coding-plan", frame);
         Assert.DoesNotContain("azure-openai", frame);
@@ -968,14 +968,14 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success()),
         }));
 
-        Type(chat, "/provider");
-        Press(chat, ConsoleKey.Enter);
-        Type(chat, "add");
-        Press(chat, ConsoleKey.Enter);
-        Type(chat, "zhipu");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/provider");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "add");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "zhipu");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         // name/base-url/type/model-ids 都已由目录预置满足 > 直接落在唯一还需输入的必填 api-key。
         Assert.Contains("> --api-key", frame);
         Assert.Contains("+ --base-url", frame);
@@ -1003,14 +1003,14 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success()),
         }));
 
-        Type(chat, "/provider");
-        Press(chat, ConsoleKey.Enter);
-        Type(chat, "add");
-        Press(chat, ConsoleKey.Enter);
-        Type(chat, "custom(anthropic-messages)");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "/provider");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "add");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "custom(anthropic-messages)");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat, 100, 30);
         Assert.Contains("> name", frame);
         Assert.Contains("+ --type", frame);
         Assert.Contains("= anthropic", frame);
@@ -1055,38 +1055,28 @@ public class ChatWindowMenuTests : IDisposable
             + "    options:\n      baseUrl: http://127.0.0.1:1/v1\n    models:\n" + models + "\n");
     }
 
-    private sealed class EffortAdapter : LlmAdapter
-    {
-        public override LlmProviderInfo ProviderInfo { get; } = new("deepseek-official", "deepseek-official");
-
-        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
-
-        public override IAsyncEnumerable<StreamChunk> Stream(GenerateOptions options, CancellationToken cancellationToken)
-            => throw new NotSupportedException();
-
-        public override LlmResolvedModelInfo ResolveModel(string model)
-            => new("deepseek-official", model, model,
-                Reasoning: new LlmModelReasoningInfo(
-                [
-                    new LlmReasoningEffortInfo(ReasoningEffortId.Create("low"), "Low"),
-                    new LlmReasoningEffortInfo(ReasoningEffortId.Create("high"), "High"),
-                ]));
-    }
-
     /**
      * 候选必须按时间倒序(最新在前): 浮层默认选中第 0 条, 顺序反了就是从最早一条开始列。
      * IDE 历史默认关闭, 而"IDE 关闭"那条提前返回曾经漏掉排序 —— 这里就走没有 IDE 项的默认配置。
      */
+    /** 提供 low/high 两档推理的模型: 推理档位菜单只需要 ResolveModel, 不真的发请求。 */
+    private static ScriptedLlmAdapter EffortAdapter() => new("deepseek-official",
+        reasoning: new LlmModelReasoningInfo(
+        [
+            new LlmReasoningEffortInfo(ReasoningEffortId.Create("low"), "Low"),
+            new LlmReasoningEffortInfo(ReasoningEffortId.Create("high"), "High"),
+        ]));
+
     [Fact]
     public async Task TimestampCandidates_AreNewestFirst_WithoutIdeHistory()
     {
         using var chat = await CreateChat();
 
-        Type(chat, "第一条");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "第一条");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await SettleAsync(chat, () => chat.InputPane.TimelineEntries.Count >= 1);
-        Type(chat, "第二条");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "第二条");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await SettleAsync(chat, () => chat.InputPane.TimelineEntries.Count >= 2);
 
         var entries = chat.InputPane.TimelineEntries;
@@ -1139,8 +1129,8 @@ public class ChatWindowMenuTests : IDisposable
     {
         using var chat = await CreateChat();
 
-        Type(chat, "hello jump target");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "hello jump target");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await SettleAsync(chat, () => chat.TimestampCandidates(chat.InputPane).Count > 0);
 
         var entry = Assert.Single(chat.TimestampCandidates(chat.InputPane));
@@ -1188,11 +1178,11 @@ public class ChatWindowMenuTests : IDisposable
             configure: (ctx, _) => ctx.Provide(ISessionPersistence.ServiceName, persistence),
             persistenceFor: _ => persistence);
 
-        Type(chat, "kept message");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "kept message");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await SettleAsync(chat, () => chat.TimestampCandidates(chat.InputPane).Count > 0);
-        Type(chat, "message to repost");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "message to repost");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await SettleAsync(chat, () => chat.TimestampCandidates(chat.InputPane).Count > 1);
         // 候选按时间倒序(最新在前): 最后发的那条是首项, 不是末项。
         var sourceSeq = long.Parse(chat.TimestampCandidates(chat.InputPane)[0].Value.TrimStart('#'), CultureInfo.InvariantCulture);
@@ -1300,16 +1290,16 @@ public class ChatWindowMenuTests : IDisposable
 
         using (var chat = await CreateChat(cwd: workspace, configure: (ctx, _) => RegisterIdeHistory(ctx, timeline: false)))
         {
-            Type(chat, "message for timeline");
-            Press(chat, ConsoleKey.Enter);
+            TuiKeys.Type(chat, "message for timeline");
+            TuiKeys.Press(chat, ConsoleKey.Enter);
             await SettleAsync(chat, () => chat.TimestampCandidates(chat.InputPane).Count > 0);
             Assert.DoesNotContain(chat.TimestampCandidates(chat.InputPane), entry => entry.Value.StartsWith("ide-group|", StringComparison.Ordinal));
         }
 
         using (var chat = await CreateChat(cwd: workspace, configure: (ctx, _) => RegisterIdeHistory(ctx, timeline: true)))
         {
-            Type(chat, "message for timeline");
-            Press(chat, ConsoleKey.Enter);
+            TuiKeys.Type(chat, "message for timeline");
+            TuiKeys.Press(chat, ConsoleKey.Enter);
             await SettleAsync(chat, () => chat.TimestampCandidates(chat.InputPane).Count > 0);
             var ide = Assert.Single(chat.TimestampCandidates(chat.InputPane), entry => entry.Value.StartsWith("ide-group|", StringComparison.Ordinal));
             Assert.Contains("app.cs", ide.Label, StringComparison.Ordinal);
@@ -1365,8 +1355,8 @@ public class ChatWindowMenuTests : IDisposable
                 IdeHistoryRegistry.CreateDefault(Path.Combine(_homeDir, "editor-data"), Path.Combine(_homeDir, "no-jb")),
                 IdeHistoryOptions.From(null) with { Timeline = true });
         });
-        Type(chat, "message before the history revision");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "message before the history revision");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         await SettleAsync(chat, () => chat.TimestampCandidates(chat.InputPane).Any(candidate => candidate.Value.StartsWith("#", StringComparison.Ordinal)));
         var token = Assert.Single(chat.TimestampCandidates(chat.InputPane), candidate => candidate.Value.StartsWith("ide-group|", StringComparison.Ordinal)).Value;
 
@@ -1407,8 +1397,8 @@ public class ChatWindowMenuTests : IDisposable
             (ctx, commands) => _ = ModelCommand.Register(ctx, HarnessHome.Resolve(_homeDir)),
             stubModelCommand: false);
 
-        Type(chat, "/model");
-        Press(chat, ConsoleKey.Tab);
+        TuiKeys.Type(chat, "/model");
+        TuiKeys.Press(chat, ConsoleKey.Tab);
 
         var menu = chat.InputPane.CommandMenu;
         Assert.NotNull(menu);
@@ -1456,40 +1446,11 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success()),
         });
 
-    private static void Type(ChatWindow chat, string text)
-    {
-        foreach (var character in text)
-            chat.HandleKey(new ConsoleKeyInfo(character, ConsoleKey.NoName, false, false, false));
-    }
 
-    private static void Press(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, false));
 
-    private static void PressCtrl(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, true));
 
-    private static string DrawFrame(ChatWindow chat)
-    {
-        var grid = DrawGrid(chat, 100, 30);
-        var lines = new List<string>();
-        for (var y = 0; y < grid.Height; y++)
-        {
-            var chars = new char[grid.Width];
-            for (var x = 0; x < grid.Width; x++)
-                chars[x] = grid[x, y].Character;
-            lines.Add(new string(chars).Replace("\0", ""));
-        }
 
-        return string.Join('\n', lines);
-    }
-
-    private static CellGrid DrawGrid(ChatWindow chat, int width, int height)
-    {
-        var layout = LayoutEngine.Calculate(width, height);
-        var grid = new CellGrid(width, height);
-        chat.Draw(grid, layout);
-        return grid;
-    }
+    private static CellGrid DrawGrid(ChatWindow chat, int width, int height) => TuiFrame.Grid(chat, LayoutEngine.Calculate(width, height), width, height);
 
     private static string RowText(CellGrid grid, int y, int startX, int width)
     {

@@ -120,7 +120,7 @@ public sealed class OutboundProxyTests
     [Fact]
     public async Task Probe_ReportsUnreachableProxyLayer_WithoutPassword()
     {
-        var port = FreePort();
+        var port = TestPort.FreeLoopback();
         List<string> stages = [];
 
         var result = await OutboundProxyProbe.RunAsync(
@@ -703,13 +703,6 @@ public sealed class OutboundProxyTests
     }
 
     private static string Text(ToolExecutionResult result) => string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text));
-
-    private static int FreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
 
     /** 组合真实 harness(默认插件全开), settings.yaml 里只放 network.outbound_proxy 与一行需保留的注释。 */
     private sealed class TestHarness(HarnessApp app, string directory) : IDisposable

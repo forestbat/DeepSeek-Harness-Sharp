@@ -83,7 +83,7 @@ public sealed class DeepSeekToolUpdatesTests
 
     private static DeepSeekAdapter CreateDeepSeekAdapter(List<string?> sentBetas, List<string>? sentBodies = null)
     {
-        var handler = new CaptureHandler(async (request, ct) =>
+        var handler = new DelegateHttpHandler(async (request, ct) =>
         {
             sentBetas.Add(request.Headers.TryGetValues("anthropic-beta", out var values) ? string.Join(',', values) : null);
             if (sentBodies is not null)
@@ -792,11 +792,6 @@ public sealed class DeepSeekToolUpdatesTests
             yield return new StreamChunk.BlockEnd(0, new TextBlock("ok"));
             yield return new StreamChunk.Finish(new FinishReason.Stop());
         }
-    }
-
-    private sealed class CaptureHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => respond(request, cancellationToken);
     }
 
     private static HttpResponseMessage OkSseResponse() => new(HttpStatusCode.OK)
