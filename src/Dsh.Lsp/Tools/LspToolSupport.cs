@@ -1,7 +1,9 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Lsp.Client;
+using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
+using Dsh.Lsp.Workspace;
 
 namespace Dsh.Lsp.Tools;
 
@@ -13,6 +15,7 @@ public static class LspToolSupport
     public const string LineDescription = "1-based line.";
     public const string CharacterDescription = "1-based UTF-16 column; omit to anchor on the first name on that line.";
     public const string CoordinateDescription = "Lines and characters are 1-based, matching line/character, so a returned range.start can be passed straight back in.";
+    public const string WaitDescription = "Wait up to this many milliseconds for the server to finish loading before answering.";
 
     public static JsonObject PathParameter()
         => new() { ["type"] = "string", ["description"] = PathDescription };
@@ -49,6 +52,8 @@ public static class LspToolSupport
             ["type"] = "integer",
             ["description"] = "Offset to continue from, as returned by next.",
         };
+
+    public static JsonObject WaitParameter() => NumberParameter(WaitDescription);
 
     public static JsonObject Parameters(
         JsonObject properties,
@@ -283,6 +288,44 @@ public static class LspToolSupport
     /** 给 wait_ms 的等待预算算剩余时间: 循环等待时用它把同一份预算分给几段 progress。 */
     public static TimeSpan Remaining(long deadline)
         => TimeSpan.FromMilliseconds(Math.Max(0, deadline - Environment.TickCount64));
+
+    /**
+     * 服务器还在加载时等它, 有预算再重新取快照: 加载期间服务器照样回答, 只是可能只答了一部分。
+     *
+     * 先取一次快照把会话拉起来; 冷启动时 progress 还没到, 等完再刷新一轮快照才看得到 pending。
+     */
+    public static async Task<DocumentSnapshot> WaitForReadyAsync(
+        LspWorkspace workspace,
+        string path,
+        JsonElement args,
+        CancellationToken cancellationToken)
+    {
+        var waitMs = Math.Max(0, Int(args, "wait_ms", 0));
+        var snapshot = await workspace.GetSnapshotAsync(path, null, cancellationToken).ConfigureAwait(false);
+        if (waitMs == 0)
+            return snapshot;
+        return await WaitForReadyAsync(workspace, path, snapshot, Environment.TickCount64 + waitMs, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /** 批量调用把同一份等待预算分给多个文件: 截止时间由调用方按页算一次。 */
+    public static async Task<DocumentSnapshot> WaitForReadyAsync(
+        LspWorkspace workspace,
+        string path,
+        DocumentSnapshot snapshot,
+        long deadline,
+        CancellationToken cancellationToken)
+    {
+        while (Environment.TickCount64 < deadline)
+        {
+            await workspace.WaitForPendingAsync(path, Remaining(deadline), cancellationToken).ConfigureAwait(false);
+            snapshot = await workspace.RefreshSnapshotAsync(path, cancellationToken).ConfigureAwait(false);
+            if (workspace.PendingWork(path) is null)
+                break;
+        }
+
+        return snapshot;
+    }
 
     /** 语言族清单类输出按 limit/cursor 分页: 写 field 当前页并补 total/more/next, 截断时更新 metadata。 */
     public static void AddPage<T>(

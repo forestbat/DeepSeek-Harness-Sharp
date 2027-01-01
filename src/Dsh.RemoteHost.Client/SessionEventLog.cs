@@ -34,8 +34,8 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
         /** 这一段的只读信封(按序号递增); 第一次访问时扫一次, 之后就是查表。 */
         public List<SessionLogFrameCodec.Envelope>? Envelopes { get; set; }
 
-        /** 每帧的首序号与条数(数组顺序 = 帧号): 只解压不建事件, 用来 O(log n) 定位"这条在那一帧"。 */
-        public List<(long FirstSeq, int Count)>? FrameIndex { get; set; }
+        /** 每帧的"这条在哪": 首序号、条数、在段里的字节区间与明文大小(数组顺序 = 帧号)。只解压不建事件。 */
+        public List<FrameSlot>? FrameIndex { get; set; }
         /** 解过的帧(帧号 -> 事件): 一帧解一次, 同一帧里的后续读取直接命中。 */
         public Dictionary<int, List<SessionEvent>>? Frames { get; set; }
 
@@ -45,9 +45,14 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
         public Dictionary<long, WeakReference<SessionEvent>>? Loaded { get; set; }
     }
 
+    /** 一帧在这段切片里的位置: 首序号、条数、字节区间与明文大小(帧头声明)。 */
+    private readonly record struct FrameSlot(long FirstSeq, int Count, int Start, int End, long Plaintext);
+
     private readonly Lock _gate = new();
     private readonly List<Part> _parts;
     private bool _materializedAll;
+    /** 已经放掉的前缀终点(绝对序号, 不含): 段被全部放空之后新到的段要从这里开始收, 不能从它自己的起点收。 */
+    private long _releasedSeq;
 
     /** 后台预热帧索引的任务: 只为了让"第一次跳转"不必现解整段的帧。 */
     private Task? _prewarm;
@@ -100,6 +105,38 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
 
         static long LastEnd(List<Part> parts)
             => parts.Count == 0 ? 0 : parts[^1].Start + parts[^1].Count;
+    }
+
+    /**
+     * 流式打开: 先给一个空索引, 之后每段字节到手就 `AppendSlice` 接进来。
+     *
+     * 与 `TryFromSlices` 的那条路完全同一套结构(段、惰性解码、覆盖区间), 差别只在段是陆续到的:
+     * 于是"整份字节取齐才建索引"变成"边收边建、边投影"。
+     */
+    public static SessionEventLog Streaming() => new([]);
+
+    /**
+     * 接进一段刚到手的字节: 已覆盖的序号不重复收, 与相邻段重叠的那几条由 `Start` 裁掉。
+     * 段必须按起点升序到(流式取回按字节段序交付), 缺口允许存在 —— 索引里留空位, 由 `Coverage` 报出来按区间补。
+     * 返回是否真的接进去了(整段都被已有覆盖时返回 false)。
+     */
+    public bool AppendSlice(RemoteLogSlice slice)
+    {
+        lock (_gate)
+        {
+            var end = slice.FromSeq + slice.EventCount;
+            // 已在索引里的前缀不收(相邻段按帧对齐, 会多带前一段的尾巴); 索引被放空时按"已经放掉的终点"收,
+            // 否则新到的段会从它自己的起点接着收, 把已经投影过的那一段又摆回索引里(投影会重放它们)。
+            var from = _parts.Count == 0 ? _releasedSeq : _parts[^1].Start + _parts[^1].Count;
+            var start = Math.Max(slice.FromSeq, from);
+            if (end <= start)
+                return false;
+            var part = new Part(start, (int)(end - start), slice, null);
+            _parts.Add(part);
+            Invalidate();
+            _ = Task.Run(() => FrameIndexOf(part));
+            return true;
+        }
     }
 
     /** 已经覆盖到的序号区间(左闭右开, 按起点递增、相邻已合并); 缺口 = 这些区间之间的空位。 */
@@ -343,8 +380,8 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
         }
     }
 
-    /** 这一段里每帧的首序号与条数(第一次访问时解压一次, 之后就是查表)。索引建不出来时返回 null。 */
-    private static List<(long FirstSeq, int Count)>? FrameIndexOf(Part part)
+    /** 这一段里每帧的位置(第一次访问时扫一次, 之后就是查表)。索引建不出来时返回 null。 */
+    private static List<FrameSlot>? FrameIndexOf(Part part)
     {
         if (part.FrameIndex is { } cached)
             return cached;
@@ -353,9 +390,17 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
         try
         {
             var frames = SessionLogFrameCodec.EventFrames(slice.Bytes);
-            var index = new (long, int)[frames.Count];
-            Parallel.For(0, frames.Count, slot => index[slot] = SessionLogFrameCodec.Measure(slice.Bytes, frames[slot]));
-            var built = new List<(long, int)>(index);
+            var index = new FrameSlot[frames.Count];
+            Parallel.For(0, frames.Count, slot =>
+            {
+                var frame = frames[slot];
+                var (firstSeq, count) = SessionLogFrameCodec.Measure(slice.Bytes, frame);
+                index[slot] = new FrameSlot(firstSeq, count, frame.Start, frame.End,
+                    ZstdFrames.TryReadPlaintextSize(slice.Bytes.AsSpan(frame.Start, frame.End - frame.Start), out var size)
+                        ? size
+                        : 0);
+            });
+            var built = new List<FrameSlot>(index);
             part.FrameIndex = built;
             return built;
         }
@@ -388,8 +433,8 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
         }
         if (found < 0)
             return -1;
-        var (firstSeq, count) = index[found];
-        return seq < firstSeq + count ? found : -1;
+        var slot = index[found];
+        return seq < slot.FirstSeq + slot.Count ? found : -1;
     }
 
     /** 序号在该段信封里的位置(二分): 信封按序号严格递增。 */
@@ -413,6 +458,52 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
             return middle;
         }
         return -1;
+    }
+
+    /**
+     * 从 index 起交出一批事件: 从它所在的那一帧起攒, 攒到写盘预算那么大的一块明文为止。
+     *
+     * "一批"因此总是这个量级的明文, 与日志的帧有多碎无关: 现代日志一帧就够一块;
+     * 一条事件一帧的老日志则攒上千帧一堆。批别再按整段切片给 —— 一段可能装下整份历史的绝大部分事件,
+     * 一次解出来的明文数组会落进大对象堆, 界面线程上的 GC 停顿因此明显变长。
+     */
+    public IReadOnlyList<SessionEvent> FramePart(int index)
+    {
+        lock (_gate)
+        {
+            if (index < 0 || index >= TotalLocked())
+                return [];
+            var (part, offset) = Locate(index);
+            if (part.Owned is { } owned)
+                return owned.GetRange(offset, owned.Count - offset);
+            var seq = part.Start + offset;
+            if (FrameIndexOf(part) is { Count: > 0 } frames && FrameOf(part, seq) is var first and >= 0)
+            {
+                var budget = (long)SessionLogFrameCodec.FramePlaintextBudget;
+                var plaintext = 0L;
+                var last = first;
+                while (last < frames.Count && (last == first || plaintext < budget))
+                {
+                    plaintext += frames[last].Plaintext;
+                    last += 1;
+                }
+                var bytes = part.Slice!.Bytes;
+                var ranges = new List<ZstdFrames.FrameRange>(last - first);
+                for (var slot = first; slot < last; slot += 1)
+                    ranges.Add(new ZstdFrames.FrameRange(frames[slot].Start, frames[slot].End));
+                var decoded = SessionLogFrameCodec.DecodeFrames(bytes, ranges);
+                var events = new List<SessionEvent>(decoded.Count);
+                foreach (var sessionEvent in decoded)
+                {
+                    if (sessionEvent.Seq >= seq)
+                        events.Add(sessionEvent);
+                }
+                if (events.Count > 0)
+                    return events;
+            }
+            // 帧索引建不出来(老日志/损坏): 退回整段解码, 一条都不能少。
+            return Slice(index, part.Count - offset);
+        }
     }
 
     /**
@@ -520,6 +611,7 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
                 if (left >= head.Count)
                 {
                     left -= head.Count;
+                    _releasedSeq = head.Start + head.Count;
                     _parts.RemoveAt(0);
                     continue;
                 }
@@ -529,6 +621,7 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
                 head.Loaded = null;
                 head.Start += left;
                 head.Count -= left;
+                _releasedSeq = head.Start;
                 left = 0;
             }
             Invalidate();
@@ -560,6 +653,18 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
                 break;
             }
             Invalidate();
+        }
+    }
+
+    /** 从 index 起这一段是不是已经物化(取它不必解压): 小会话/增量据此同步取, 不为它另起线程。 */
+    public bool IsDecodedAt(int index)
+    {
+        lock (_gate)
+        {
+            if (index < 0 || index >= TotalLocked())
+                return false;
+            var (part, _) = Locate(index);
+            return part.Slice is null || part.Owned is not null;
         }
     }
 
@@ -745,18 +850,17 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
         if (part.Owned is { } owned)
             return owned;
         var slice = part.Slice ?? throw new InvalidOperationException($"段 #{part.Start} 既没有切片也没有事件");
-        // 直接按批收进结果(一趟): 先把整段拼成一个列表再筛一遍, 在百万条的会话上等于多搬一道内存。
+        // 结果直接收进按条数开好的列表(一趟): 先把整段拼成一个列表再筛一遍, 在百万条的会话上等于多搬一道内存。
         var decoded = new List<SessionEvent>(part.Count);
         try
         {
-            foreach (var batch in SessionLogSliceParser.ParseBatches(slice.Bytes, slice.FromSeq))
+            // 帧级并行解析: 一条事件一帧的日志上逐帧串行解压是整段投影里最贵的一段,
+            // 与整段读取(ParseWhole)走同一条路; 帧头没声明明文长度或损伤时按异常退回整段物化。
+            foreach (var sessionEvent in SessionLogSliceParser.ParseParallel(slice.Bytes, slice.FromSeq))
             {
-                foreach (var sessionEvent in batch)
-                {
-                    if (sessionEvent.Seq < part.Start || sessionEvent.Seq >= part.Start + part.Count)
-                        continue;
-                    decoded.Add(sessionEvent);
-                }
+                if (sessionEvent.Seq < part.Start || sessionEvent.Seq >= part.Start + part.Count)
+                    continue;
+                decoded.Add(sessionEvent);
             }
             if (decoded.Count != part.Count)
                 throw new FormatException($"段 #{part.Start} 应有 {part.Count} 条, 解出 {decoded.Count} 条");

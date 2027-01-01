@@ -41,6 +41,7 @@ internal static class LspOutlineTool
                     ["kinds"] = LspToolSupport.StringArrayParameter("Only return these symbol kinds, such as class, method, property."),
                     ["include_trivia"] = LspToolSupport.BooleanParameter("Include comments and other extra nodes from the parser CST."),
                     ["verbose"] = LspToolSupport.BooleanParameter("Return the full node tree instead of the declaration list."),
+                    ["wait_ms"] = LspToolSupport.WaitParameter(),
                     ["limit"] = LspToolSupport.NumberParameter($"Page size for the declaration list (default {DefaultLimit})."),
                     ["cursor"] = LspToolSupport.NumberParameter("Offset to continue from, as returned by next."),
                 },
@@ -52,7 +53,7 @@ internal static class LspOutlineTool
     {
         var path = call.Resolve(args, "path");
         var (workspace, _) = session.Resolve(args, call);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
+        var snapshot = await LspToolSupport.WaitForReadyAsync(workspace, path, args, call.Signal).ConfigureAwait(false);
         var kinds = LspToolSupport.Strings(args, "kinds");
         var depth = LspToolSupport.Int(args, "depth", DefaultDepth);
         // 服务器还在加载时它还没有符号表: 空清单是状态, 不是"这个文件没有声明"。
