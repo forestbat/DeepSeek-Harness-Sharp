@@ -147,7 +147,14 @@ public static class OAuthJwt
 }
 
 /** Persisted P-256 signing key pair metadata used to emit RFC 9449 DPoP proofs. */
-public sealed record OAuthDpopKey(string KeyId, string PrivateKeyPkcs8Base64, string PublicJwkJson);
+public sealed record OAuthDpopKey(string KeyId, string PrivateKeyPkcs8Base64, string PublicJwkJson)
+{
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append($"KeyId = {KeyId}, PrivateKeyPkcs8Base64 = ***, PublicJwkJson = <{PublicJwkJson.Length} chars>");
+        return true;
+    }
+}
 
 /** Generates P-256 keys, RFC 7638 thumbprints, and RFC 9449 ES256 DPoP proof JWTs using raw R||S signatures. */
 public static class OAuthDpop

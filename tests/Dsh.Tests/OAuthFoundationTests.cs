@@ -57,19 +57,19 @@ public sealed class OAuthFoundationTests
         var parts = proof.Split('.');
         Assert.Equal(3, parts.Length);
 
-        var header = JsonDocument.Parse(Base64UrlDecode(parts[0])).RootElement;
+        var header = JsonDocument.Parse(Base64Url.DecodeFromChars(parts[0])).RootElement;
         Assert.Equal("dpop+jwt", header.GetProperty("typ").GetString());
         Assert.Equal("ES256", header.GetProperty("alg").GetString());
         var jwk = header.GetProperty("jwk");
         Assert.Equal(key.KeyId, Base64Url.EncodeToString(SHA256.HashData(Encoding.UTF8.GetBytes(key.PublicJwkJson))));
 
-        var payload = JsonDocument.Parse(Base64UrlDecode(parts[1])).RootElement;
+        var payload = JsonDocument.Parse(Base64Url.DecodeFromChars(parts[1])).RootElement;
         Assert.Equal("POST", payload.GetProperty("htm").GetString());
         Assert.Equal("https://generativelanguage.googleapis.com/v1beta/interactions", payload.GetProperty("htu").GetString());
         Assert.Equal("nonce-123", payload.GetProperty("nonce").GetString());
         Assert.Equal(Base64Url.EncodeToString(SHA256.HashData(Encoding.ASCII.GetBytes(sampleBearer))), payload.GetProperty("ath").GetString());
 
-        var signature = Base64UrlDecode(parts[2]);
+        var signature = Base64Url.DecodeFromChars(parts[2]);
         Assert.Equal(64, signature.Length);
 
         using var verifier = ECDsa.Create(new ECParameters
@@ -77,8 +77,8 @@ public sealed class OAuthFoundationTests
             Curve = ECCurve.NamedCurves.nistP256,
             Q = new ECPoint
             {
-                X = Base64UrlDecode(jwk.GetProperty("x").GetString()!),
-                Y = Base64UrlDecode(jwk.GetProperty("y").GetString()!),
+                X = Base64Url.DecodeFromChars(jwk.GetProperty("x").GetString()!),
+                Y = Base64Url.DecodeFromChars(jwk.GetProperty("y").GetString()!),
             },
         });
         Assert.True(verifier.VerifyData(
@@ -107,6 +107,12 @@ public sealed class OAuthFoundationTests
         var state = OAuthPkce.NewState();
         var wait = server.WaitForCallbackAsync(state, TestContext.Current.CancellationToken);
         using var http = new HttpClient();
+        // 无 state 的 error 请求不能终止登录流程: 只回 400, 服务端继续等待真正的回调。
+        using var stray = await http.GetAsync(
+            $"http://127.0.0.1:{server.Port}/auth/callback?error=access_denied",
+            TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.BadRequest, stray.StatusCode);
+        Assert.False(wait.IsCompleted);
         using var response = await http.GetAsync(
             $"http://127.0.0.1:{server.Port}/auth/callback?error=access_denied&error_description=cancelled&state={state}",
             TestContext.Current.CancellationToken);
@@ -122,7 +128,7 @@ public sealed class OAuthFoundationTests
     [Fact]
     public async Task DeviceFlow_PollsPendingAndSlowDownDeterministically()
     {
-        var clock = new FakeClock(DateTimeOffset.FromUnixTimeSeconds(1760000000));
+        var clock = new ManualClock(DateTimeOffset.FromUnixTimeSeconds(1760000000));
         var prompt = new OAuthDeviceCodePrompt("dev-1", "ABCD-EFGH", "https://example.test/device", null, 300, 5);
         var attempt = 0;
 
@@ -185,21 +191,24 @@ public sealed class OAuthFoundationTests
     {
         using var home = new AccountTempHome();
         var dir = Path.Combine(home.Root, "credentials", "oauth");
-        var clock = new FixedTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1760000000));
+        var clock = new ManualClock(DateTimeOffset.FromUnixTimeSeconds(1760000000));
         using var storeA = new OAuthCredentialStore(dir, timeProvider: clock);
         using var storeB = new OAuthCredentialStore(dir, timeProvider: clock);
         var cancellationToken = TestContext.Current.CancellationToken;
 
         await storeA.UpsertAccountAsync(
             "anthropic",
-            new OAuthAccountSlot("acct-1", "Main", null, "at-old", "rt-1", 1759999000_000L),
+            new OAuthAccountSlot("acct-1", "Main", null, "at-old", "rt-1", 1759999000_000L,
+                Extra: new Dictionary<string, string> { ["tenant"] = "acme" }),
             cancellationToken: cancellationToken);
 
         var refreshCount = 0;
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         async Task<OAuthAccountSlot> SlowRefresh(OAuthAccountSlot slot, CancellationToken ct)
         {
             Interlocked.Increment(ref refreshCount);
+            refreshEntered.TrySetResult();
             await gate.Task.WaitAsync(ct);
             return slot with
             {
@@ -216,12 +225,13 @@ public sealed class OAuthFoundationTests
             tasks.Add(store.ResolveOrRefreshAsync("anthropic", SlowRefresh, cancellationToken: cancellationToken));
         }
 
-        await Task.Delay(80, cancellationToken);
+        await refreshEntered.Task.WaitAsync(cancellationToken);
         gate.SetResult();
         var results = await Task.WhenAll(tasks);
 
         Assert.Equal(1, refreshCount);
         Assert.All(results, slot => Assert.Equal("at-new", slot!.AccessToken));
+        Assert.All(results, slot => Assert.Equal("acme", slot!.Extra!["tenant"]));
 
         var afterStale401 = await storeB.ResolveOrRefreshAsync(
             "anthropic",
@@ -239,7 +249,7 @@ public sealed class OAuthFoundationTests
     {
         using var home = new AccountTempHome();
         var dir = Path.Combine(home.Root, "credentials", "oauth");
-        var clock = new FixedTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1760000000));
+        var clock = new ManualClock(DateTimeOffset.FromUnixTimeSeconds(1760000000));
         using var store = new OAuthCredentialStore(dir, timeProvider: clock);
         var cancellationToken = TestContext.Current.CancellationToken;
 
@@ -314,93 +324,25 @@ public sealed class OAuthFoundationTests
         Assert.Equal(["tok-1"], provider.LoggedOutTokens);
     }
 
+    [Fact]
+    public void SecretRecords_ToString_RedactsTokensAndKeys()
+    {
+        var slot = new OAuthAccountSlot("acct-1", "Main", null, "at-secret-value", "rt-secret-value", 1L,
+            DpopKey: new OAuthDpopKey("kid-1", "private-key-material", "{}"));
+        var request = new OAuthFlowLoginRequest(ClientSecret: "client-secret-value");
+        var credential = new LlmCredential("bearer-secret-value", LlmCredentialScheme.Bearer,
+            new Dictionary<string, string> { ["x-api-key"] = "header-secret-value" });
+
+        foreach (var text in new[] { slot.ToString(), slot.DpopKey!.ToString(), request.ToString(), credential.ToString() })
+        {
+            Assert.DoesNotContain("secret-value", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("private-key-material", text, StringComparison.Ordinal);
+            Assert.Contains("***", text, StringComparison.Ordinal);
+        }
+    }
+
     private static HttpResponseMessage JsonResponse(HttpStatusCode status, string json)
         => new(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
-
-    private static byte[] Base64UrlDecode(string segment)
-    {
-        var padded = segment.Replace('-', '+').Replace('_', '/');
-        var mod = padded.Length % 4;
-        if (mod > 0)
-            padded += new string('=', 4 - mod);
-        return Convert.FromBase64String(padded);
-    }
-
-    private sealed class FixedTimeProvider(DateTimeOffset initial) : TimeProvider
-    {
-        private DateTimeOffset _now = initial;
-
-        public override DateTimeOffset GetUtcNow() => _now;
-
-        public void Advance(TimeSpan delta) => _now += delta;
-    }
-
-    private sealed class FakeClock(DateTimeOffset initial) : TimeProvider
-    {
-        private readonly Lock _gate = new();
-        private readonly List<(DateTimeOffset Target, TaskCompletionSource Tcs)> _waiters = [];
-        private DateTimeOffset _now = initial;
-
-        public override DateTimeOffset GetUtcNow()
-        {
-            lock (_gate)
-                return _now;
-        }
-
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-        {
-            var target = GetUtcNow() + dueTime;
-            var waiter = new FakeTimer();
-            RegisterTimerWaiter(target, callback, state);
-            return waiter;
-        }
-
-        public async Task AdvanceWhenWaitingAsync(TimeSpan delta, CancellationToken cancellationToken)
-        {
-            while (true)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                bool hasWaiters;
-                lock (_gate)
-                    hasWaiters = _waiters.Count > 0;
-                if (hasWaiters)
-                    break;
-                await Task.Yield();
-            }
-            List<TaskCompletionSource> due = [];
-            lock (_gate)
-            {
-                _now += delta;
-                for (var i = _waiters.Count - 1; i >= 0; i--)
-                {
-                    if (_waiters[i].Target <= _now)
-                    {
-                        due.Add(_waiters[i].Tcs);
-                        _waiters.RemoveAt(i);
-                    }
-                }
-            }
-            foreach (var tcs in due)
-                tcs.TrySetResult();
-        }
-
-        private void RegisterTimerWaiter(DateTimeOffset target, TimerCallback callback, object? state)
-        {
-            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            tcs.Task.ContinueWith(_ => callback(state), TaskScheduler.Default);
-            lock (_gate)
-                _waiters.Add((target, tcs));
-        }
-
-        private sealed class FakeTimer : ITimer
-        {
-            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
-
-            public void Dispose() { }
-
-            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-        }
-    }
 
     private sealed class FakeOAuthProvider : IOAuthFlowProvider
     {

@@ -9,6 +9,10 @@ namespace Dsh.Core;
  */
 public sealed class AuthFlowService : Service, IAuthFlowService, IDisposable
 {
+    // 取消后等待登录任务收尾的上限: 与 GUI 退出收尾的 DisposeTimeoutSeconds(5 秒)对齐,
+    // 不响应取消的 provider 不能把后续 Login/Logout 永久卡死, 超时就放弃收尾继续。
+    private static readonly TimeSpan CancelWaitTimeout = TimeSpan.FromSeconds(5);
+
     private sealed class ProviderState
     {
         public CancellationTokenSource? Attempt { get; set; }
@@ -290,9 +294,22 @@ public sealed class AuthFlowService : Service, IAuthFlowService, IDisposable
             }
         }
         pendingPrompt?.TrySetCanceled();
-        attempt?.Cancel();
+        TryCancel(attempt);
         if (attemptTask is not null)
-            await Task.WhenAny(attemptTask).ConfigureAwait(false);
+            await Task.WhenAny(attemptTask, Task.Delay(CancelWaitTimeout)).ConfigureAwait(false);
+    }
+
+    // LoginAsync 的 using 会在退出时释放 CTS, 而 state 里可能还留着引用:
+    // "点取消的同一瞬间登录完成"时 Cancel() 会撞上已释放的 CTS, 这里吞掉该竞态。
+    private static void TryCancel(CancellationTokenSource? attempt)
+    {
+        try
+        {
+            attempt?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     public async Task SetActiveAccountAsync(string providerId, string accountKey, CancellationToken cancellationToken = default)
@@ -383,7 +400,7 @@ public sealed class AuthFlowService : Service, IAuthFlowService, IDisposable
         foreach (var prompt in prompts)
             prompt.TrySetCanceled();
         foreach (var attempt in attempts)
-            attempt.Cancel();
+            TryCancel(attempt);
     }
 
     private IOAuthFlowProvider RequireProvider(string providerId)
@@ -421,15 +438,19 @@ public sealed class AuthFlowService : Service, IAuthFlowService, IDisposable
 
     private void ClearAttempt(string providerId, CancellationTokenSource attempt)
     {
+        TaskCompletionSource<string?>? pendingPrompt = null;
         lock (_gate)
         {
             if (_states.TryGetValue(providerId, out var state) && ReferenceEquals(state.Attempt, attempt))
             {
                 state.Attempt = null;
                 state.AttemptTask = null;
+                pendingPrompt = state.PendingPrompt;
                 state.PendingPrompt = null;
             }
         }
+        // 置空前先取消, 否则 AwaitManualInputAsync 会挂在一个永远不完成的 TCS 上。
+        pendingPrompt?.TrySetCanceled();
     }
 
     private void UpdateState(string providerId, Action<ProviderState> mutate)

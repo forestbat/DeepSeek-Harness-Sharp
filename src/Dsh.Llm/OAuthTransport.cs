@@ -14,6 +14,12 @@ public sealed record LoopbackOAuthCallback(
     string? ErrorDescription = null)
 {
     public bool IsSuccess => Code is { Length: > 0 } && Error is null;
+
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append($"Code = {(Code is null ? "null" : "***")}, State = {(State is null ? "null" : "***")}, Error = {Error}, ErrorDescription = {ErrorDescription}");
+        return true;
+    }
 }
 
 /**
@@ -167,7 +173,11 @@ public sealed class LoopbackOAuthServer : IAsyncDisposable
         var error = OAuthPkce.TryGetSingleQueryParameter(requestUri.Query, "error");
         if (error is not null)
         {
-            if (expectedState is not null && state is not null && !OAuthPkce.FixedTimeEquals(expectedState, state))
+            // error 分支与成功分支同等校验 state: 缺失或不匹配只回 400 并继续等待,
+            // 不能让任意本机请求凭一个 error 参数就终止用户正在进行的登录。
+            var errorStateMissing = (_requireState || expectedState is not null) && state is null;
+            var errorStateMismatch = expectedState is not null && state is not null && !OAuthPkce.FixedTimeEquals(expectedState, state);
+            if (errorStateMissing || errorStateMismatch)
             {
                 await RespondAsync(stream, 400, "Bad Request", cancellationToken).ConfigureAwait(false);
                 return null;
@@ -260,7 +270,14 @@ public sealed record OAuthDeviceCodePrompt(
     string VerificationUri,
     string? VerificationUriComplete,
     int ExpiresInSeconds,
-    int IntervalSeconds);
+    int IntervalSeconds)
+{
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append($"DeviceCode = ***, UserCode = {UserCode}, VerificationUri = {VerificationUri}, ExpiresInSeconds = {ExpiresInSeconds}, IntervalSeconds = {IntervalSeconds}");
+        return true;
+    }
+}
 
 /** Shared RFC 8628 device authorization validation and slow-down aware token poller. */
 public static class OAuthDeviceFlow
