@@ -545,6 +545,7 @@ public sealed class ProjectionCacheTests
         var first = await environment.OpenChatAsync(id, cache);
         // 不 Dispose 这个视图模型: 它会连 Fleet 一起关掉, 而下面还要在同一个环境里重开会话。
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         await fresh.SaveProjectionAsync();
         first.Dispose();
         Assert.True(Directory.Exists(directory), $"cache directory missing: {directory}");
@@ -557,6 +558,7 @@ public sealed class ProjectionCacheTests
             var again = await environment.OpenChatAsync(id, cache);
             Assert.NotNull(again.CachedProjection);
             var reopened = new MainViewModel(environment.App, again);
+            await reopened.ProjectionCompleted;
             await reopened.SaveProjectionAsync();
             again.Dispose();
             // 视图模型构造时那次保存是"发了不管"的, 等文件写静下来再断言, 免得把迟到的写入算成通过。
@@ -707,6 +709,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         await fresh.SaveProjectionAsync();
         first.Dispose();
         var written = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, long.MaxValue);
@@ -724,6 +727,7 @@ public sealed class ProjectionCacheTests
         var second = await environment.OpenChatAsync(id, cache);
         Assert.NotNull(second.CachedProjection);
         var reopened = new MainViewModel(environment.App, second);
+        await reopened.ProjectionCompleted;
         await reopened.SaveProjectionAsync();
         second.Dispose();
 
@@ -746,6 +750,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var opened = new MainViewModel(environment.App, first);
+        await opened.ProjectionCompleted;
         await opened.SaveProjectionAsync();
         first.Dispose();
         await SettledWriteTimeAsync(manifest);
@@ -785,6 +790,7 @@ public sealed class ProjectionCacheTests
 
         var third = await environment.OpenChatAsync(id, cache);
         var restored = new MainViewModel(environment.App, third);
+        await restored.ProjectionCompleted;
         var assistant = restored.Messages.First(message => message.Kind == MessageKind.Assistant && message.Text.Length > 0);
         assistant.Feedback = MessageFeedback.Liked;
         await restored.SaveProjectionAsync();
