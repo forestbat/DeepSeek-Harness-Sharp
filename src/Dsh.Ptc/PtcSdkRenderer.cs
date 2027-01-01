@@ -27,7 +27,7 @@ public static class PtcSdkRenderer
         Preserve dependencies, scopes, approvals, audit and cancellation, and stop for user decisions rather than batching across interaction boundaries.
         """;
 
-    public static string Render(IReadOnlyList<ToolSchema> schemas, bool debugBatching)
+    public static string Render(IReadOnlyList<ToolSchema> schemas)
     {
         var ordered = schemas
             .Where(schema => schema.Name != ToolRunCode.ToolName)
@@ -35,8 +35,7 @@ public static class PtcSdkRenderer
             .ToList();
         var builder = new StringBuilder();
         builder.Append(Instructions);
-        if (debugBatching)
-            builder.Append('\n').Append(BatchingInstructions);
+        builder.Append('\n').Append(BatchingInstructions);
         if (ordered.Count == 0)
             return builder.ToString();
         builder.Append('\n');

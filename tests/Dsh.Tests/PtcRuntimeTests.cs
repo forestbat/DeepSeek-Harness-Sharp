@@ -73,8 +73,8 @@ public sealed class PtcRuntimeTests
         var beta = new ToolSchema("beta", "Beta tool", ObjectSchema(("y", "integer", false)));
         var runCode = new ToolSchema(ToolRunCode.ToolName, "run code", new JsonObject());
 
-        var first = PtcSdkRenderer.Render([beta, runCode, alpha], debugBatching: false);
-        var second = PtcSdkRenderer.Render([alpha, beta, runCode], debugBatching: false);
+        var first = PtcSdkRenderer.Render([beta, runCode, alpha]);
+        var second = PtcSdkRenderer.Render([alpha, beta, runCode]);
 
         Assert.Equal(first, second);
         var alphaAt = first.IndexOf("public static Task<JsonNode?> alpha(", StringComparison.Ordinal);
@@ -97,7 +97,7 @@ public sealed class PtcRuntimeTests
                 ObjectSchema(("argument_name", "string", true))))
             .ToList();
 
-        var rendered = PtcSdkRenderer.Render(schemas, debugBatching: false);
+        var rendered = PtcSdkRenderer.Render(schemas);
 
         Assert.Contains("public static Task<JsonNode?> tool_0(JsonObject args);", rendered);
         Assert.DoesNotContain("argument_name", rendered);
@@ -111,7 +111,7 @@ public sealed class PtcRuntimeTests
         var odd = new ToolSchema("my-tool", "Odd tool", ObjectSchema(("x", "string", true)));
         var alpha = new ToolSchema("alpha", "Alpha tool", ObjectSchema(("x", "string", true)));
 
-        var rendered = PtcSdkRenderer.Render([odd, alpha], debugBatching: false);
+        var rendered = PtcSdkRenderer.Render([odd, alpha]);
 
         Assert.Contains("public static Task<JsonNode?> alpha(", rendered);
         Assert.DoesNotContain("public static Task<JsonNode?> my-tool(", rendered);

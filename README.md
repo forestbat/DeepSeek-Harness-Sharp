@@ -301,14 +301,6 @@ storage:
 | `@deepseek-ai/dsh-tool-creative` | `creative_inspect_list`、`creative_inspect_query` 只读检查服务、配置和工具 | 事件检查暂不可用 |
 | `@deepseek-ai/dsh-plugin-manager` | `plugin_manager` 管理插件 | 保留既有审批门禁，不由检查插件自动启用 |
 
-PTC 提供一个临时调试开关（默认关闭），启用后会提示模型优先将独立、非交互的工具操作归并到一次 C# `run_code`，而不是分别发起原生调用（包括并行调用）。
-
-```yaml
-plugins:
-  "@deepseek-ai/dsh-ptc":
-    debug_batching: false
-```
-
 #### 插件沙箱
 
 `sandbox.enabled` 默认关闭，可在 YAML、GUI 或 TUI 中启用；切换总开关需重启。

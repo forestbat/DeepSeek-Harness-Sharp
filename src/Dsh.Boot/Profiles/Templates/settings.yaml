@@ -133,9 +133,6 @@ plugins:
   # Explicit sandbox requires the capability SDK; host grants full in-process trust.
   # "example/full-context-plugin":
   #   execution: host
-  # Debug-only preference for batching independent tool calls in run_code.
-  "@deepseek-ai/dsh-ptc":
-    debug_batching: false
   # Optional .csx execution requires an installed dotnet-script frontend.
   "@deepseek-ai/dsh-csx":
     executable: dotnet-script
@@ -952,8 +949,6 @@ plugins:
 #     collection: "memory"
 #     加密 key
 #     key:
-# @deepseek-ai/dsh-ptc:
-#   debug_batching: false
 # 会话检索
 # @deepseek-ai/dsh-session-query:
 #   单次检索默认返回的命中条数

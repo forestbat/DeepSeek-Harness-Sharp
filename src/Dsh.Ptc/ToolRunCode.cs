@@ -34,16 +34,16 @@ public sealed class ToolRunCode
         _cwd = cwd;
     }
 
-    public static IDisposable Register(Context ctx, string cwd, bool debugBatching)
+    public static IDisposable Register(Context ctx, string cwd)
     {
         var tool = new ToolRunCode(ctx, cwd);
-        return tool._tools.Register(tool.BuildRunCodeDefinition(debugBatching));
+        return tool._tools.Register(tool.BuildRunCodeDefinition());
     }
 
-    private ToolDefinition BuildRunCodeDefinition(bool debugBatching) => new()
+    private ToolDefinition BuildRunCodeDefinition() => new()
     {
         Name = ToolName,
-        Description = debugBatching ? $"{Description}\n{PtcSdkRenderer.BatchingInstructions}" : Description,
+        Description = $"{Description}\n{PtcSdkRenderer.BatchingInstructions}",
         Parameters = BuildParameters(),
         Output = new ToolOutputDefinition(BuildOutputSchema(), RenderRunCode),
         Execute = ExecuteRunCodeAsync,
