@@ -236,20 +236,23 @@ if (OperatingSystem.IsWindows() && Directory.Exists(@"D:\"))
                         && item.First.SecurityId == item.Second.SecurityId));
             if (!same)
             {
-                foreach (var pair in targeted?.Directories ?? [])
+                if (targeted is not null)
                 {
-                    if (!mftIndex.Directories.TryGetValue(pair.Key, out var expected))
+                    foreach (var pair in targeted.Directories)
                     {
-                        Console.Error.WriteLine($"missing dir {pair.Key}");
-                        break;
-                    }
-                    var extra = pair.Value.Where(entry => !expected.Any(other => other.Name == entry.Name)).Take(3).ToList();
-                    var missing = expected.Where(entry => !pair.Value.Any(other => other.Name == entry.Name)).Take(3).ToList();
-                    if (extra.Count > 0 || missing.Count > 0)
-                    {
-                        Console.Error.WriteLine($"diff dir={pair.Key} extra={string.Join(',', extra.Select(e => e.Name))} "
-                            + $"missing={string.Join(',', missing.Select(e => e.Name))}");
-                        break;
+                        if (!mftIndex.Directories.TryGetValue(pair.Key, out var expected))
+                        {
+                            Console.Error.WriteLine($"missing dir {pair.Key}");
+                            break;
+                        }
+                        var extra = pair.Value.Where(entry => !expected.Any(other => other.Name == entry.Name)).Take(3).ToList();
+                        var missing = expected.Where(entry => !pair.Value.Any(other => other.Name == entry.Name)).Take(3).ToList();
+                        if (extra.Count > 0 || missing.Count > 0)
+                        {
+                            Console.Error.WriteLine($"diff dir={pair.Key} extra={string.Join(',', extra.Select(e => e.Name))} "
+                                + $"missing={string.Join(',', missing.Select(e => e.Name))}");
+                            break;
+                        }
                     }
                 }
                 Console.Error.WriteLine($"targeted={targeted?.Directories.Count}/{(targeted is null ? "null" : targeted.EntryCount.ToString())} "
