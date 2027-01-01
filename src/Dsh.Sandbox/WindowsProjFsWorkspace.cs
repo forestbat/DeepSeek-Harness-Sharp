@@ -243,9 +243,10 @@ internal sealed class WindowsProjFsWorkspace : IDisposable
             var lockPath = ProjFsViewManifest.GetLockPath(cachedRoot);
             var cacheDirectory = Path.GetDirectoryName(cachedRoot)!;
             OwnerOnlyFiles.EnsureDirectory(cacheDirectory);
+            FileStream lockStream;
             try
             {
-                viewLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                lockStream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
             catch (IOException)
             {
@@ -254,6 +255,7 @@ internal sealed class WindowsProjFsWorkspace : IDisposable
                 OwnerOnlyFiles.EnsureDirectory(privateRoot);
                 return StartWorkspace(working, privateRoot, readOnly, retainView, denied);
             }
+            viewLock = lockStream;
             var manifest = ProjFsViewManifest.TryLoad(manifestPath, working, volumeSerial, rootFileId);
             var reuse = manifest is not null && Directory.Exists(cachedRoot)
                 && ProjFsViewManifest.Validate(working, manifest);
@@ -274,7 +276,7 @@ internal sealed class WindowsProjFsWorkspace : IDisposable
                 try
                 {
                     workspace.Start();
-                    workspace.EnableReuse(manifestPath, viewLock, usingReuse ? manifest?.Entries : null);
+                    workspace.EnableReuse(manifestPath, lockStream, usingReuse ? manifest?.Entries : null);
                     viewLock = null;
                     return workspace;
                 }
