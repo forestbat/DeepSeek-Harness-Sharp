@@ -81,12 +81,12 @@ public sealed class SessionUnreadStateTests : IDisposable
             () => chat.DrainUi());
         Assert.Equal("", chat.UnreadMarker(first.Id.Value));
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.W);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.W);
         chat.DrainUi();
-        var overviewFrame = DrawFrame(chat);
+        var overviewFrame = TuiFrame.Text(chat);
         Assert.Contains($"[!] {second.Id.Value}", overviewFrame, StringComparison.Ordinal);
-        Press(chat, ConsoleKey.Escape);
+        TuiKeys.Press(chat, ConsoleKey.Escape);
 
         chat.FocusPane(1);
         await WaitUntilAsync(
@@ -120,51 +120,12 @@ public sealed class SessionUnreadStateTests : IDisposable
         throw new InvalidOperationException();
     }
 
-    private static async Task<AgentLoopAgent> CreateAgentAsync(AgentRegistry agents)
-    {
-        var handle = await agents.Create(new CreateAgentOptions(
-            SessionId.Create($"session-{Guid.NewGuid():N}"),
-            null,
-            new AgentOptions("deepseek-official", "deepseek-v4-flash")),
-            Ct);
-        var agent = (AgentLoopAgent)handle.Agent;
-        await agent.WhenIdle();
-        return agent;
-    }
+    private static Task<AgentLoopAgent> CreateAgentAsync(AgentRegistry agents) => TuiChat.CreateAgentAsync(agents, Ct);
 
-    private static void Press(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, false));
 
-    private static void PressCtrl(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, true));
 
-    private static string DrawFrame(ChatWindow chat)
-    {
-        var layout = LayoutEngine.Calculate(120, 40);
-        var grid = new CellGrid(120, 40);
-        chat.Draw(grid, layout);
-        var lines = new List<string>(grid.Height);
-        for (var y = 0; y < grid.Height; y++)
-        {
-            var chars = new char[grid.Width];
-            for (var x = 0; x < grid.Width; x++)
-                chars[x] = grid[x, y].Character;
-            lines.Add(new string(chars).Replace("\0", ""));
-        }
-        return string.Join('\n', lines);
-    }
 
-    private static async Task WaitUntilAsync(Func<bool> condition, Action? pump = null)
-    {
-        for (var attempt = 0; attempt < 400; attempt++)
-        {
-            pump?.Invoke();
-            if (condition())
-                return;
-            await Task.Delay(10, Ct);
-        }
-        Assert.Fail("condition was not met in time");
-    }
+    private static Task WaitUntilAsync(Func<bool> condition, Action? pump = null) => TestWait.RequiredAsync(condition, Ct, TimeSpan.FromMilliseconds(4000), "condition was not met in time", pump: pump);
 
     public void Dispose() => TempTree.Delete(_homeDir);
 }

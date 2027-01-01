@@ -976,10 +976,7 @@ public sealed class NetworkSettingsGuiTests : IDisposable
         await using var ssh = await TestSshServer.StartAsync(TestContext.Current.CancellationToken);
         await using var original = new TestForwardProxy(requiredCredential: "fixture:current");
         await using var changed = new TestForwardProxy(requiredCredential: "fixture:required");
-        using var reservation = new TcpListener(IPAddress.Loopback, 0);
-        reservation.Start();
-        var port = ((IPEndPoint)reservation.LocalEndpoint).Port;
-        reservation.Stop();
+        var port = TestPort.FreeLoopback();
         await using var host = await CreateHostAsync("ngfp", Ct);
         var home = host.Environment.App.Home;
         var service = host.Environment.App.Ctx.Get<FleetService>(FleetService.ServiceName)!;

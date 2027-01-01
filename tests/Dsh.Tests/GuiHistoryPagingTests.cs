@@ -61,6 +61,8 @@ public sealed class GuiHistoryPagingTests
         var chat = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, id, Ct, cache);
         try
         {
+            // 整份日志的字节是按段流式取回的: 这一条要看"整段历史在手"的清单, 所以等它取完。
+            await chat.HistoryReadyAsync();
             Assert.Null(chat.HistoryIncomplete);
             Assert.Equal(total, chat.Events.Count);
             Assert.Equal(total, chat.TotalEventCount);
@@ -116,6 +118,7 @@ public sealed class GuiHistoryPagingTests
         var chat = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, id, Ct, cache);
         try
         {
+            await chat.HistoryReadyAsync();
             // 打不开是不可接受的: 会话必须出来, 只是少了尾部那几条。
             Assert.NotEmpty(chat.Events);
             Assert.True(chat.Events.Count < total, $"the probe must keep the history short, got {chat.Events.Count} of {total}");
@@ -215,7 +218,7 @@ public sealed class GuiHistoryPagingTests
     [Fact]
     public async Task PrefixProjection_IsSavedAndLoaded_ButAGappedOneIsNot()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-partial-cache-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-partial-cache");
         Directory.CreateDirectory(root);
         try
         {
@@ -263,7 +266,7 @@ public sealed class GuiHistoryPagingTests
         var chat = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, id, Ct, NewCache());
         try
         {
-            var weak = ConsumeAllHistoryBatches(chat);
+            var weak = await ConsumeAllHistoryBatchesAsync(chat);
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
@@ -299,6 +302,7 @@ public sealed class GuiHistoryPagingTests
         var chat = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, id, Ct, NewCache());
         try
         {
+            await chat.HistoryReadyAsync();
             Assert.Null(chat.HistoryIncomplete);
             var log = Assert.IsAssignableFrom<SessionEventLog>(chat.Events);
             Assert.True(log.IsPaged, "precondition: the history must be loaded as lazy slices");
@@ -322,12 +326,116 @@ public sealed class GuiHistoryPagingTests
         }
     });
 
+    /**
+     * 流式打开: 整份日志的字节按段到, 打开返回时历史还没取齐, 之后陆续补齐并与"等齐再开"给出同一份历史。
+     *
+     * 首屏不等整份日志 —— 投影按批推进, 走到已到手的尽头就等下一段(见 `HostChatSession.HistoryBatchesAsync`)。
+     */
+    [Fact(Timeout = 180000)]
+    public async Task StreamedOpen_DeliversTheSameHistory_WhileProjectionStartsBeforeAllChunksArrive() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("pgs", TestContext.Current.CancellationToken);
+        var session = host.Environment.Agent.Session;
+        var id = session.Id.Value;
+        const int turns = 400;
+        for (var turn = 1; turn <= turns; turn += 1)
+            AppendTurn(session, turn, $"第{turn}轮{new string('·', 60)}");
+        await FlushAsync(host);
+        var total = session.Seq;
+
+        var streamed = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, id, Ct, NewCache());
+        try
+        {
+            // 走的是"按段取回、边收边建索引"这条路: 历史是一份惰性段视图, 不是整份解析出来的事件表。
+            Assert.True(streamed.Events is SessionEventLog { IsPaged: true },
+                $"precondition: the streamed open must hand back the paged log, got {streamed.Events.GetType().Name}");
+
+            await streamed.HistoryReadyAsync();
+            Assert.Null(streamed.HistoryIncomplete);
+            Assert.Equal(total, streamed.Events.Count);
+            for (var index = 0; index < streamed.Events.Count; index += 1)
+                Assert.Equal(index, streamed.Events[index].Seq);
+
+            // 界面这一层: 同一份日志投影出全部回合, 状态行不说"历史不完整"。
+            await using (var viewModel = new MainViewModel(host.Environment.App, streamed))
+            {
+                await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
+                    () => viewModel.Messages.Count(message => message.Kind == MessageKind.User) == turns,
+                    () => GuiTestEnvironment.DescribeChatState(viewModel));
+                Assert.DoesNotContain("不完整", viewModel.StatusText ?? "", StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            streamed.Dispose();
+        }
+    });
+
+    /**
+     * 整段历史还在重放时来了一条实时事件: 它不许把渲染游标推到历史末尾, 而要在重放走完之后接上。
+     *
+     * 现场的样子: 宿主那边的会话在打开途中自己追了一条事件(恢复会话时的收尾标记), 游标一跳, 后面的历史
+     * 全被当成"已渲染"而跳过 —— 消息只剩下开头那几条。
+     */
+    [Fact(Timeout = 180000)]
+    public async Task LiveEventDuringTheHistoryReplay_KeepsEveryMessageOfTheHistory() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("pgr", TestContext.Current.CancellationToken);
+        var session = host.Environment.Agent.Session;
+        var id = session.Id.Value;
+        const int turns = 2000;
+        for (var turn = 1; turn <= turns; turn += 1)
+            AppendTurn(session, turn, $"第{turn}轮{new string('·', 60)}");
+        await FlushAsync(host);
+        var streamed = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, id, Ct, NewCache());
+        try
+        {
+            await using var viewModel = new MainViewModel(host.Environment.App, streamed);
+            // 整段历史还在重放: 宿主这时推来一条比手上历史靠后的实时事件(日志最后那一条)。
+            viewModel.OnChatReceived([session.EventAt(session.Seq - 1)!]);
+            await viewModel.ProjectionCompleted;
+            Assert.DoesNotContain("不完整", viewModel.StatusText ?? "", StringComparison.Ordinal);
+            var seqs = viewModel.Messages
+                .Where(message => message.Kind == MessageKind.User)
+                .Select(message => message.Seq)
+                .ToList();
+            Assert.Equal(turns, seqs.Count);
+            Assert.Equal([.. seqs.Order()], seqs);
+        }
+        finally
+        {
+            streamed.Dispose();
+        }
+    });
+
+    /** 打开途中界面收到一次连接变化(会话列表刷新就会发): 历史还没投影完, 它不许就此另起一条订阅。 */
+    [Fact(Timeout = 180000)]
+    public async Task ConnectionChangeDuringTheOpen_DoesNotStartFollowingBeforeTheHistoryIsProjected() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("pgf", TestContext.Current.CancellationToken);
+        var session = host.Environment.Agent.Session;
+        const int turns = 400;
+        for (var turn = 1; turn <= turns; turn += 1)
+            AppendTurn(session, turn, $"第{turn}轮{new string('·', 60)}");
+        await FlushAsync(host);
+        var streamed = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, session.Id.Value, Ct, NewCache());
+        try
+        {
+            streamed.RefreshConnection();
+            Assert.False(streamed.Following, "a connection change must not start following before the history is projected");
+        }
+        finally
+        {
+            streamed.Dispose();
+        }
+    });
+
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static WeakReference ConsumeAllHistoryBatches(HostChatSession chat)
+    private static async Task<WeakReference> ConsumeAllHistoryBatchesAsync(HostChatSession chat)
     {
         WeakReference? weak = null;
         var consumed = 0;
-        foreach (var batch in chat.HistoryBatches())
+        await foreach (var batch in chat.HistoryBatchesAsync().ConfigureAwait(true))
         {
             weak ??= new WeakReference(batch[0]);
             consumed += batch.Count;
@@ -391,7 +499,7 @@ public sealed class GuiHistoryPagingTests
         };
 
     private static ProjectionCache NewCache()
-        => new(Path.Combine(Path.GetTempPath(), $"dsh-paging-cache-{Guid.NewGuid():N}"));
+        => new(TempTree.CreateDirectory("dsh-paging-cache"));
 
     /** 投影缓存的写入是后台任务: 轮询到它出现为止, 不把"文件什么时候落盘"当成被测行为。 */
     private static async Task<ProjectionSnapshot?> WaitForCacheAsync(

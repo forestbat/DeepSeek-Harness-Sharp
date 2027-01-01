@@ -197,7 +197,7 @@ public sealed class ProjectMemoryTests
 
         public Fixture()
         {
-            _root = Path.Combine(Path.GetTempPath(), $"dsh-pmem-{Guid.NewGuid():N}");
+            _root = TempTree.CreateDirectory("dsh-pmem");
             Directory.CreateDirectory(_root);
             MemoryPath = Path.Combine(_root, ".dsh-memory.md");
             var sidecar = Path.Combine(_root, ".dsh-memory");

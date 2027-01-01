@@ -15,7 +15,8 @@ namespace Dsh.Tests;
  * 清单来自在 BuildBoneyard 仓库里做死字段审计的那一次:
  * references 在坐标没落在符号上时返回 total: 0, 差点据此删掉一个有 46 处使用的属性。
  */
-public sealed class LspCoordinateContractTests
+[Collection(LspPluginSurfaceCollection.Name)]
+public sealed class LspCoordinateContractTests(LspPluginSurfaceFixture plugin)
 {
     /** 拿不到编译期语义时也要能验坐标: 这一层不依赖服务器。 */
     private const string Sample = """
@@ -153,7 +154,7 @@ public sealed class LspCoordinateContractTests
         Assert.Equal(new LspPosition(4, 10), position);
     }
 
-    /** 输出坐标是 1-based: 拿 references 的 range.start 原样调 symbol 必须落在同一个符号上。 */
+    /** 基准必须自述: 模型只能从工具自己的说明里知道输出坐标是 1-based 的。 */
     [Fact]
     public void CoordinateDescription_StatesTheSharedBase()
     {
@@ -184,7 +185,7 @@ public sealed class LspCoordinateContractTests
     [Fact]
     public void LanguagePointQueryTools_KeepCharacterOptional()
     {
-        using var surface = LspTestSurface.ForPlugin();
+        var surface = plugin.Surface;
         var pointQueries = surface.Surface.Tools
             .Where(tool => tool.Parameters["required"] is { } required
                 && required.AsArray().Any(item => item!.GetValue<string>() == "line"))
@@ -237,15 +238,62 @@ public sealed class LspCoordinateContractTests
         Assert.Equal("method_declaration", path[1]!["type"]!.GetValue<string>());
     }
 
-    /** diagnostics 与 types 用 wait_ms 等加载, capabilities 用 raw 显式要完整载荷。 */
+    /** 会报 pending 的工具都用同一组开关: wait_ms 等加载, capabilities 用 raw 显式要完整载荷。 */
     [Fact]
     public void WaitingAndRawPayload_AreExplicitOnTheSchema()
     {
         using var surface = LspTestSurface.ForLanguages();
-        foreach (var name in new[] { "diagnostics", "types" })
+        foreach (var name in new[] { "outline", "node", "symbol", "references", "hierarchy", "search", "refactor", "diagnostics", "types" })
         {
             Assert.True(surface.Tool(name).Parameters["properties"]!.AsObject().ContainsKey("wait_ms"), name);
         }
         Assert.True(surface.Tool("capabilities").Parameters["properties"]!.AsObject().ContainsKey("raw"));
+    }
+
+    /** 层级只展开一层: schema 不能留一个被忽略的 depth 开关。 */
+    [Fact]
+    public void Hierarchy_DoesNotAdvertiseAnUnusedDepthSwitch()
+    {
+        using var surface = LspTestSurface.ForLanguages();
+
+        Assert.False(surface.Tool("hierarchy").Parameters["properties"]!.AsObject().ContainsKey("depth"));
+    }
+
+    /** character 只在有 line 的点查询上有意义: 整文件工具不该挂一个没人读的列号。 */
+    [Fact]
+    public void LanguageTools_DoNotAdvertiseCharacterWithoutLine()
+    {
+        var surface = plugin.Surface;
+        var offenders = surface.Surface.Tools
+            .Where(tool => tool.Parameters["properties"] is { } properties
+                && properties.AsObject().ContainsKey("character")
+                && !properties.AsObject().ContainsKey("line"))
+            .Select(tool => tool.Name)
+            .ToArray();
+
+        Assert.Empty(offenders);
+    }
+
+    /** TypeScript / JavaScript 的 flow 只按起始位置定位函数: 不能再强制传被忽略的 end_*。 */
+    [Fact]
+    public void FlowTools_DoNotRequireUnusedRangeEnds()
+    {
+        var surface = plugin.Surface;
+        var flows = surface.Surface.Tools
+            .Where(tool => tool.Name.EndsWith("_flow", StringComparison.Ordinal))
+            .ToArray();
+        if (flows.Length == 0)
+            Assert.Skip("no language adapter exposes a flow tool");
+
+        foreach (var name in new[] { "typescript_flow", "javascript_flow" })
+        {
+            if (!surface.Names.Contains(name))
+                continue;
+            var required = surface.Tool(name).Parameters["required"]!.AsArray()
+                .Select(item => item!.GetValue<string>())
+                .ToArray();
+            Assert.DoesNotContain("end_line", required);
+            Assert.DoesNotContain("end_character", required);
+        }
     }
 }

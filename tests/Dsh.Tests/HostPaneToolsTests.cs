@@ -128,17 +128,7 @@ public sealed class HostPaneToolsTests
         return JsonSerializer.SerializeToElement(value);
     }
 
-    private static async Task WaitUntilAsync(Func<bool> condition, CancellationToken cancellationToken)
-    {
-        var deadline = DateTime.UtcNow + Timeout;
-        while (DateTime.UtcNow < deadline)
-        {
-            if (condition())
-                return;
-            await Task.Delay(50, cancellationToken);
-        }
-        Assert.Fail("the pane catalog was not retracted before the deadline");
-    }
+    private static Task WaitUntilAsync(Func<bool> condition, CancellationToken cancellationToken) => TestWait.RequiredAsync(condition, cancellationToken, Timeout, "the pane catalog was not retracted before the deadline", interval: TimeSpan.FromMilliseconds(50));
 }
 
 

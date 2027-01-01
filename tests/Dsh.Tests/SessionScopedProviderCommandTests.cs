@@ -36,7 +36,7 @@ public sealed class SessionScopedProviderCommandTests
     public async Task ReasoningCommand_ResolvesTheSessionsClientProvider()
     {
         var (llm, commands, agent) = await CreateAgentAsync();
-        using var registration = llm.RegisterSessionAdapter(agent.Id.Value, ProviderId, new SessionAdapter());
+        using var registration = llm.RegisterSessionAdapter(agent.Id.Value, ProviderId, new ScriptedLlmAdapter(ProviderId, models: [Model], reasoning: LlmModelReasoningInfo.FromIds(["low", "high"])));
 
         var execution = await commands.Execute(agent, "/reasoning low", TestContext.Current.CancellationToken);
 
@@ -49,7 +49,7 @@ public sealed class SessionScopedProviderCommandTests
     public async Task ProviderListing_IncludesTheSessionsClientProvider()
     {
         var (llm, _, agent) = await CreateAgentAsync();
-        using var registration = llm.RegisterSessionAdapter(agent.Id.Value, ProviderId, new SessionAdapter());
+        using var registration = llm.RegisterSessionAdapter(agent.Id.Value, ProviderId, new ScriptedLlmAdapter(ProviderId, models: [Model], reasoning: LlmModelReasoningInfo.FromIds(["low", "high"])));
 
         Assert.Contains(llm.ProvidersFor(agent.Id.Value), provider => provider.Id == ProviderId);
         Assert.Contains(llm.ListModels(ProviderId, agent.Id.Value), model => model.Id == Model);
@@ -67,18 +67,4 @@ public sealed class SessionScopedProviderCommandTests
         Assert.Equal("low", composer.SelectedReasoningEffort);
     }
 
-    private sealed class SessionAdapter : LlmAdapter
-    {
-        public override LlmProviderInfo ProviderInfo { get; } = new(ProviderId, "Client Provider");
-
-        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
-
-        public override IReadOnlyList<LlmModelInfo> ListModels() => [new(ProviderId, Model, Model)];
-
-        public override LlmResolvedModelInfo ResolveModel(string model)
-            => new(ProviderId, model, model, Reasoning: LlmModelReasoningInfo.FromIds(["low", "high"]));
-
-        public override IAsyncEnumerable<StreamChunk> Stream(GenerateOptions options, CancellationToken cancellationToken)
-            => throw new NotSupportedException();
-    }
 }

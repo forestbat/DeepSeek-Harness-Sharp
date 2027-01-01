@@ -257,6 +257,8 @@ internal static class PersistenceWiring
                 persistence.SaveSurfaceFold(session.Id, fold);
             // 关闭放在锁外: Close 会回调本类释放句柄登记, 持锁关闭等于把锁交给被调方。
             handle.Close();
+            // 会话关掉了(写句柄已放): 这是后台收拾日志(碎帧合并成粗帧)最合适的时机 —— 下次打开就是粗帧。
+            persistence.CompactInBackground(session.Id);
         });
         void OnPersistenceDeleted(SessionId id) => ctx.Emit(new SessionDeletedNotification(id));
         persistence.Deleted += OnPersistenceDeleted;

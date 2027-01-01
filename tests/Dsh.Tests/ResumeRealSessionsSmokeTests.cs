@@ -45,7 +45,7 @@ public sealed class ResumeRealSessionsSmokeTests
             Assert.Skip($"语料目录 {root} 里可接续的会话不足两个");
         var cancellationToken = TestContext.Current.CancellationToken;
 
-        var home = Path.Combine(Path.GetTempPath(), $"dsh-resume-real-{Guid.NewGuid():N}");
+        var home = TempTree.CreateDirectory("dsh-resume-real");
         Directory.CreateDirectory(home);
         try
         {

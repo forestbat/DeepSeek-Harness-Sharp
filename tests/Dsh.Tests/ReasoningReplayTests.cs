@@ -82,12 +82,7 @@ public sealed class ReasoningReplayTests : IDisposable
         SurfaceOp = surfaceOp,
     };
 
-    private string NewRoot()
-    {
-        var directory = Path.Combine(Path.GetTempPath(), $"dsh-reasoning-replay-{Guid.NewGuid():N}");
-        _roots.Add(directory);
-        return directory;
-    }
+    private string NewRoot() => TempTree.CreateTracked(_roots, "dsh-reasoning-replay");
 
     private static SessionHeader NewHeader(string root) => new()
     {

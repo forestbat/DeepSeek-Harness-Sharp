@@ -166,7 +166,7 @@ public sealed class SettingsRepairTests
     {
         public Fixture(string settings)
         {
-            Root = Path.Combine(Path.GetTempPath(), $"dsh-repair-{Guid.NewGuid():N}");
+            Root = TempTree.CreateDirectory("dsh-repair");
             Directory.CreateDirectory(Root);
             SettingsPath = Path.Combine(Root, "settings.yaml");
             Home = HarnessHome.Resolve(Root);

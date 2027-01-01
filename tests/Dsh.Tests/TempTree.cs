@@ -28,6 +28,14 @@ internal static class TempTree
         return directory;
     }
 
+    /** 建一个临时目录并登记到调用方的清理清单: 交给用例统一删除。 */
+    public static string CreateTracked(List<string> roots, string prefix)
+    {
+        var directory = CreateDirectory(prefix);
+        roots.Add(directory);
+        return directory;
+    }
+
 
     /** 浅目录根(仓库内 .uds): AF_UNIX 路径上限很小(macOS 104, Linux 108), test-homes 的深路径放不下套接字。 */
     private static readonly string SocketRoot = Path.Combine(RepositoryRoot, ".uds");
@@ -69,6 +77,13 @@ internal static class TempTree
         foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
             File.SetAttributes(file, FileAttributes.Normal);
         Directory.Delete(directory, true);
+    }
+
+    /** 逐个删除一批用例根: 某个根删不掉不影响其余根的清理。 */
+    public static void DeleteAll(IEnumerable<string> directories)
+    {
+        foreach (var directory in directories)
+            Delete(directory);
     }
 
     /** 清只读 + 重试删除; 句柄/写盘滞后时不抛异常(交由后续重试或忽略残留)。 */

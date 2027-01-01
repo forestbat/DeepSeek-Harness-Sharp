@@ -166,21 +166,21 @@ public sealed class PluginPermissionTests
         }
         using var chat = new ChatWindow(environment.App.Ctx, environment.Agent, environment.App.Home);
 
-        Type(chat, "/plugins");
-        Press(chat, ConsoleKey.Tab);
+        TuiKeys.Type(chat, "/plugins");
+        TuiKeys.Press(chat, ConsoleKey.Tab);
         var menu = chat.InputPane.CommandMenu!;
         Assert.Equal(CommandMenuState.MenuStage.Subcommand, menu.Stage);
         Assert.Contains(command, menu.Candidates);
 
-        Type(chat, command);
-        Press(chat, ConsoleKey.Tab);
+        TuiKeys.Type(chat, command);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
         Assert.Equal(CommandMenuState.MenuStage.Argument, menu.Stage);
         Assert.Contains(Todo, menu.Candidates);
 
-        Type(chat, "dsh-tool-todo");
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Type(chat, "dsh-tool-todo");
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         Assert.Equal($"/plugins {command} {Todo}", chat.InputPane.Input);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         var permissions = await WaitForPermissionsAsync(environment.App.Home, new PluginPermissions { Read = read, Write = write, Network = network });
         Assert.Equal(new PluginPermissions { Read = read, Write = write, Network = network }, permissions);
     }
@@ -214,13 +214,6 @@ public sealed class PluginPermissionTests
 
     private static string SettingsPath(HarnessHome home) => Path.Combine(home.Root, "settings.yaml");
 
-    private static void Type(ChatWindow chat, string text)
-    {
-        foreach (var character in text)
-            chat.HandleKey(new ConsoleKeyInfo(character, ConsoleKey.NoName, false, false, false));
-    }
 
-    private static void Press(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, false));
 }
 

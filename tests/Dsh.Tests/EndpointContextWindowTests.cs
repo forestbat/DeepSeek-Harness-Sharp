@@ -45,42 +45,29 @@ public sealed class EndpointContextWindowTests
     [Fact]
     public async Task ProbesOnceAndCaches_SoATurnDoesNotHitTheGatewayEveryTime()
     {
-        var handler = new CountingHandler(Payload);
+        var handler = new JsonHttpHandler(Payload);
         using var http = new HttpClient(handler);
         var source = new ModelMetadataReasoningSource("https://gateway.test/v1", "key", http);
 
         Assert.Equal(131072, await source.EnsureContextWindowAsync("deepseek-v4.1-flash-1017", TestContext.Current.CancellationToken));
-        Assert.Equal(1, handler.Requests);
+        Assert.Equal(1, handler.Calls);
         // 缓存命中: 同一个模型再问不再发请求。
         Assert.Equal(131072, await source.EnsureContextWindowAsync("deepseek-v4.1-flash-1017", TestContext.Current.CancellationToken));
-        Assert.Equal(1, handler.Requests);
+        Assert.Equal(1, handler.Calls);
     }
 
     [Fact]
     public async Task ReturnsNull_WhenTheEndpointFails_AndStaysQuietForAWhile()
     {
-        var handler = new CountingHandler(Payload, HttpStatusCode.ServiceUnavailable);
+        var handler = new JsonHttpHandler(Payload, HttpStatusCode.ServiceUnavailable);
         using var http = new HttpClient(handler);
         var source = new ModelMetadataReasoningSource("https://gateway.test/v1", "key", http);
 
         Assert.Null(await source.EnsureContextWindowAsync("deepseek-v4.1-flash-1017", TestContext.Current.CancellationToken));
-        Assert.Equal(1, handler.Requests);
+        Assert.Equal(1, handler.Calls);
         // 网关坏着的时候不能每轮都白等一次探测超时。
         Assert.Null(await source.EnsureContextWindowAsync("deepseek-v4.1-flash-1017", TestContext.Current.CancellationToken));
-        Assert.Equal(1, handler.Requests);
+        Assert.Equal(1, handler.Calls);
     }
 
-    private sealed class CountingHandler(string payload, HttpStatusCode status = HttpStatusCode.OK) : HttpMessageHandler
-    {
-        public int Requests { get; private set; }
-
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            Requests += 1;
-            return Task.FromResult(new HttpResponseMessage(status)
-            {
-                Content = new StringContent(payload, Encoding.UTF8, "application/json")
-            });
-        }
-    }
 }

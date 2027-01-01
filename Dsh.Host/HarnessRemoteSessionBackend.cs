@@ -91,6 +91,9 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             HostModelSelection.BindProvider(runtime, sessionId, provider);
             HostModelSelection.RememberRoute(runtime, sessionId, route);
             runtime.Track(live);
+            // 接上之后(客户端这时要么在取历史要么已经取完)请后端在后台收拾日志: 碎帧合并成预算大小的粗帧。
+            // 有人在按字节取这段日志时后端会收手, 所以这一次打开不受影响; 空闲下来的下一次打开就是粗帧。
+            runtime.Persistence?.CompactInBackground(id);
             return Describe(live);
         }
         AgentHandle handle;
@@ -110,6 +113,7 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         runtime.Track(handle.Agent);
         HostModelSelection.BindProvider(runtime, sessionId, provider);
         HostModelSelection.RememberRoute(runtime, sessionId, route);
+        runtime.Persistence?.CompactInBackground(id);
         return Describe(handle.Agent);
     }
 

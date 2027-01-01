@@ -65,7 +65,13 @@ public class AnthropicReasoningTests
     [Fact]
     public async Task Stream_Sends_Output_Config_Effort()
     {
-        var handler = new CapturingHandler();
+        string? lastBody = null;
+        using var handler = new DelegateHttpHandler(async (request, _) =>
+        {
+            if (request.Content is not null)
+                lastBody = await request.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+            throw new HttpRequestException("captured");
+        });
         var adapter = new AnthropicAdapter("anthropic", "https://example.invalid", "sk-test", ["claude-opus-5"], new HttpClient(handler));
         var options = new GenerateOptions
         {
@@ -82,24 +88,12 @@ public class AnthropicReasoningTests
             }
         });
 
-        Assert.Contains("\"output_config\":{\"effort\":\"max\"}", handler.LastBody);
+        Assert.Contains("\"output_config\":{\"effort\":\"max\"}", lastBody);
     }
 
     private sealed class StubReasoningSource(string model, LlmModelReasoningInfo reasoning) : IModelReasoningSource
     {
         public LlmModelReasoningInfo? ReasoningFor(string candidate)
             => candidate == model ? reasoning : null;
-    }
-
-    private sealed class CapturingHandler : HttpMessageHandler
-    {
-        public string? LastBody { get; private set; }
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            if (request.Content is not null)
-                LastBody = await request.Content.ReadAsStringAsync(cancellationToken);
-            throw new HttpRequestException("captured");
-        }
     }
 }

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json.Nodes;
 using Dsh.Runtime;
 
@@ -104,6 +105,7 @@ public enum LlmCredentialScheme
 public sealed record LlmCredential(
     string Token,
     LlmCredentialScheme Scheme,
+    /** Optional per-credential static headers attached alongside the primary credential header. */
     IReadOnlyDictionary<string, string>? ExtraHeaders = null)
 {
     /** Account grant header name; platform endpoints ignore Authorization when present. */
@@ -111,9 +113,6 @@ public sealed record LlmCredential(
 
     /** API key header name used by native Anthropic API key endpoints. */
     public const string ApiKeyHeaderName = "x-api-key";
-
-    /** Optional per-credential static headers attached alongside the primary credential header. */
-    public IReadOnlyDictionary<string, string>? ExtraHeaders { get; init; } = ExtraHeaders;
 
     /** Optional credential-derived endpoint base URL override (e.g., Copilot proxy endpoint). */
     public string? BaseUrl { get; init; }
@@ -124,7 +123,19 @@ public sealed record LlmCredential(
     /** Optional credential slot key in OAuth storage, used for forced refresh and rate-limit rotation. */
     public string? AccountKey { get; init; }
 
-    /** Writes the credential header and any credential-scoped extra headers onto the request. */
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append(
+            $"Token = ***, Scheme = {Scheme}, ExtraHeaders = {(ExtraHeaders is null ? "null" : $"[{ExtraHeaders.Count} entries]")}, "
+            + $"BaseUrl = {BaseUrl}, AccountId = {AccountId}, AccountKey = {AccountKey}");
+        return true;
+    }
+
+    /**
+     * Writes the credential header and any credential-scoped extra headers onto the request.
+     * An empty token writes no primary header at all (rather than an empty `Authorization: Bearer `),
+     * so unauthenticated local endpoints do not see a malformed credential.
+     */
     public void Apply(HttpRequestMessage request)
     {
         if (Token.Length > 0)

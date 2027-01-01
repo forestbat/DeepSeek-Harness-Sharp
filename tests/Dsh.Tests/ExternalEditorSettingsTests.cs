@@ -7,7 +7,7 @@ public sealed class ExternalEditorSettingsTests
     [Fact]
     public void Settings_ParsesFavoriteAndArguments()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-editor-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-editor");
         Directory.CreateDirectory(root);
         try
         {

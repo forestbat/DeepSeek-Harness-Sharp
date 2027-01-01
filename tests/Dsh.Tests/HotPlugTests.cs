@@ -10,7 +10,7 @@ public sealed class HotPlugTests
     [Fact]
     public async Task PluginManager_RemovesAndReactivatesPlugin()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-hotplug-{Guid.NewGuid():N}");
+        var dir = TempTree.CreateDirectory("dsh-hotplug");
         Directory.CreateDirectory(dir);
         try
         {
@@ -60,7 +60,7 @@ public sealed class HotPlugTests
     [Fact]
     public async Task PluginManager_ReportsUnknownPackage()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-hotplug-{Guid.NewGuid():N}");
+        var dir = TempTree.CreateDirectory("dsh-hotplug");
         Directory.CreateDirectory(dir);
         try
         {
@@ -88,7 +88,7 @@ public sealed class HotPlugTests
     [Fact]
     public async Task PluginManager_AddsDynamicAssemblyAndCollectsItOnRemove()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-hotplug-{Guid.NewGuid():N}");
+        var dir = TempTree.CreateDirectory("dsh-hotplug");
         Directory.CreateDirectory(dir);
         try
         {
@@ -148,7 +148,7 @@ public sealed class HotPlugTests
     [Fact]
     public async Task PluginManager_WritebackKeepsCommentsAndOtherSections()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-hotplug-{Guid.NewGuid():N}");
+        var dir = TempTree.CreateDirectory("dsh-hotplug");
         Directory.CreateDirectory(dir);
         try
         {

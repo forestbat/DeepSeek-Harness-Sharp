@@ -12,7 +12,7 @@ public sealed class PtySessionSubscriptionTests
         using var host = new PtyHost();
         using var session = await host.StartAsync(StartInfo(OutputShell("SNAPMARK")), cancellationToken: TestContext.Current.CancellationToken);
 
-        await ReadUntilAsync(session, "SNAPMARK", TimeSpan.FromSeconds(5));
+        await TestPtyReadUntil.ReadAsync(session, "SNAPMARK", TimeSpan.FromSeconds(5));
 
         using var subscription = session.Subscribe();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -35,8 +35,8 @@ public sealed class PtySessionSubscriptionTests
         var (input, expected) = MarkerCommand();
         await session.WriteAsync(Encoding.UTF8.GetBytes(input), TestContext.Current.CancellationToken);
 
-        Assert.Contains(expected, await ReadUntilAsync(first, expected, TimeSpan.FromSeconds(5)));
-        Assert.Contains(expected, await ReadUntilAsync(second, expected, TimeSpan.FromSeconds(5)));
+        Assert.Contains(expected, await TestPtyReadUntil.ReadAsync(first, expected, TimeSpan.FromSeconds(5)));
+        Assert.Contains(expected, await TestPtyReadUntil.ReadAsync(second, expected, TimeSpan.FromSeconds(5)));
     }
 
     [Fact(Timeout = 5000)]
@@ -75,7 +75,7 @@ public sealed class PtySessionSubscriptionTests
         // 退订后会话仍然可写可读(订阅不拥有会话)。
         var (input, expected) = MarkerCommand();
         await session.WriteAsync(Encoding.UTF8.GetBytes(input), TestContext.Current.CancellationToken);
-        Assert.Contains(expected, await ReadUntilAsync(session, expected, TimeSpan.FromSeconds(5)));
+        Assert.Contains(expected, await TestPtyReadUntil.ReadAsync(session, expected, TimeSpan.FromSeconds(5)));
     }
 
     private static PtyStartInfo StartInfo((string FileName, string[] Arguments) command)
@@ -89,64 +89,12 @@ public sealed class PtySessionSubscriptionTests
 
     /** 先输出标记再驻留的脚本: 订阅要能看到"订阅之后仍在产生"的输出。 */
     private static (string FileName, string[] Arguments) OutputShell(string marker)
-        => OperatingSystem.IsWindows()
-            ? ("cmd.exe", ["/c", $"echo {marker} & ping -n 30 127.0.0.1 > nul"])
-            : ("/bin/sh", ["-c", $"echo {marker}; sleep 30"]);
+        => (TestShell.FileName, TestShell.RunThenWait($"echo {marker}", 30));
 
     private static (string FileName, string[] Arguments) InteractiveShell()
-        => OperatingSystem.IsWindows()
-            // /v:on: 延迟展开, 否则整行在解析时就展开了 %var%。
-            ? ("cmd.exe", ["/v:on"])
-            : ("/bin/sh", []);
+        => (TestShell.FileName, TestShell.Arguments);
 
     /** 一条"只有前台进程真的执行才会出现该输出"的命令(输入的约定标记不是最终输出)。 */
     private static (string Input, string Expected) MarkerCommand()
-        => OperatingSystem.IsWindows()
-            ? ("set /a m=6*7 & echo LIVE-!m!\r", "LIVE-42")
-            : ("echo LIVE-$((6*7))\n", "LIVE-42");
-
-    private static async Task<string> ReadUntilAsync(PtySession session, string marker, TimeSpan timeout)
-    {
-        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        timeoutSource.CancelAfter(timeout);
-        var text = new StringBuilder();
-        var buffer = new byte[1024];
-        try
-        {
-            while (!text.ToString().Contains(marker, StringComparison.Ordinal))
-            {
-                var read = await session.ReadAsync(buffer, timeoutSource.Token);
-                if (read == 0)
-                    break;
-                text.Append(Encoding.UTF8.GetString(buffer, 0, read));
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-
-        return text.ToString();
-    }
-
-    private static async Task<string> ReadUntilAsync(PtySessionSubscription subscription, string marker, TimeSpan timeout)
-    {
-        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        timeoutSource.CancelAfter(timeout);
-        var text = new StringBuilder();
-        try
-        {
-            while (!text.ToString().Contains(marker, StringComparison.Ordinal))
-            {
-                if (!await subscription.Output.WaitToReadAsync(timeoutSource.Token))
-                    break;
-                while (subscription.Output.TryRead(out var chunk))
-                    text.Append(Encoding.UTF8.GetString(chunk));
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-
-        return text.ToString();
-    }
+        => (TestShell.EchoAnswer("LIVE") + TestShell.Enter, "LIVE-42");
 }

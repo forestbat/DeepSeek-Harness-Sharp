@@ -533,6 +533,7 @@ public sealed class MainViewModelTests
         session.Append(new TurnStartPayload(2));
         session.Append(new UserMessagePayload(MessageFactory.CreateUserText("第二轮要被回退")), new SurfaceOp.Append());
         await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        await viewModel.ProjectionCompleted;
         Assert.Contains(viewModel.Messages, message => message.Text.Contains("第二轮要被回退", StringComparison.Ordinal));
         var before = session.Seq;
 
@@ -561,6 +562,7 @@ public sealed class MainViewModelTests
         session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
 
         await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        await viewModel.ProjectionCompleted;
 
         Assert.Collection(
             viewModel.Messages,
@@ -605,6 +607,7 @@ public sealed class MainViewModelTests
         session.Append(new RequestContextPayload("openai-compatible", "deepseek-v4-flash"));
 
         await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        await viewModel.ProjectionCompleted;
 
         var message = Assert.Single(viewModel.Messages);
         Assert.Equal(MessageKind.Context, message.Kind);
@@ -624,6 +627,7 @@ public sealed class MainViewModelTests
         session.Append(new UserMessagePayload(MessageFactory.CreateUserText("你好")), new SurfaceOp.Append());
         session.Append(new TurnStartPayload(1));
         await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        await viewModel.ProjectionCompleted;
 
         MessageViewModel? scrolled = null;
         viewModel.ScrollRequested += message => scrolled = message;
@@ -856,16 +860,7 @@ public sealed class MainViewModelTests
     }
 
     /** 等一个普通条件成立(这条链条上没有集合/属性通知可挂)。 */
-    private static async Task WaitUntilAsync(Func<bool> condition)
-    {
-        for (var attempt = 0; attempt < 1000; attempt++)
-        {
-            if (condition())
-                return;
-            await Task.Delay(5, TestContext.Current.CancellationToken);
-        }
-        Assert.Fail("condition was not reached");
-    }
+    private static Task WaitUntilAsync(Func<bool> condition) => TestWait.RequiredAsync(condition, TestContext.Current.CancellationToken, TimeSpan.FromMilliseconds(5000), "condition was not reached", interval: TimeSpan.FromMilliseconds(5));
     [Fact]
     public async Task Submit_TextMessage_IsRenderedOnceFromSessionEvent() => await HeadlessGui.RunAsync(async () =>
         {
@@ -1024,6 +1019,7 @@ public sealed class MainViewModelTests
         session.Append(new TurnStartPayload(1));
         session.Append(new RequestContextPayload("test", "test-model"));
         await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        await viewModel.ProjectionCompleted;
 
         var filter = viewModel.TraceFilters.First(candidate => candidate.Kind == TraceKind.Context);
         viewModel.SelectTraceFilterCommand.Execute(filter);
@@ -1338,6 +1334,7 @@ public sealed class MainViewModelTests
             new SurfaceOp.Append());
 
         await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        await viewModel.ProjectionCompleted;
 
         var assistant = Assert.Single(viewModel.Messages, message => message.Kind == MessageKind.Assistant);
         Assert.Equal("other-model", assistant.Role);

@@ -31,6 +31,12 @@ public sealed record SessionTextEntry(long Seq, string Type, string Text);
 public sealed record SessionTextScan(IReadOnlyList<SessionTextEntry> Entries, long TotalEvents);
 
 /**
+ * 一份日志里"用户消息与回退"记录的扫描结果(时间轴专用): 只有这两类事件的原始记录, 其余类型一条都不解。
+ * 事件自带记录字节, 调用方可以按 `SessionTimeline` 的口径慢慢筛。TotalEvents 是日志里的事件总条数。
+ */
+public sealed record SessionTimelineScan(IReadOnlyList<SessionEvent> Events, long TotalEvents);
+
+/**
  * 发号凭证的读侧: 会话在**创建事件之前**向它要一个序号, 事件一起床就带最终号。
  *
  * 号必须先定再广播, 而广播又必须早于落盘, 所以"从哪个号开始"不能靠各自内存里的计数 ——
@@ -144,6 +150,15 @@ public interface ISessionPersistence
         CancellationToken cancellationToken = default) => null;
 
     /**
+     * 只扫用户消息与回退记录(时间轴专用): 返回 [0, toSeqExclusive) 内这两类事件的原始记录与日志里的事件总条数。
+     *
+     * 时间轴要的只是"我说过的话"与回退区间, 而流式 chunk 占了日志里的绝大多数事件:
+     * 为它们把整份日志解成事件是不必要的。不支持快速路径的后端返回 null, 调用方退回 Open + Read。
+     */
+    SessionTimelineScan? ScanTimelineEvents(SessionId id, long toSeqExclusive,
+        CancellationToken cancellationToken = default) => null;
+
+    /**
      * 这份会话的日志帧是不是还按写盘预算切着(不是"一事件一帧"的老写法)。
      *
      * 只看帧索引与帧头, 不解压: 后台据此决定要不要重写, 于是"要不要合并"由文件自己回答 —
@@ -157,6 +172,14 @@ public interface ISessionPersistence
      * 与 NeedsReframe 成对使用: 老日志合并之后文件本身就换了布局, 不再需要第二次。
      */
     bool TryReframeStoredLog(SessionId id) => false;
+
+    /**
+     * 请后端在后台把这份日志收拾一遍(碎帧合并成写盘预算大小的粗帧, 空闲时做、遇到读者或写者就让路)。
+     *
+     * 只是"请": 立刻返回, 不阻塞调用方 —— 打开会话的那条路不该为整份重写等下去。
+     * 不支持的后端什么也不做(它们各自在写打开时收, 如 JSONL)。
+     */
+    void CompactInBackground(SessionId id) { }
 
     /**
      * 派生缓存: 上次算出来的表面折叠结果, 只要日志没变短、事件没变少就能接着用。

@@ -121,17 +121,14 @@ public class MouseReportPtyTests
     /** 等输入行实际重绘, 而不是把写入 PTY 后的固定延迟当成应用已处理输入。 */
     private static async Task<string> WaitForInputAsync(PtyTuiHarness harness, string expected)
     {
-        var input = "";
-        for (var attempt = 0; attempt < 100; attempt++)
-        {
-            input = InputRow(harness.ReadScreen()).Trim();
-            if (input.Replace(" ", string.Empty) == expected.Replace(" ", string.Empty))
-                return input;
-            await Task.Delay(100, TestContext.Current.CancellationToken);
-        }
-
-        Assert.Fail($"输入行未重绘为 {expected}: {input}");
-        return input;
+        await TestWait.RequiredAsync(
+            () => InputRow(harness.ReadScreen()).Trim().Replace(" ", string.Empty) == expected.Replace(" ", string.Empty),
+            TestContext.Current.CancellationToken,
+            TimeSpan.FromSeconds(10),
+            $"输入行未重绘为 {expected}",
+            interval: TimeSpan.FromMilliseconds(100),
+            diagnostics: () => $"输入行={InputRow(harness.ReadScreen()).Trim()}");
+        return InputRow(harness.ReadScreen()).Trim();
     }
 
 

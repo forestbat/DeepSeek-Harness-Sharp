@@ -15,37 +15,11 @@ public class SessionAutoRenameTests
     private const string Model = "test-model";
     private const string Title = "蓝色大肥鱼分析";
 
-    private sealed class TitleAdapter : LlmAdapter
-    {
-        public int TitleCalls { get; private set; }
-
-        public override LlmProviderInfo ProviderInfo => new(Provider, "Test Provider");
-
-        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
-
-        public override LlmResolvedModelInfo ResolveModel(string model)
-            => new(Provider, model, model, ContextWindow: 100_000);
-
-        public override async IAsyncEnumerable<StreamChunk> Stream(
-            GenerateOptions options,
-            [EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            string text;
-            if (options.Purpose == GeneratePurpose.SessionTitle)
-            {
-                TitleCalls++;
-                text = Title;
-            }
-            else
-            {
-                text = "hello from the model";
-            }
-            yield return new StreamChunk.BlockStart(0, "text");
-            yield return new StreamChunk.TextDelta(0, text);
-            yield return new StreamChunk.BlockEnd(0, new TextBlock(text));
-            yield return new StreamChunk.Finish(new FinishReason.Stop());
-        }
-    }
+    /** 起名请求回固定标题, 其余请求回一句普通回答; 调用次数从 Requests 里数。 */
+    private static ScriptedLlmAdapter TitleAdapter()
+        => new(Provider,
+            respond: options => TestLlm.TextAnswer(options.Purpose == GeneratePurpose.SessionTitle ? Title : "hello from the model"),
+            contextWindow: 100_000);
 
     [Fact]
     public async Task RenamesSessionAfterFirstCompletedTurn()
@@ -63,13 +37,8 @@ public class SessionAutoRenameTests
                 TestContext.Current.CancellationToken);
 
             var ctx = new Context();
-            _ = new SessionStore(ctx);
-            _ = new SystemPrompt(ctx, new SystemPromptConfig());
-            _ = new ToolRuntime(ctx);
-            var llm = new LlmRuntime(ctx);
-            var agents = new AgentRegistry(ctx);
-            _ = new AgentLoop(ctx);
-            var adapter = new TitleAdapter();
+            var (_, _, llm, agents) = TestAgentRuntime.Compose(ctx);
+            var adapter = TitleAdapter();
             llm.RegisterAdapter([Provider], adapter);
 
             var options = new HarnessOptions(home, Cwd: cwd);
@@ -86,7 +55,7 @@ public class SessionAutoRenameTests
 
             await WaitForTitleAsync(agent, Title);
             Assert.Equal(Title, agent.Session.Header.Title);
-            Assert.Equal(1, adapter.TitleCalls);
+            Assert.Equal(1, adapter.Requests.Count(request => request.Purpose == GeneratePurpose.SessionTitle));
         }
         finally
         {
@@ -113,7 +82,7 @@ public class SessionAutoRenameTests
             using (var app = await HarnessComposer.Compose(new HarnessOptions(home, Cwd: cwd), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime))
             {
                 var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
-                var adapter = new TitleAdapter();
+                var adapter = TitleAdapter();
                 llm.RegisterAdapter([Provider], adapter);
                 var agents = app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
 
@@ -128,7 +97,7 @@ public class SessionAutoRenameTests
 
                 await WaitForTitleAsync(agent, Title);
                 Assert.Equal(Title, agent.Session.Header.Title);
-                Assert.Equal(1, adapter.TitleCalls);
+                Assert.Equal(1, adapter.Requests.Count(request => request.Purpose == GeneratePurpose.SessionTitle));
             }
         }
         finally
@@ -138,11 +107,8 @@ public class SessionAutoRenameTests
     }
 
     /** 持久化层会先写首行兜底标题, 所以盯住模型标题有没有落定, 而不是"标题非空"。 */
-    private static async Task WaitForTitleAsync(AgentLoopAgent agent, string expected)
-    {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (DateTime.UtcNow < deadline
-            && !string.Equals(agent.Session.Header.Title, expected, StringComparison.Ordinal))
-            await Task.Delay(25, TestContext.Current.CancellationToken);
-    }
+    private static Task WaitForTitleAsync(AgentLoopAgent agent, string expected)
+        => TestWait.EventuallyAsync(
+            () => string.Equals(agent.Session.Header.Title, expected, StringComparison.Ordinal),
+            TestContext.Current.CancellationToken, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(25));
 }

@@ -8,7 +8,7 @@ public sealed class HarnessSettingsTests
     [Fact]
     public void LoadsV2SettingsFromHarnessHome()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-settings-v2", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-settings-v2");
         Directory.CreateDirectory(home);
         var path = Path.Combine(home, "settings.yaml");
         File.WriteAllText(path, """
@@ -81,7 +81,7 @@ public sealed class HarnessSettingsTests
     [Fact]
     public void LoadTemplateFailsWhenPublishedFileIsMissing()
     {
-        var missingBase = Path.Combine(Path.GetTempPath(), "dsh-no-templates", Guid.NewGuid().ToString("N"));
+        var missingBase = TempTree.CreateDirectory("dsh-no-templates");
         var error = Assert.Throws<FileNotFoundException>(() => HarnessSettings.LoadTemplate(missingBase));
         Assert.Equal(Path.Combine(missingBase, "Profiles", "Templates", "settings.yaml"), error.FileName);
     }
@@ -101,7 +101,7 @@ public sealed class HarnessSettingsTests
     [Fact]
     public void LoadsPluginsFromBooleanAndMappingForms()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-settings-plugins", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-settings-plugins");
         Directory.CreateDirectory(home);
         var path = Path.Combine(home, "settings.yaml");
         File.WriteAllText(path, """
@@ -137,7 +137,7 @@ public sealed class HarnessSettingsTests
     [Fact]
     public void SavePlugins_ReplacesBlockAndKeepsComments()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-settings-save", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-settings-save");
         Directory.CreateDirectory(home);
         var path = Path.Combine(home, "settings.yaml");
         File.WriteAllText(path, """
@@ -215,7 +215,7 @@ public sealed class HarnessSettingsTests
     [Fact]
     public void Save_KeepsPluginsBlockWhenWritingOtherSections()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-settings-save2", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-settings-save2");
         Directory.CreateDirectory(home);
         var path = Path.Combine(home, "settings.yaml");
         try
@@ -241,7 +241,7 @@ public sealed class HarnessSettingsTests
     {
         if (OperatingSystem.IsWindows())
             return;
-        var home = Path.Combine(Path.GetTempPath(), "dsh-settings-mode", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-settings-mode");
         Directory.CreateDirectory(home);
         var path = Path.Combine(home, "settings.yaml");
         const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
@@ -285,7 +285,7 @@ public sealed class HarnessSettingsTests
     [Fact]
     public void LoadTurnsLegacyRuleListsIntoAnActionableError()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-settings-legacy", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-settings-legacy");
         Directory.CreateDirectory(home);
         File.WriteAllText(Path.Combine(home, "settings.yaml"), """
             safety:

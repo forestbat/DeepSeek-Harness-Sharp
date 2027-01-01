@@ -235,6 +235,9 @@ public static class SessionEventTypes
     public static bool IsSearchableText(string type)
         => type is UserMessage or AssistantMessage or ToolResult;
 
+    /** 带可检索正文的事件类型名单(扫描器按类型挑记录时用同一份)。 */
+    public static readonly string[] SearchableTextTypes = [UserMessage, AssistantMessage, ToolResult];
+
     public static readonly IReadOnlySet<string> SurfaceEligible = new HashSet<string>
     {
         UserMessage, DeveloperMessage, SystemMessage, AssistantMessage, ToolResult, SessionRevertPayload.EventType,

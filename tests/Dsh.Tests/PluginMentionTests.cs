@@ -197,20 +197,20 @@ public sealed class PluginMentionTests
             await agent.WhenIdle();
             using var chat = new ChatWindow(app.Ctx, agent, home);
 
-            Type(chat, "@dsh-tool-todo");
-            var disabledFrame = DrawFrame(chat);
+            TuiKeys.Type(chat, "@dsh-tool-todo");
+            var disabledFrame = TuiFrame.Text(chat, 120, 30);
             Assert.Contains(TodoPackage, disabledFrame);
             Assert.Contains("disabled", disabledFrame);
 
-            Press(chat, ConsoleKey.Enter);
+            TuiKeys.Press(chat, ConsoleKey.Enter);
             Assert.Equal($"@[@deepseek-ai/dsh-tool-todo](dsh-plugin:@deepseek-ai/dsh-tool-todo) ", chat.InputPane.Input);
             Assert.False(chat.InputPane.HasOverlay);
 
             await manager.EnableAsync(TodoPackage);
             chat.InputPane.Input = "";
             chat.InputPane.Cursor = 0;
-            Type(chat, "@dsh-tool-todo");
-            var enabledFrame = DrawFrame(chat);
+            TuiKeys.Type(chat, "@dsh-tool-todo");
+            var enabledFrame = TuiFrame.Text(chat, 120, 30);
             Assert.Contains(TodoPackage, enabledFrame);
             Assert.Contains("enabled", enabledFrame);
         }
@@ -418,30 +418,8 @@ public sealed class PluginMentionTests
         return JsonDocument.Parse(json);
     }
 
-    private static void Type(ChatWindow chat, string text)
-    {
-        foreach (var character in text)
-            chat.HandleKey(new ConsoleKeyInfo(character, ConsoleKey.NoName, false, false, false));
-    }
 
-    private static void Press(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, false));
 
-    private static string DrawFrame(ChatWindow chat)
-    {
-        var layout = LayoutEngine.Calculate(120, 30);
-        var grid = new CellGrid(120, 30);
-        chat.Draw(grid, layout);
-        var lines = new List<string>(grid.Height);
-        for (var y = 0; y < grid.Height; y++)
-        {
-            var chars = new char[grid.Width];
-            for (var x = 0; x < grid.Width; x++)
-                chars[x] = grid[x, y].Character;
-            lines.Add(new string(chars).Replace("\0", ""));
-        }
-        return string.Join('\n', lines);
-    }
 
     private sealed class DelegateDisposable(Func<bool> unregister) : IDisposable
     {

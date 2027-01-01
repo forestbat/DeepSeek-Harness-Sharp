@@ -23,7 +23,7 @@ public sealed class RealAccountRouteSmokeTests
         var grant = new AccountStore(source).ReadGrant(AccountConfig.DefaultPlatformOrigin);
         if (grant is null)
             return;
-        var home = Path.Combine(Path.GetTempPath(), $"dsh-real-account-{Guid.NewGuid():N}");
+        var home = TempTree.CreateDirectory("dsh-real-account");
         Directory.CreateDirectory(home);
         try
         {
