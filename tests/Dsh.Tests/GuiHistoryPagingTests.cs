@@ -93,7 +93,7 @@ public sealed class GuiHistoryPagingTests
         {
             // 写缓存是"打开之后顺手做的"(MainViewModel 不等它), 所以这里要等文件落下来再断言;
             // 紧跟其后就去读是拿时序当同步, 满了机器会随机挂。
-            var saved = await WaitForCacheAsync(cache, id, head.LogLength, total);
+            var saved = await WaitForCacheAsync(cache, id, total);
             Assert.NotNull(saved);
             Assert.Equal(total, saved.NextSeq);
             Assert.Equal(total, saved.TotalEvents);
@@ -172,7 +172,7 @@ public sealed class GuiHistoryPagingTests
                 () => viewModel.Messages.Count(message => message.Kind == MessageKind.User) == 3,
                 () => GuiTestEnvironment.DescribeChatState(viewModel));
             await viewModel.SaveProjectionAsync();
-            var saved = await WaitForCacheAsync(cache, id, long.MaxValue, session.Seq);
+            var saved = await WaitForCacheAsync(cache, id, session.Seq);
             Assert.NotNull(saved);
             Assert.Equal(session.Seq, saved.NextSeq);
             cached = saved;
@@ -209,6 +209,64 @@ public sealed class GuiHistoryPagingTests
     });
 
     /**
+     * 宿主把日志重新切过帧(合并碎帧)之后, 这份日志的字节数会变小: 缓存照样命中, 不整段重放。
+     *
+     * 真实事故: 活跃会话每次打开都会触发后台换帧, 缓存里记的字节数在换帧之后超过了宿主报的字节数,
+     * 这份缓存就被当成"日志回退过"判死 —— 每次重开都从"落后 N 条"开始重放整份日志; 空闲会话不换帧,
+     * 所以只有活动会话反复中招。
+     */
+    [Fact(Timeout = 240000)]
+    public async Task CachedReopen_KeepsTheCacheWhenTheHostReframesItsLogIntoFewerBytes() => await HeadlessGui.RunAsync(async () =>
+    {
+        var probe = new ReframedLogProbe();
+        await using var host = await HarnessHostFixture.CreateAsync("pgl", Ct, decorateBackend: probe.Decorate);
+        var session = host.Environment.Agent.Session;
+        var id = session.Id.Value;
+        for (var turn = 1; turn <= 3; turn += 1)
+            AppendTurn(session, turn, $"第{turn}轮");
+        await FlushAsync(host);
+        var cache = NewCache();
+
+        var first = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, id, Ct, cache);
+        ProjectionSnapshot cached;
+        try
+        {
+            var viewModel = new MainViewModel(host.Environment.App, first);
+            await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
+                () => viewModel.Messages.Count(message => message.Kind == MessageKind.User) == 3,
+                () => GuiTestEnvironment.DescribeChatState(viewModel));
+            await viewModel.SaveProjectionAsync();
+            var saved = await WaitForCacheAsync(cache, id, session.Seq);
+            Assert.NotNull(saved);
+            Assert.Equal(session.Seq, saved.NextSeq);
+            cached = saved;
+        }
+        finally
+        {
+            first.Dispose();
+        }
+
+        AppendTurn(session, 4, "第四轮");
+        await FlushAsync(host);
+        probe.Reframe();
+
+        var second = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, id, Ct, cache);
+        try
+        {
+            Assert.NotNull(second.CachedProjection);
+            Assert.Equal(cached.NextSeq, second.CachedProjection.NextSeq);
+            Assert.Null(second.HistoryIncomplete);
+            Assert.Equal(
+                Enumerable.Range((int)cached.NextSeq, (int)(session.Seq - cached.NextSeq)).Select(index => (long)index),
+                second.Events.Select(sessionEvent => sessionEvent.Seq));
+        }
+        finally
+        {
+            second.Dispose();
+        }
+    });
+
+    /**
      * 投影缓存认"连续前缀", 不认"有缺口的前缀"。
      *
      * 这条判据来自一次真实事故: 887,072 条事件的会话曾把"到 53.8% 为止"的那一份存了下来, 之后每次重开
@@ -227,7 +285,7 @@ public sealed class GuiHistoryPagingTests
             var prefix = Snapshot(nextSeq: 477_300, totalEvents: 477_300);
             await cache.SaveAsync("local", "s-1", ToRequest(prefix), Ct);
             Assert.True(Directory.Exists(cache.PathFor("local", "s-1")), "a contiguous prefix must be written");
-            var loaded = cache.TryLoad("local", "s-1", logLength: 100, totalEvents: 887_072);
+            var loaded = cache.TryLoad("local", "s-1", totalEvents: 887_072);
             Assert.NotNull(loaded);
             Assert.Equal(477_300, loaded.NextSeq);
 
@@ -238,7 +296,7 @@ public sealed class GuiHistoryPagingTests
             var manifest = Path.Combine(cache.PathFor("local", "s-3"), "manifest.json");
             Directory.CreateDirectory(Path.GetDirectoryName(manifest)!);
             await File.WriteAllTextAsync(manifest, "{\"formatVersion\":1,\"nextSeq\":477300,\"contiguous\":false}", Ct);
-            Assert.Null(cache.TryLoad("local", "s-3", logLength: 100, totalEvents: 887_072));
+            Assert.Null(cache.TryLoad("local", "s-3", totalEvents: 887_072));
         }
         finally
         {
@@ -503,11 +561,11 @@ public sealed class GuiHistoryPagingTests
 
     /** 投影缓存的写入是后台任务: 轮询到它出现为止, 不把"文件什么时候落盘"当成被测行为。 */
     private static async Task<ProjectionSnapshot?> WaitForCacheAsync(
-        ProjectionCache cache, string id, long logLength, long total)
+        ProjectionCache cache, string id, long total)
     {
         for (var attempt = 0; attempt < 300; attempt += 1)
         {
-            if (cache.TryLoad(MachineSpec.LocalName, id, logLength, total) is { } saved)
+            if (cache.TryLoad(MachineSpec.LocalName, id, total) is { } saved)
                 return saved;
             await Task.Delay(50);
         }

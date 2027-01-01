@@ -6,7 +6,7 @@ namespace Dsh.Gui.Services;
 
 /**
  * 投影结果的客户端磁盘缓存: 每台机器的每个会话一个目录, 内含清单、按已完成回合追加的不可变块、
- * 活跃尾部与 UI 状态旁车。命中时还原消息与轨迹, 只补缓存之后的日志增量; 版本/修订/连续性/锚点
+ * 活跃尾部与 UI 状态旁车。命中时还原消息与轨迹, 只补缓存之后的日志增量; 版本/条数/连续性/锚点
  * 任一不符都当作未命中回退整段重放。
  *
  * 保存按会话键串行: 新请求合并为最新待写项并取消在途编码; 块只追加新回合, 尾部与 UI 旁车只有变化才写。
@@ -47,8 +47,8 @@ public sealed class ProjectionCache(string root)
         }
     }
 
-    /** 读一份可能命中的缓存: 清单、块、尾部与 UI 旁车任一处损坏或修订不符都返回 null。 */
-    public ProjectionSnapshot? TryLoad(string machine, string sessionId, long logLength, long totalEvents, string variant = "")
+    /** 读一份可能命中的缓存: 清单、块、尾部与 UI 旁车任一处损坏, 或者它记的东西已经超出日志(条数不符)都返回 null。 */
+    public ProjectionSnapshot? TryLoad(string machine, string sessionId, long totalEvents, string variant = "")
     {
         var directory = PathFor(machine, sessionId, variant);
         if (HasPendingDrop(directory))
@@ -57,7 +57,7 @@ public sealed class ProjectionCache(string root)
         {
             if (!File.Exists(Path.Combine(directory, ManifestFileName)))
                 return null;
-            return ReadSnapshot(directory, logLength, totalEvents);
+            return ReadSnapshot(directory, totalEvents);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or FormatException
             or InvalidOperationException or ArgumentException or OverflowException)
@@ -200,14 +200,21 @@ public sealed class ProjectionCache(string root)
     public string PathFor(string machine, string sessionId, string variant = "")
         => Path.Combine(Root, SafeSegment(machine), SafeSegment(variant.Length == 0 ? sessionId : $"{sessionId}.{variant}"));
 
-    private ProjectionSnapshot? ReadSnapshot(string directory, long logLength, long totalEvents)
+    /**
+     * 清单里的字节数只是"取增量时从哪个字节往后读"的提示, 不是新鲜度判据。
+     *
+     * 宿主会合并碎帧重写整份日志的字节布局(见 DatabaseSessionPersistence 的后台收拾): 事件一条不多一条不少,
+     * 字节数却会变小 —— 拿它判"日志变短就是回退了"会把一份完好的缓存判死在活跃会话上(每次重开整段重放)。
+     * 前缀还作不作数由事件总数与末事件锚点决定(见 AnchorMatches); 字节对不上时增量退回按序号取。
+     */
+    private ProjectionSnapshot? ReadSnapshot(string directory, long totalEvents)
     {
         var manifest = ReadManifest(directory);
         if (manifest is null || manifest.FormatVersion != ProjectionChunkCodec.ManifestVersion)
             return null;
         if (!manifest.Contiguous || manifest.NextSeq < 0 || manifest.NextSeq > totalEvents
             || manifest.TotalEvents < 0 || manifest.TotalEvents > totalEvents
-            || manifest.LogLength < 0 || manifest.LogLength > logLength
+            || manifest.LogLength < 0
             || manifest.BlocksEndSeq < 0 || manifest.BlocksEndSeq > manifest.NextSeq)
             return null;
         var messages = new List<MessageSnapshot>();
