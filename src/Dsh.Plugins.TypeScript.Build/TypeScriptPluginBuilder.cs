@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Formats.Tar;
 using System.IO.Compression;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -14,14 +16,17 @@ public sealed record TypeScriptPluginBuildOptions(
     string ContractAssembly,
     string? Entry = null,
     string EsbuildCommand = "npx --yes esbuild",
-    bool VerifyToolchain = false);
+    bool VerifyToolchain = false,
+    string? CacheDirectory = null,
+    bool Hosted = true);
 
 public sealed record TypeScriptPluginBuildResult(
     string Package,
     string OutputDirectory,
     string ManifestPath,
     string ArtifactPath,
-    string EntryPath);
+    string EntryPath,
+    bool CacheHit = false);
 
 /** A fetched plugin source directory; downloaded sources own a workspace that is removed on dispose. */
 public sealed class TypeScriptPluginSource(string directoryPath, string? workspace) : IDisposable
@@ -54,6 +59,22 @@ public static class TypeScriptPluginBuilder
         ["dsh-typert-protocol-remote-info"] = ["@deepseek-ai/dsh-typert-protocol/remote-info"],
     };
 
+    private static readonly Dictionary<string, string[]> NodeDirectCapabilities = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["fs"] = ["read", "write"],
+        ["fs/promises"] = ["read", "write"],
+        ["child_process"] = ["write"],
+        ["http"] = ["network"],
+        ["https"] = ["network"],
+        ["http2"] = ["network"],
+        ["net"] = ["network"],
+        ["tls"] = ["network"],
+        ["dns"] = ["network"],
+        ["dns/promises"] = ["network"],
+        ["dgram"] = ["network"],
+    };
+    private static readonly string[] UnsupportedNodeModules = ["sqlite", "sqlite/promises"];
+
     public static async Task<TypeScriptPluginBuildResult> BuildAsync(TypeScriptPluginBuildOptions options,
         CancellationToken cancellationToken = default)
     {
@@ -71,6 +92,18 @@ public static class TypeScriptPluginBuilder
             SharpTsToolchain.RequireVerified(toolchain);
         var output = Path.GetFullPath(options.OutputDirectory);
         var package = ReadPackage(packageJson, source, options.Entry);
+        RejectNativeNodeAddons(source);
+        string? cacheDirectory = null;
+        string? cacheKey = null;
+        if (!string.IsNullOrWhiteSpace(options.CacheDirectory))
+        {
+            cacheDirectory = Path.GetFullPath(options.CacheDirectory);
+            cacheKey = ComputeCacheKey(source, output, package, options, toolchain);
+            if (TryRestoreCache(Path.Combine(cacheDirectory, cacheKey), output))
+                return new TypeScriptPluginBuildResult(package.Package, output,
+                    Path.Combine(output, TypeScriptPluginManifest.FileName), Path.Combine(output, "Plugin.dll"),
+                    package.EntryPath, CacheHit: true);
+        }
         var stage = Path.Combine(output, $".build-{Guid.NewGuid():N}");
         Directory.CreateDirectory(stage);
         try
@@ -79,16 +112,38 @@ public static class TypeScriptPluginBuilder
             var wrapper = Path.Combine(stage, "entry.ts");
             await File.WriteAllTextAsync(wrapper, WrapperSource(stage, package), cancellationToken).ConfigureAwait(false);
             var bundle = Path.Combine(stage, "bundle.mjs");
-            await RunEsbuildAsync(options.EsbuildCommand, wrapper, bundle, sdk,
-                cancellationToken).ConfigureAwait(false);
+            var metafile = Path.Combine(stage, "bundle.meta.json");
+            try
+            {
+                await RunEsbuildAsync(options.EsbuildCommand, wrapper, bundle, metafile, sdk,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException error) when (error.Message.Contains(".node", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    "TypeScript plugin uses a native Node addon (*.node), which is not supported by the first-version plugin runtime.", error);
+            }
+            NormalizeEsbuildBundle(bundle);
+            var nodeModules = ReadExternalNodeModules(metafile);
+            foreach (var unsupported in UnsupportedNodeModules)
+                if (nodeModules.Contains(unsupported, StringComparer.OrdinalIgnoreCase))
+                    throw new InvalidOperationException(
+                        $"TypeScript plugin uses node:{unsupported}, which is not supported by the first-version plugin runtime; use a host service instead.");
+            var directCapabilities = NodeCapabilities(nodeModules);
             var compiled = Path.Combine(stage, "out");
             Directory.CreateDirectory(compiled);
-            await RunSharpTSAsync(options.SharpTSCompiler, options.ContractAssembly, bundle, compiled,
+            await RunSharpTSAsync(options.SharpTSCompiler, options.ContractAssembly, bundle, compiled, options.Hosted,
                 cancellationToken).ConfigureAwait(false);
             Directory.CreateDirectory(output);
-            foreach (var file in Directory.EnumerateFiles(compiled))
-                File.Copy(file, Path.Combine(output, Path.GetFileName(file)), overwrite: true);
-            var manifest = WriteManifest(output, package, toolchain);
+            var builtFiles = Directory.EnumerateFiles(compiled)
+                .Select(file => Path.GetFileName(file))
+                .ToList();
+            foreach (var file in builtFiles)
+                File.Copy(Path.Combine(compiled, file), Path.Combine(output, file), overwrite: true);
+            var manifest = WriteManifest(output, package, toolchain, directCapabilities);
+            builtFiles.Add(Path.GetFileName(manifest));
+            if (cacheDirectory is not null && cacheKey is not null)
+                StoreCache(Path.Combine(cacheDirectory, cacheKey), output, builtFiles);
             var artifact = Path.Combine(output, "Plugin.dll");
             return new TypeScriptPluginBuildResult(package.Package, output, manifest, artifact, package.EntryPath);
         }
@@ -372,7 +427,7 @@ public static class TypeScriptPluginBuilder
 
     private static string WriteManifest(string output,
         (string Package, string EntryPath, string? ClientEntry, IReadOnlyList<string> Inject) package,
-        SharpTsToolchainCheck toolchain)
+        SharpTsToolchainCheck toolchain, IReadOnlyList<string> directCapabilities)
     {
         var manifest = new JsonObject
         {
@@ -380,6 +435,7 @@ public static class TypeScriptPluginBuilder
             ["package"] = package.Package,
             ["artifact"] = "Plugin.dll",
             ["inject"] = new JsonArray([.. package.Inject.Select(value => JsonValue.Create(value))]),
+            ["directCapabilities"] = new JsonArray([.. directCapabilities.Select(value => JsonValue.Create(value))]),
             ["toolchain"] = new JsonObject
             {
                 ["compiler"] = toolchain.CompilerSlug,
@@ -397,7 +453,329 @@ public static class TypeScriptPluginBuilder
         return path;
     }
 
-    private static async Task RunEsbuildAsync(string esbuild, string entry, string output,
+    /** Packs one built TypeScript plugin directory into a gzip-tar archive without an outer directory. */
+    public static string Pack(string packageDirectory, string archivePath)
+    {
+        var source = Path.GetFullPath(packageDirectory);
+        if (!TypeScriptPluginManifest.ExistsIn(source))
+            throw new InvalidOperationException($"TypeScript plugin directory has no {TypeScriptPluginManifest.FileName}: {source}");
+        var archive = Path.GetFullPath(archivePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(archive)!);
+        var temporary = archive + $".{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var file = File.Create(temporary))
+            using (var gzip = new GZipStream(file, CompressionLevel.Optimal))
+                TarFile.CreateFromDirectory(source, gzip, includeBaseDirectory: false);
+            File.Move(temporary, archive, overwrite: true);
+            return archive;
+        }
+        finally
+        {
+            if (File.Exists(temporary))
+                File.Delete(temporary);
+        }
+    }
+
+    private static string ComputeCacheKey(string source, string output,
+        (string Package, string EntryPath, string? ClientEntry, IReadOnlyList<string> Inject) package,
+        TypeScriptPluginBuildOptions options, SharpTsToolchainCheck toolchain)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        void Add(string value)
+        {
+            hash.AppendData(Encoding.UTF8.GetBytes(value));
+            hash.AppendData([0]);
+        }
+        Add("cache-v1");
+        Add(package.Package);
+        Add(Path.GetRelativePath(source, package.EntryPath).Replace('\\', '/'));
+        Add(package.ClientEntry is null ? "" : Path.GetRelativePath(source, package.ClientEntry).Replace('\\', '/'));
+        Add(string.Join('\n', package.Inject));
+        Add(toolchain.CompilerSha256);
+        Add(toolchain.HostingAbstractionsSha256 ?? "");
+        Add(options.EsbuildCommand);
+        Add(SharpTsToolchain.Sha256(options.ContractAssembly));
+        Add(typeof(TypeScriptPluginBuilder).Assembly.ManifestModule.ModuleVersionId.ToString());
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var outputRoot = Path.TrimEndingDirectorySeparator(output) + Path.DirectorySeparatorChar;
+        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories)
+                     .Where(path => !path.StartsWith(outputRoot, comparison))
+                     .OrderBy(path => path, StringComparer.Ordinal))
+        {
+            var relative = Path.GetRelativePath(source, file).Replace('\\', '/');
+            if (relative.Split('/').Any(segment => segment == ".git" || segment.StartsWith(".build-", StringComparison.Ordinal)))
+                continue;
+            Add(relative);
+            var length = new FileInfo(file).Length;
+            Add(length.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            using var stream = File.OpenRead(file);
+            hash.AppendData(SHA256.HashData(stream));
+        }
+        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+    }
+
+    private static bool TryRestoreCache(string cached, string output)
+    {
+        if (!Directory.Exists(cached)
+            || !File.Exists(Path.Combine(cached, TypeScriptPluginManifest.FileName))
+            || !File.Exists(Path.Combine(cached, "Plugin.dll")))
+            return false;
+        Directory.CreateDirectory(output);
+        foreach (var file in Directory.EnumerateFiles(cached, "*", SearchOption.AllDirectories))
+        {
+            var relative = Path.GetRelativePath(cached, file);
+            var target = Path.Combine(output, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target, overwrite: true);
+        }
+        return true;
+    }
+
+    private static void StoreCache(string cached, string output, IReadOnlyList<string> files)
+    {
+        var parent = Path.GetDirectoryName(cached)!;
+        Directory.CreateDirectory(parent);
+        if (Directory.Exists(cached))
+            return;
+        var temporary = Path.Combine(parent, $".tmp-{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(temporary);
+            foreach (var file in files)
+                File.Copy(Path.Combine(output, file), Path.Combine(temporary, file), overwrite: true);
+            Directory.Move(temporary, cached);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            if (Directory.Exists(temporary))
+                Directory.Delete(temporary, recursive: true);
+            if (!Directory.Exists(cached))
+                throw;
+        }
+    }
+
+    private static void RejectNativeNodeAddons(string source)
+    {
+        string? native;
+        try
+        {
+            native = Directory.EnumerateFiles(source, "*.node", SearchOption.AllDirectories).FirstOrDefault();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+        if (native is not null)
+            throw new InvalidOperationException(
+                $"TypeScript plugin contains a native Node addon ({Path.GetRelativePath(source, native)}), which is not supported by the first-version plugin runtime.");
+    }
+
+    private static IReadOnlyList<string> ReadExternalNodeModules(string metafile)
+    {
+        var modules = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using var document = JsonDocument.Parse(File.ReadAllText(metafile));
+        var root = document.RootElement;
+        foreach (var sectionName in new[] { "inputs", "outputs" })
+        {
+            if (!root.TryGetProperty(sectionName, out var section) || section.ValueKind != JsonValueKind.Object)
+                continue;
+            foreach (var entry in section.EnumerateObject())
+            {
+                if (!entry.Value.TryGetProperty("imports", out var imports) || imports.ValueKind != JsonValueKind.Array)
+                    continue;
+                foreach (var import in imports.EnumerateArray())
+                {
+                    if (!import.TryGetProperty("path", out var pathProperty)
+                        || pathProperty.ValueKind != JsonValueKind.String)
+                        continue;
+                    var path = pathProperty.GetString() ?? "";
+                    if (path.StartsWith("node:", StringComparison.OrdinalIgnoreCase))
+                        modules.Add(path[5..]);
+                    else if (NodeDirectCapabilities.ContainsKey(path) || UnsupportedNodeModules.Contains(path, StringComparer.OrdinalIgnoreCase))
+                        modules.Add(path);
+                }
+            }
+        }
+        return [.. modules.OrderBy(module => module, StringComparer.Ordinal)];
+    }
+
+    /**
+     * SharpTS rejects a bare comma expression directly after return; esbuild emits that form in
+     * its bundled helper functions. Parenthesizing it keeps the JavaScript semantics unchanged.
+     */
+    private static void NormalizeEsbuildBundle(string path)
+    {
+        var source = File.ReadAllText(path);
+        var output = new StringBuilder(source.Length + 16);
+        var index = 0;
+        while (index < source.Length)
+        {
+            var current = source[index];
+            if (current is '\'' or '"')
+            {
+                var end = SkipString(source, index, current);
+                output.Append(source, index, end - index);
+                index = end;
+                continue;
+            }
+            if (current == '`')
+            {
+                var end = SkipTemplate(source, index);
+                output.Append(source, index, end - index);
+                index = end;
+                continue;
+            }
+            if (current == '/' && index + 1 < source.Length && source[index + 1] == '/')
+            {
+                var end = SkipLineComment(source, index);
+                output.Append(source, index, end - index);
+                index = end;
+                continue;
+            }
+            if (current == '/' && index + 1 < source.Length && source[index + 1] == '*')
+            {
+                var end = SkipBlockComment(source, index);
+                output.Append(source, index, end - index);
+                index = end;
+                continue;
+            }
+            if (IsIdentifierPart(current))
+            {
+                var start = index;
+                while (index < source.Length && IsIdentifierPart(source[index]))
+                    index++;
+                var word = source.AsSpan(start, index - start);
+                output.Append(source, start, index - start);
+                if (!(word.SequenceEqual("return") || word.SequenceEqual("throw"))
+                    || (start > 0 && source[start - 1] == '.'))
+                    continue;
+                var expressionStart = index;
+                var end = index;
+                var depth = 0;
+                var hasTopLevelComma = false;
+                while (end < source.Length)
+                {
+                    var value = source[end];
+                    if (value is '\'' or '"')
+                    {
+                        end = SkipString(source, end, value);
+                        continue;
+                    }
+                    if (value == '`')
+                    {
+                        end = SkipTemplate(source, end);
+                        continue;
+                    }
+                    if (value == '/' && end + 1 < source.Length && source[end + 1] == '/')
+                    {
+                        end = SkipLineComment(source, end);
+                        continue;
+                    }
+                    if (value == '/' && end + 1 < source.Length && source[end + 1] == '*')
+                    {
+                        end = SkipBlockComment(source, end);
+                        continue;
+                    }
+                    if (value is '(' or '[' or '{')
+                        depth++;
+                    else if (value is ')' or ']' or '}')
+                    {
+                        if (depth == 0)
+                            break;
+                        depth--;
+                    }
+                    else if (value == ';' && depth == 0)
+                        break;
+                    else if (value == ',' && depth == 0)
+                        hasTopLevelComma = true;
+                    end++;
+                }
+                if (hasTopLevelComma)
+                {
+                    output.Append('(');
+                    output.Append(source, expressionStart, end - expressionStart);
+                    output.Append(')');
+                }
+                else
+                    output.Append(source, expressionStart, end - expressionStart);
+                index = end;
+                continue;
+            }
+            output.Append(current);
+            index++;
+        }
+        if (output.Length != source.Length)
+            File.WriteAllText(path, output.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+    }
+
+    private static bool IsIdentifierPart(char value)
+        => char.IsLetterOrDigit(value) || value is '_' or '$';
+
+    private static int SkipString(string source, int index, char quote)
+    {
+        index++;
+        while (index < source.Length)
+        {
+            if (source[index] == '\\')
+            {
+                index += 2;
+                continue;
+            }
+            if (source[index] == quote)
+                return index + 1;
+            index++;
+        }
+        return index;
+    }
+
+    private static int SkipTemplate(string source, int index)
+    {
+        index++;
+        while (index < source.Length)
+        {
+            if (source[index] == '\\')
+            {
+                index += 2;
+                continue;
+            }
+            if (source[index] == '`')
+                return index + 1;
+            index++;
+        }
+        return index;
+    }
+
+    private static int SkipLineComment(string source, int index)
+    {
+        while (index < source.Length && source[index] is not ('\r' or '\n'))
+            index++;
+        return index;
+    }
+
+    private static int SkipBlockComment(string source, int index)
+    {
+        index += 2;
+        while (index + 1 < source.Length)
+        {
+            if (source[index] == '*' && source[index + 1] == '/')
+                return index + 2;
+            index++;
+        }
+        return source.Length;
+    }
+
+    private static IReadOnlyList<string> NodeCapabilities(IReadOnlyList<string> modules)
+    {
+        var capabilities = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var module in modules)
+            if (NodeDirectCapabilities.TryGetValue(module, out var mapped))
+                foreach (var capability in mapped)
+                    capabilities.Add(capability);
+        return [.. capabilities];
+    }
+
+    private static async Task RunEsbuildAsync(string esbuild, string entry, string output, string metafile,
         IReadOnlyDictionary<string, string> aliases, CancellationToken cancellationToken)
     {
         var arguments = new List<string>
@@ -407,6 +785,7 @@ public static class TypeScriptPluginBuilder
             "--format=esm",
             "--platform=node",
             "--outfile=" + output,
+            "--metafile=" + metafile,
             "--external:dotnet:*",
         };
         foreach (var (module, path) in aliases)
@@ -414,7 +793,7 @@ public static class TypeScriptPluginBuilder
         await RunExternalAsync(esbuild, arguments, cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task RunSharpTSAsync(string compiler, string contract, string entry, string output,
+    private static async Task RunSharpTSAsync(string compiler, string contract, string entry, string output, bool hosted,
         CancellationToken cancellationToken)
     {
         var start = new ProcessStartInfo("dotnet")
@@ -423,11 +802,11 @@ public static class TypeScriptPluginBuilder
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        foreach (var argument in new[]
-                 {
-                     compiler, "--compile", entry, "-t", "dll", "--hosted", "--ref-asm", "--verify", "--checkJs=false",
-                     "-r", contract, "-o", Path.Combine(output, "Plugin.dll"),
-                 })
+        var arguments = new List<string> { compiler, "--compile", entry, "-t", "dll" };
+        if (hosted)
+            arguments.Add("--hosted");
+        arguments.AddRange(["--ref-asm", "--verify", "--checkJs=false", "-r", contract, "-o", Path.Combine(output, "Plugin.dll")]);
+        foreach (var argument in arguments)
             start.ArgumentList.Add(argument);
         var result = await RunAsync(start, cancellationToken).ConfigureAwait(false);
         if (result.ExitCode != 0)

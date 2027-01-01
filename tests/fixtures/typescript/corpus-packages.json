@@ -1,0 +1,162 @@
+{
+  "__6starlong__dsh-backup": {
+    "name": "@6starlong/dsh-backup",
+    "version": "1.0.0"
+  },
+  "__deepwhale-cn__dsh-industry-tax": {
+    "name": "@deepwhale-cn/dsh-industry-tax",
+    "version": "0.1.0"
+  },
+  "__dongasai__running-sessions-float": {
+    "name": "@dongasai/running-sessions-float",
+    "version": "0.9.0"
+  },
+  "__dr-co__dsh-graceful-restart": {
+    "name": "@dr-co/dsh-graceful-restart",
+    "version": "1.7.4"
+  },
+  "__kidlab__dsh-kid-network": {
+    "name": "@kidlab/dsh-kid-network",
+    "version": "0.2.0"
+  },
+  "__liangjiehappy__dsh-plugin-mj7": {
+    "name": "@liangjiehappy/dsh-plugin-mj7",
+    "version": "0.1.15"
+  },
+  "__lidaxi__prompt-enhance": {
+    "name": "@lidaxi/prompt-enhance",
+    "version": "1.5.2"
+  },
+  "__philomelcc__dsh-status-monitor": {
+    "name": "@philomelcc/dsh-status-monitor",
+    "version": "0.1.3"
+  },
+  "__xzhi__dsh-simple-worktree-plus": {
+    "name": "@xzhi/dsh-simple-worktree-plus",
+    "version": "1.2.1"
+  },
+  "dsh-alice-memory": {
+    "name": "dsh-alice-memory",
+    "version": "3.0.0"
+  },
+  "dsh-artcraft-plugin-photocraft": {
+    "name": "dsh-artcraft-plugin-photocraft",
+    "version": "0.2.15"
+  },
+  "dsh-artifacts": {
+    "name": "dsh-artifacts",
+    "version": "0.1.1"
+  },
+  "dsh-balance-badge": {
+    "name": "dsh-balance-badge",
+    "version": "1.0.0"
+  },
+  "dsh-clear-session": {
+    "name": "dsh-clear-session",
+    "version": "0.1.0"
+  },
+  "dsh-cross-session-ref": {
+    "name": "dsh-cross-session-ref",
+    "version": "0.2.1"
+  },
+  "dsh-desktop-toast": {
+    "name": "dsh-desktop-toast",
+    "version": "0.1.2"
+  },
+  "dsh-embedded-workbench": {
+    "name": "dsh-embedded-workbench",
+    "version": "0.9.16"
+  },
+  "dsh-find-plugin": {
+    "name": "dsh-find-plugin",
+    "version": "0.4.0"
+  },
+  "dsh-http-tools": {
+    "name": "dsh-http-tools",
+    "version": "0.1.5"
+  },
+  "dsh-image-rescue": {
+    "name": "dsh-image-rescue",
+    "version": "0.1.0"
+  },
+  "dsh-jev-auto-approve": {
+    "name": "dsh-jev-auto-approve",
+    "version": "0.5.0"
+  },
+  "dsh-job-notify": {
+    "name": "dsh-job-notify",
+    "version": "1.3.3"
+  },
+  "dsh-kolors": {
+    "name": "dsh-kolors",
+    "version": "0.3.3"
+  },
+  "dsh-link-parse": {
+    "name": "dsh-link-parse",
+    "version": "0.1.0"
+  },
+  "dsh-matlab-workbench": {
+    "name": "dsh-matlab-workbench",
+    "version": "0.1.0-beta.2"
+  },
+  "dsh-pet-snakegame": {
+    "name": "dsh-pet-snakegame",
+    "version": "0.1.1"
+  },
+  "dsh-plugin-git-branch": {
+    "name": "dsh-plugin-git-branch",
+    "version": "0.1.6"
+  },
+  "dsh-plugin-notify": {
+    "name": "dsh-plugin-notify",
+    "version": "0.1.1"
+  },
+  "dsh-plugins-scope": {
+    "name": "dsh-plugins-scope",
+    "version": "0.6.4"
+  },
+  "dsh-routerai-balance": {
+    "name": "dsh-routerai-balance",
+    "version": "0.2.3"
+  },
+  "dsh-saturn-ctf": {
+    "name": "dsh-saturn-ctf",
+    "version": "0.3.4"
+  },
+  "dsh-session-cost-board": {
+    "name": "dsh-session-cost-board",
+    "version": "1.0.4"
+  },
+  "dsh-startup-guard": {
+    "name": "dsh-startup-guard",
+    "version": "1.0.0"
+  },
+  "dsh-stitch-mcp": {
+    "name": "dsh-stitch-mcp",
+    "version": "0.6.3"
+  },
+  "dsh-stock-review": {
+    "name": "dsh-stock-review",
+    "version": "0.1.0"
+  },
+  "dsh-supplier-reconciler": {
+    "name": "dsh-supplier-reconciler",
+    "version": "1.0.1"
+  },
+  "dsh-te-prune": {
+    "name": "dsh-te-prune",
+    "version": "0.4.2"
+  },
+  "dsh-tool-defer": {
+    "name": "dsh-tool-defer",
+    "version": "0.1.0"
+  },
+  "dsh-worldquant": {
+    "name": "dsh-worldquant",
+    "version": "0.1.5"
+  },
+  "rulemux-dsh": {
+    "name": "rulemux-dsh",
+    "version": "0.5.3"
+  }
+}

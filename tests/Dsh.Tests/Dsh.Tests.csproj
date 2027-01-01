@@ -201,7 +201,13 @@
     <MakeDir Directories="$(_TypeScriptAlternateOutput)" />
     <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(_SharpTSCompiler)&quot; --compile &quot;$(_TypeScriptFixtureSource)\alternate.ts&quot; -t dll --hosted --ref-asm --verify -r &quot;$(_TypeScriptContract)&quot; -o &quot;$(_TypeScriptAlternateOutput)\Plugin.dll&quot;" />
     <Copy SourceFiles="$(_TypeScriptFixtureSource)\dsh-plugin.json" DestinationFiles="$(_TypeScriptAlternateOutput)\dsh-plugin.json" SkipUnchangedFiles="true" />
-    <WriteLinesToFile File="$(TargetDir)sharpts-compiler.txt" Lines="$(PkgSharpTS)\tools\net10.0\any\SharpTS.dll" Overwrite="true" />
+    <PropertyGroup>
+      <_TypeScriptWorkerOutput>$(TargetDir)typescript-worker</_TypeScriptWorkerOutput>
+    </PropertyGroup>
+    <MakeDir Directories="$(_TypeScriptWorkerOutput)" />
+    <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(_SharpTSCompiler)&quot; --compile &quot;$(_TypeScriptFixtureSource)\worker.minimal.ts&quot; -t dll --hosted --ref-asm --verify -r &quot;$(_TypeScriptContract)&quot; -o &quot;$(_TypeScriptWorkerOutput)\Plugin.dll&quot;" />
+    <Copy SourceFiles="$(_TypeScriptFixtureSource)\worker.dsh-plugin.json" DestinationFiles="$(_TypeScriptWorkerOutput)\dsh-plugin.json" SkipUnchangedFiles="true" />
+    <WriteLinesToFile File="$(TargetDir)sharpts-compiler.txt" Lines="$(_SharpTSCompiler)" Overwrite="true" />
   </Target>
 
 </Project>

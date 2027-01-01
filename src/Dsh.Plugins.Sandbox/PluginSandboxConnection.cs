@@ -1,11 +1,15 @@
 using System.Collections.Concurrent;
+using System.Linq.Expressions;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 using Dsh.Core;
 using Dsh.Plugins;
 using Dsh.Runtime;
 using Dsh.Sandbox;
+using Dsh.Safety;
 using Dsh.Transport;
 using Dsh.Agent;
 using StreamJsonRpc;
@@ -23,7 +27,10 @@ internal sealed class PluginSandboxConnection : IAsyncDisposable
     private readonly SemaphoreSlim _inbound = new(PluginSandboxMethods.MaximumPendingRequests);
     private readonly SemaphoreSlim _outbound = new(PluginSandboxMethods.MaximumPendingRequests);
     private readonly Dictionary<(string Package, int Tool), IDisposable> _tools = [];
+    private readonly Dictionary<(string Package, int Handle), IDisposable> _eventSubscriptions = [];
+    private readonly ConcurrentDictionary<string, EventSlot> _eventSlots = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Invocation> _invocations = new(StringComparer.Ordinal);
+    private int _nextEventHandle;
     private OwnedProcess? _process;
     private Task<OwnedProcess>? _launching;
     private JsonRpcChannel? _peer;
@@ -195,6 +202,27 @@ internal sealed class PluginSandboxConnection : IAsyncDisposable
                 OutputSchema = request.OutputSchema,
                 TimeoutMs = request.TimeoutMs,
                 AgentId = request.AgentId,
+                Render = request.HasRender
+                    ? (arguments, value) => ToolCallback(binding, request.ToolId, "render", arguments, value, null, null)
+                    : null,
+                PresentationMeta = request.HasPresentation
+                    ? (arguments, value) =>
+                    {
+                        var result = ToolCallbackElement(binding, request.ToolId, "presentation", arguments, value, null, null);
+                        return result.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined ? null : result;
+                    }
+                    : null,
+                IsConcurrencySafe = request.HasConcurrencySafe
+                    ? arguments => ToolCallbackElement(binding, request.ToolId, "concurrency", arguments, default, null, null).GetBoolean()
+                    : null,
+                FinalizeContent = request.HasFinalizeContent
+                    ? (execution, result) =>
+                    {
+                        var value = ToolCallbackElement(binding, request.ToolId, "finalize", default, default,
+                            execution, result);
+                        return value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+                    }
+                    : null,
             };
             var lease = binding.Host.RegisterTool(definition,
                 (arguments, execution, signal) => InvokeAsync(binding, request.ToolId, arguments, execution, signal));
@@ -213,15 +241,22 @@ internal sealed class PluginSandboxConnection : IAsyncDisposable
     internal void ReleasePackage(string package)
     {
         IDisposable[] registrations;
+        IDisposable[] subscriptions;
         lock (_sync)
         {
             var keys = _tools.Keys.Where(key => key.Package == package).ToArray();
             registrations = keys.Select(key => _tools[key]).ToArray();
             foreach (var key in keys)
                 _tools.Remove(key);
+            var eventKeys = _eventSubscriptions.Keys.Where(key => key.Package == package).ToArray();
+            subscriptions = eventKeys.Select(key => _eventSubscriptions[key]).ToArray();
+            foreach (var key in eventKeys)
+                _eventSubscriptions.Remove(key);
         }
         foreach (var registration in registrations)
             registration.Dispose();
+        foreach (var subscription in subscriptions)
+            subscription.Dispose();
     }
 
     private async ValueTask<JsonElement> InvokeAsync(PluginSandboxSupervisor.Binding binding, int tool,
@@ -238,7 +273,8 @@ internal sealed class PluginSandboxConnection : IAsyncDisposable
         try
         {
             var result = await SendAsync<JsonElement>(PluginSandboxMethods.Invoke,
-                new PluginSandboxInvokeRequest(binding.Package, tool, arguments, token), linked.Token).ConfigureAwait(false);
+                new PluginSandboxInvokeRequest(binding.Package, tool, arguments, token,
+                    execution is null ? null : PluginCapabilityHost.SerializeExecution(execution)), linked.Token).ConfigureAwait(false);
             _owner.CheckAuthority(_domain, binding.Package);
             return result;
         }
@@ -247,6 +283,12 @@ internal sealed class PluginSandboxConnection : IAsyncDisposable
 
     private async Task<JsonElement> CallHostAsync(PluginSandboxHostCall request, CancellationToken cancellationToken)
     {
+        if (request.Operation == "events.subscribe")
+            return SubscribeEvent(Binding(request.Package), request.Arguments);
+        if (request.Operation == "events.unsubscribe")
+            return UnsubscribeEvent(request.Package, request.Arguments);
+        if (request.Operation == "events.next")
+            return await NextEventAsync(request.Arguments).ConfigureAwait(false);
         var binding = Binding(request.Package);
         if (request.Invocation is not { } token)
             return await binding.Host.CallAsync(request.Operation, request.Arguments,
@@ -256,6 +298,132 @@ internal sealed class PluginSandboxConnection : IAsyncDisposable
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, invocation.Cancellation.Token);
         return await binding.Host.CallAsync(request.Operation, request.Arguments,
             invocation.Execution, linked.Token).ConfigureAwait(false);
+    }
+
+    private JsonElement SubscribeEvent(PluginSandboxSupervisor.Binding binding, JsonElement arguments)
+    {
+        var eventName = arguments.TryGetProperty("event", out var nameProperty) ? nameProperty.GetString() : null;
+        if (string.IsNullOrWhiteSpace(eventName))
+            throw new ArgumentException("events.subscribe requires an event name");
+        var notificationType = TypeScriptPluginRuntime.ResolveEventType(eventName)
+            ?? throw new InvalidOperationException($"event type is not available in this host: {eventName}");
+        var global = !(arguments.TryGetProperty("global", out var globalProperty)
+            && globalProperty.ValueKind == JsonValueKind.False);
+        var prepend = arguments.TryGetProperty("prepend", out var prependProperty)
+            && prependProperty.ValueKind == JsonValueKind.True;
+        var nextType = typeof(Func<ValueTask<object?>>);
+        var delegateType = typeof(Func<,,>).MakeGenericType(notificationType, nextType, typeof(ValueTask<object?>));
+        var notificationParameter = Expression.Parameter(notificationType, "notification");
+        var nextParameter = Expression.Parameter(nextType, "next");
+        var handler = typeof(PluginSandboxConnection).GetMethod(nameof(HandleRemoteEventAsync),
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var body = Expression.Call(Expression.Constant(this), handler,
+            Expression.Constant(binding.Package), Expression.Constant(eventName), Expression.Constant(notificationType),
+            Expression.Convert(notificationParameter, typeof(object)), nextParameter);
+        var compiled = Expression.Lambda(delegateType, body, notificationParameter, nextParameter).Compile();
+        var onWaterfall = typeof(Dsh.Runtime.Events.EventContextExtensions)
+            .GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Single(method => method.Name == "OnWaterfall" && method.GetParameters().Length == 3)
+            .MakeGenericMethod(notificationType);
+        var unsubscribe = (Func<bool>)onWaterfall.Invoke(null,
+            [_owner.Context, compiled, new EventOptions { Global = global, Prepend = prepend }])!;
+        int handle;
+        lock (_sync)
+        {
+            handle = checked(++_nextEventHandle);
+            _eventSubscriptions[(binding.Package, handle)] = new ActionDisposable(() => unsubscribe());
+        }
+        return JsonSerializer.SerializeToElement(new JsonObject { ["ok"] = true, ["handle"] = handle });
+    }
+
+    private JsonElement UnsubscribeEvent(string package, JsonElement arguments)
+    {
+        var handle = arguments.TryGetProperty("handle", out var handleProperty) && handleProperty.TryGetInt32(out var value)
+            ? value
+            : throw new ArgumentException("events.unsubscribe requires a handle");
+        IDisposable? subscription;
+        lock (_sync)
+            subscription = _eventSubscriptions.Remove((package, handle), out var removed) ? removed : null;
+        subscription?.Dispose();
+        return JsonSerializer.SerializeToElement(new JsonObject { ["ok"] = true });
+    }
+
+    private async ValueTask<JsonElement> NextEventAsync(JsonElement arguments)
+    {
+        var id = arguments.TryGetProperty("id", out var idProperty) ? idProperty.GetString() : null;
+        if (id is null || !_eventSlots.TryGetValue(id, out var slot))
+            return JsonSerializer.SerializeToElement(new JsonObject { ["ok"] = false, ["error"] = "no pending event for next()" });
+        try
+        {
+            var value = await slot.Next().ConfigureAwait(false);
+            slot.NextResult = value;
+            return JsonSerializer.SerializeToElement(new JsonObject
+            {
+                ["ok"] = true,
+                ["value"] = TypeScriptPluginRuntime.SerializeWaterfallValue(slot.EventName, value),
+            });
+        }
+        catch (Exception error)
+        {
+            return JsonSerializer.SerializeToElement(new JsonObject { ["ok"] = false, ["error"] = error.Message });
+        }
+    }
+
+    private async ValueTask<object?> HandleRemoteEventAsync(string package, string eventName, Type notificationType,
+        object notification, Func<ValueTask<object?>> next)
+    {
+        var id = $"eventw:{Guid.NewGuid():N}";
+        var slot = new EventSlot(eventName, next);
+        _eventSlots[id] = slot;
+        try
+        {
+            var args = TypeScriptPluginRuntime.EventArguments(eventName, notificationType, notification);
+            var payload = new JsonObject
+            {
+                ["event"] = eventName,
+                ["args"] = args,
+                ["eventId"] = id,
+            }.ToJsonString();
+            var responseJson = await SendAsync<string>(PluginSandboxMethods.Event,
+                new PluginSandboxEventRequest(package, eventName, payload), CancellationToken.None).ConfigureAwait(false);
+            using var response = JsonDocument.Parse(responseJson);
+            var root = response.RootElement;
+            if (!root.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+                throw new InvalidOperationException(root.TryGetProperty("error", out var error)
+                    ? error.GetString() ?? "TypeScript event handler failed"
+                    : "TypeScript event handler failed");
+            if (root.TryGetProperty("result", out var result)
+                && result.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+                return TypeScriptPluginRuntime.ConvertWaterfallResult(eventName, result, slot.NextResult, notification);
+            return slot.NextResult;
+        }
+        catch (Exception error)
+        {
+            _owner.Diagnostic($"TypeScript event {eventName} delivery failed: {error.Message}");
+            return null;
+        }
+        finally
+        {
+            _eventSlots.TryRemove(id, out _);
+        }
+    }
+
+    private string? ToolCallback(PluginSandboxSupervisor.Binding binding, int tool, string kind,
+        JsonElement arguments, JsonElement value, JsonElement? execution, JsonElement? result)
+    {
+        var response = ToolCallbackElement(binding, tool, kind, arguments, value, execution, result);
+        return response.ValueKind == JsonValueKind.String ? response.GetString() : null;
+    }
+
+    private JsonElement ToolCallbackElement(PluginSandboxSupervisor.Binding binding, int tool, string kind,
+        JsonElement arguments, JsonElement value, JsonElement? execution, JsonElement? result)
+    {
+        _owner.CheckAuthority(_domain, binding.Package);
+        var request = new PluginSandboxToolCallbackRequest(binding.Package, tool, kind, arguments,
+            value.ValueKind is JsonValueKind.Undefined ? null : value,
+            execution, result);
+        return SendAsync<JsonElement>(PluginSandboxMethods.ToolCallback, request, CancellationToken.None)
+            .GetAwaiter().GetResult();
     }
 
     private void Log(PluginSandboxLog message)
@@ -356,13 +524,18 @@ internal sealed class PluginSandboxConnection : IAsyncDisposable
     private async Task CleanupAsync()
     {
         IDisposable[] registrations;
+        IDisposable[] subscriptions;
         lock (_sync)
         {
             registrations = _tools.Values.ToArray();
             _tools.Clear();
+            subscriptions = _eventSubscriptions.Values.ToArray();
+            _eventSubscriptions.Clear();
         }
         foreach (var registration in registrations)
             registration.Dispose();
+        foreach (var subscription in subscriptions)
+            subscription.Dispose();
         var peerCleanup = Task.CompletedTask;
         _peer?.Dispose();
         var processCleanup = ReleaseProcessAsync();
@@ -379,5 +552,23 @@ internal sealed class PluginSandboxConnection : IAsyncDisposable
         }
         if (process is not null)
             await process.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private sealed class EventSlot(string eventName, Func<ValueTask<object?>> next)
+    {
+        public string EventName { get; } = eventName;
+        public Func<ValueTask<object?>> Next { get; } = next;
+        public object? NextResult { get; set; }
+    }
+
+    private sealed class ActionDisposable(Action dispose) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                dispose();
+        }
     }
 }

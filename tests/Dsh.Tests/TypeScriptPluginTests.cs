@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Runtime.CompilerServices;
 using Dsh.Agent;
 using Dsh.Boot;
@@ -7,14 +8,16 @@ using Dsh.Interaction;
 using Dsh.Inspection;
 using Dsh.Llm;
 using Dsh.Plugins;
+using Dsh.Plugins.Sandbox;
 using Dsh.Plugins.TypeScript.Build;
 using Dsh.Runtime;
 
 namespace Dsh.Tests;
 
-public sealed class TypeScriptPluginTests
-{
-    private const string Package = "test/typescript-minimal";
+    public sealed class TypeScriptPluginTests
+    {
+        private const string Package = "test/typescript-minimal";
+        private const string WorkerPackage = "test/typescript-worker";
 
     [Fact(Timeout = 60000)]
     public async Task CompiledTypeScriptPlugin_LoadsRegistersToolAndReceivesConfig()
@@ -48,6 +51,12 @@ public sealed class TypeScriptPluginTests
                 && section.Text == "from-ts-assembly");
             var tools = app.Ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)!;
             Assert.NotNull(tools.Get("ts_echo"));
+            var inspectedTools = InspectCatalog.List(app.Ctx, null, InspectCatalog.Tool)["categories"]![0]!["items"]!.AsArray();
+            Assert.Contains(inspectedTools, item => item!["name"]!.GetValue<string>() == "ts_echo");
+            var inspectedEvents = InspectCatalog.List(app.Ctx, null, InspectCatalog.Event)["categories"]![0]!;
+            Assert.True(inspectedEvents["available"]!.GetValue<bool>());
+            Assert.Contains(inspectedEvents["items"]!.AsArray(),
+                item => item!["name"]!.GetValue<string>() == typeof(Dsh.Agent.ToolChangeNotification).Name);
 
             var id = SessionId.Create(Guid.NewGuid().ToString("N"));
             var session = Session.Create(id, null, new SessionHeader
@@ -548,9 +557,13 @@ public sealed class TypeScriptPluginTests
         {
             var source = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "fixtures", "typescript", "package-build");
             var output = Path.Combine(root, "build");
-            var result = await TypeScriptPluginBuilder.BuildAsync(new TypeScriptPluginBuildOptions(
-                source, output, compiler, Path.Combine(AppContext.BaseDirectory, "Dsh.Plugins.TypeScript.Contracts.dll")));
+            var cache = Path.Combine(root, "cache");
+            var options = new TypeScriptPluginBuildOptions(
+                source, output, compiler, Path.Combine(AppContext.BaseDirectory, "Dsh.Plugins.TypeScript.Contracts.dll"),
+                CacheDirectory: cache);
+            var result = await TypeScriptPluginBuilder.BuildAsync(options);
             Assert.Equal("test/built-ts-plugin", result.Package);
+            Assert.False(result.CacheHit);
             Assert.True(File.Exists(result.ManifestPath));
             Assert.True(File.Exists(result.ArtifactPath));
             using (var manifestDocument = JsonDocument.Parse(
@@ -559,7 +572,18 @@ public sealed class TypeScriptPluginTests
                 var toolchain = manifestDocument.RootElement.GetProperty("toolchain");
                 Assert.Equal(SharpTsToolchain.PinnedCommit, toolchain.GetProperty("pinnedCommit").GetString());
                 Assert.Equal(SharpTsToolchain.Sha256(compiler), toolchain.GetProperty("compilerSha256").GetString());
+                var capabilities = manifestDocument.RootElement.GetProperty("directCapabilities")
+                    .EnumerateArray().Select(item => item.GetString()).ToArray();
+                Assert.Contains("read", capabilities);
+                Assert.Contains("write", capabilities);
             }
+            var cached = await TypeScriptPluginBuilder.BuildAsync(options with { OutputDirectory = Path.Combine(root, "build2") });
+            Assert.True(cached.CacheHit);
+            Assert.True(File.Exists(cached.ArtifactPath));
+            var archive = Path.Combine(root, "built-ts-plugin.tar.gz");
+            TypeScriptPluginBuilder.Pack(output, archive);
+            var archiveBytes = await File.ReadAllBytesAsync(archive, TestContext.Current.CancellationToken);
+            Assert.True(archiveBytes.Length > 2 && archiveBytes[0] == 0x1f && archiveBytes[1] == 0x8b);
 
             var plugins = Path.Combine(root, "plugins");
             CopyDirectory(output, Path.Combine(plugins, "built-ts-plugin"));
@@ -622,6 +646,254 @@ public sealed class TypeScriptPluginTests
             await activation.DeactivateAsync();
             Assert.DoesNotContain(DshPluginSettingsRegistry.All(),
                 provider => provider.Package == "test/built-ts-plugin");
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    [Fact(Timeout = 120000)]
+    public async Task TypeScriptBuilder_RejectsUnsupportedNodeSqliteWithClearDiagnostic()
+    {
+        var compilerFile = Path.Combine(AppContext.BaseDirectory, "sharpts-compiler.txt");
+        if (!File.Exists(compilerFile))
+            Assert.Skip("SharpTS compiler path was not generated.");
+        var compiler = (await File.ReadAllTextAsync(compilerFile, TestContext.Current.CancellationToken)).Trim();
+        if (!File.Exists(compiler))
+            Assert.Skip("SharpTS compiler binary is unavailable.");
+        if (!CommandExists("npx"))
+            Assert.Skip("npx is not installed.");
+        var root = TempTree.CreateDirectory("ts-builder-sqlite");
+        try
+        {
+            var source = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "fixtures", "typescript", "package-sqlite");
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => TypeScriptPluginBuilder.BuildAsync(
+                new TypeScriptPluginBuildOptions(source, Path.Combine(root, "build"), compiler,
+                    Path.Combine(AppContext.BaseDirectory, "Dsh.Plugins.TypeScript.Contracts.dll"))));
+            Assert.Contains("node:sqlite", error.Message);
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    [Fact(Timeout = 120000)]
+    public async Task TypeScriptBuilder_CompilesNodeModuleImportMetaDynamicImportAndTopLevelAwait()
+    {
+        var compilerFile = Path.Combine(AppContext.BaseDirectory, "sharpts-compiler.txt");
+        if (!File.Exists(compilerFile))
+            Assert.Skip("SharpTS compiler path was not generated.");
+        var compiler = (await File.ReadAllTextAsync(compilerFile, TestContext.Current.CancellationToken)).Trim();
+        if (!File.Exists(compiler))
+            Assert.Skip("SharpTS compiler binary is unavailable.");
+        if (!SharpTsToolchainCheck.Inspect(compiler).Verified)
+            Assert.Skip("Node module features require the pinned SharpTS compiler.");
+        if (!CommandExists("npx"))
+            Assert.Skip("npx is not installed.");
+        var root = TempTree.CreateDirectory("ts-builder-node-features");
+        try
+        {
+            var source = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "fixtures", "typescript", "package-node-features");
+            var output = Path.Combine(root, "build");
+            var result = await TypeScriptPluginBuilder.BuildAsync(new TypeScriptPluginBuildOptions(
+                source, output, compiler, Path.Combine(AppContext.BaseDirectory, "Dsh.Plugins.TypeScript.Contracts.dll"),
+                VerifyToolchain: true));
+            var plugins = Path.Combine(root, "plugins");
+            CopyDirectory(output, Path.Combine(plugins, "node-features-ts-plugin"));
+            var home = new HarnessHome(Path.Combine(root, "home"));
+            Directory.CreateDirectory(home.Root);
+            await File.WriteAllTextAsync(home.SettingsFile, """
+                safety:
+                  autoApprove: true
+                """, TestContext.Current.CancellationToken);
+            using var app = await ConfigBoot.Compose(
+                new HarnessOptions(home, Cwd: root, PluginsDirectory: plugins),
+                global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            var activation = app.Composition!.Find(result.Package);
+            Assert.NotNull(activation);
+            Assert.True(activation.State == ActivationState.Active, activation.Error);
+            var tools = app.Ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)!;
+            Assert.NotNull(tools.Get("node_features"));
+            var id = SessionId.Create(Guid.NewGuid().ToString("N"));
+            var session = Session.Create(id, null, new SessionHeader
+            {
+                Version = SessionHeader.SessionFormatVersion, Id = id, Cwd = root, CreatedAt = 0, IsSeeded = false,
+            });
+            using var agent = new AgentLoopAgent(app.Ctx, id, new AgentOptions(), session, _ => 0);
+            var toolResult = await tools.Execute(new ToolExecutionInput
+            {
+                Name = "node_features",
+                Arguments = JsonSerializer.SerializeToElement(new { }),
+                Agent = agent,
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = TestContext.Current.CancellationToken,
+            });
+            Assert.False(toolResult.IsError, string.Concat(toolResult.Content.OfType<TextBlock>().Select(block => block.Text)));
+            Assert.Equal("tla|function|string|true|dynamic",
+                string.Concat(toolResult.Content.OfType<TextBlock>().Select(block => block.Text)));
+            await activation.DeactivateAsync();
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    [Fact(Timeout = 120000)]
+    public async Task TypeScriptBuilder_LoadsNonHostedFallbackThroughProgramMain()
+    {
+        var compilerFile = Path.Combine(AppContext.BaseDirectory, "sharpts-compiler.txt");
+        if (!File.Exists(compilerFile))
+            Assert.Skip("SharpTS compiler path was not generated.");
+        var compiler = (await File.ReadAllTextAsync(compilerFile, TestContext.Current.CancellationToken)).Trim();
+        if (!File.Exists(compiler))
+            Assert.Skip("SharpTS compiler binary is unavailable.");
+        if (!CommandExists("npx"))
+            Assert.Skip("npx is not installed.");
+        var root = TempTree.CreateDirectory("ts-builder-fallback");
+        try
+        {
+            var source = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "fixtures", "typescript", "package-fallback");
+            var output = Path.Combine(root, "build");
+            var result = await TypeScriptPluginBuilder.BuildAsync(new TypeScriptPluginBuildOptions(
+                source, output, compiler, Path.Combine(AppContext.BaseDirectory, "Dsh.Plugins.TypeScript.Contracts.dll"),
+                Hosted: false));
+            var plugins = Path.Combine(root, "plugins");
+            CopyDirectory(output, Path.Combine(plugins, "fallback-ts-plugin"));
+            var home = new HarnessHome(Path.Combine(root, "home"));
+            Directory.CreateDirectory(home.Root);
+            await File.WriteAllTextAsync(home.SettingsFile, """
+                safety:
+                  autoApprove: true
+                """, TestContext.Current.CancellationToken);
+            using var app = await ConfigBoot.Compose(
+                new HarnessOptions(home, Cwd: root, PluginsDirectory: plugins),
+                global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            var activation = app.Composition!.Find(result.Package);
+            Assert.NotNull(activation);
+            Assert.True(activation.State == ActivationState.Active, activation.Error);
+            var tools = app.Ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)!;
+            Assert.NotNull(tools.Get("fallback_echo"));
+            var id = SessionId.Create(Guid.NewGuid().ToString("N"));
+            var session = Session.Create(id, null, new SessionHeader
+            {
+                Version = SessionHeader.SessionFormatVersion, Id = id, Cwd = root, CreatedAt = 0, IsSeeded = false,
+            });
+            using var agent = new AgentLoopAgent(app.Ctx, id, new AgentOptions(), session, _ => 0);
+            var toolResult = await tools.Execute(new ToolExecutionInput
+            {
+                Name = "fallback_echo",
+                Arguments = JsonSerializer.SerializeToElement(new { text = "ok" }),
+                Agent = agent,
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = TestContext.Current.CancellationToken,
+            });
+            Assert.False(toolResult.IsError, string.Concat(toolResult.Content.OfType<TextBlock>().Select(block => block.Text)));
+            Assert.Equal("fallback:ok", string.Concat(toolResult.Content.OfType<TextBlock>().Select(block => block.Text)));
+            await activation.DeactivateAsync();
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task CompiledTypeScriptPlugin_DirectCapabilitiesRespectPermissions()
+    {
+        var root = TempTree.CreateDirectory("ts-plugin-direct-capabilities");
+        try
+        {
+            var plugins = Path.Combine(root, "plugins");
+            var package = Path.Combine(plugins, "typescript-minimal");
+            CopyDirectory(Path.Combine(AppContext.BaseDirectory, "typescript-fixture"), package);
+            var manifestPath = Path.Combine(package, TypeScriptPluginManifest.FileName);
+            var manifest = JsonNode.Parse(await File.ReadAllTextAsync(manifestPath, TestContext.Current.CancellationToken))!.AsObject();
+            manifest["directCapabilities"] = new JsonArray("read");
+            await File.WriteAllTextAsync(manifestPath, manifest.ToJsonString(), TestContext.Current.CancellationToken);
+            var home = new HarnessHome(Path.Combine(root, "home"));
+            Directory.CreateDirectory(home.Root);
+            await File.WriteAllTextAsync(home.SettingsFile, """
+                safety:
+                  autoApprove: true
+                plugins:
+                  "test/typescript-minimal":
+                    permissions:
+                      read: false
+                """, TestContext.Current.CancellationToken);
+            using var app = await ConfigBoot.Compose(
+                new HarnessOptions(home, Cwd: root, PluginsDirectory: plugins),
+                global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            var activation = app.Composition!.Find(Package);
+            Assert.NotNull(activation);
+            Assert.Equal(ActivationState.Failed, activation.State);
+            Assert.Contains("read permission is denied", activation.Error ?? "", StringComparison.OrdinalIgnoreCase);
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    [Fact(Timeout = 120000)]
+    [Trait("Category", "SandboxNative")]
+    public async Task CompiledTypeScriptPlugin_RunsInSandboxWorker()
+    {
+        await SandboxTestBackend.RequireAsync();
+        var root = TempTree.CreateDirectory("ts-plugin-sandbox-worker");
+        try
+        {
+            var plugins = Path.Combine(root, "plugins");
+            CopyDirectory(Path.Combine(AppContext.BaseDirectory, "typescript-worker"),
+                Path.Combine(plugins, "typescript-worker"));
+            var home = new HarnessHome(Path.Combine(root, "home"));
+            Directory.CreateDirectory(home.Root);
+            await File.WriteAllTextAsync(home.SettingsFile, """
+                safety:
+                  autoApprove: true
+                sandbox:
+                  enabled: true
+                """, TestContext.Current.CancellationToken);
+            var input = Path.Combine(root, "worker-input.txt");
+            await File.WriteAllTextAsync(input, "worker host file", TestContext.Current.CancellationToken);
+            using var app = await ConfigBoot.Compose(
+                new HarnessOptions(home, Cwd: root, PluginsDirectory: plugins),
+                PluginSandboxModule.CreateRuntime);
+            var activation = app.Composition!.Find(WorkerPackage);
+            Assert.NotNull(activation);
+            Assert.True(activation.State == ActivationState.Active, activation.Error);
+            var tools = app.Ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)!;
+            Assert.NotNull(tools.Get("worker_echo"));
+            Assert.NotNull(tools.Get("worker_event"));
+            Assert.NotNull(tools.Get("worker_fs_read"));
+            Assert.NotNull(tools.Get("worker_direct_fs"));
+            var id = SessionId.Create(Guid.NewGuid().ToString("N"));
+            var session = Session.Create(id, null, new SessionHeader
+            {
+                Version = SessionHeader.SessionFormatVersion, Id = id, Cwd = root, CreatedAt = 0, IsSeeded = false,
+            });
+            using var agent = new AgentLoopAgent(app.Ctx, id, new AgentOptions(), session, _ => 0);
+            async Task<string> Run(string name, object arguments)
+            {
+                var result = await tools.Execute(new ToolExecutionInput
+                {
+                    Name = name,
+                    Arguments = JsonSerializer.SerializeToElement(arguments),
+                    Agent = agent,
+                    CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                    Signal = TestContext.Current.CancellationToken,
+                });
+                Assert.False(result.IsError, string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text)));
+                return string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text));
+            }
+            Assert.Equal("worker:hi", await Run("worker_echo", new { text = "hi" }));
+            Assert.Equal("none", await Run("worker_event", new { }));
+            var sessionEvent = session.Append(new TurnStartPayload(1));
+            await app.Ctx.Parallel(new SessionEventNotification(session, sessionEvent));
+            Assert.Equal($"{id.Value}|turn/start", await Run("worker_event", new { }));
+            var blocked = await tools.Execute(new ToolExecutionInput
+            {
+                Name = "worker_echo",
+                Arguments = JsonSerializer.SerializeToElement(new { text = "blocked" }),
+                Agent = agent,
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Signal = TestContext.Current.CancellationToken,
+            });
+            Assert.True(blocked.IsError);
+            Assert.Contains("blocked by worker ts",
+                string.Concat(blocked.Content.OfType<TextBlock>().Select(block => block.Text)));
+            Assert.Equal("worker host file", await Run("worker_fs_read", new { path = input }));
+            var direct = await Run("worker_direct_fs", new { path = input });
+            Assert.DoesNotContain("worker host file", direct);
+            await activation.DeactivateAsync();
+            Assert.Null(tools.Get("worker_echo"));
         }
         finally { TempTree.Delete(root); }
     }

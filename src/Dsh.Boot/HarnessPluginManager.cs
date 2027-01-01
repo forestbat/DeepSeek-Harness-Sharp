@@ -167,17 +167,26 @@ public sealed class HarnessPluginManager : IDisposable
         var installDirectory = _installedDirectories.GetValueOrDefault(package);
         var installed = IsInstalledPackage(package, descriptor, artifactPath, installDirectory);
         var status = installed ? DescribeState(package, setting, includeActivationError: false) : "not-installed";
+        TypeScriptPluginManifest? manifest = null;
+        if (descriptor?.Form == PluginForm.CompiledTypeScript)
+        {
+            var directory = installDirectory ?? (artifactPath is null ? null : Path.GetDirectoryName(artifactPath));
+            if (directory is not null)
+                manifest = TypeScriptPluginManifest.TryRead(directory, out _);
+        }
         return new InstalledPluginMetadata(
             Package: package,
             Name: null,
             Installed: installed,
             Enabled: installed && (setting?.Enabled ?? true),
             Status: status,
-            Form: installed ? FormatPluginForm(form) : null,
+            Form: installed ? FormatForm(form) : null,
             Entry: installed ? descriptor?.Entry : null,
             ArtifactPath: artifactPath,
             InstallDirectory: installDirectory,
-            ManifestPath: installed && includePaths ? ResolveManifestPath(artifactPath, installDirectory) : null);
+            ManifestPath: installed && includePaths ? ResolveManifestPath(artifactPath, installDirectory) : null,
+            IgnoredClientEntry: manifest?.ClientEntry,
+            DirectCapabilities: manifest?.DirectCapabilities);
     }
 
     private bool IsInstalledPackage(string package, PluginDescriptor? descriptor, string? artifactPath, string? installDirectory)
@@ -210,7 +219,8 @@ public sealed class HarnessPluginManager : IDisposable
         return HasLeakedPackage(package) ? $"{line}, leaked" : line;
     }
 
-    private static string? FormatPluginForm(PluginForm? form) => form switch
+    /** Stable lower-case plugin form labels shared by CLI and plugin listings. */
+    public static string? FormatForm(PluginForm? form) => form switch
     {
         PluginForm.CompiledIn => "compiled-in",
         PluginForm.ManagedAssembly => "managed-assembly",
@@ -1077,13 +1087,7 @@ public sealed class HarnessPluginManager : IDisposable
 
     private static string FormName(PluginDescriptor descriptor)
     {
-        var form = descriptor.Form switch
-        {
-            PluginForm.CompiledIn => "compiled-in",
-            PluginForm.ManagedAssembly => "managed-assembly",
-            PluginForm.CompiledTypeScript => "compiled-typescript",
-            _ => "native-library",
-        };
+        var form = FormatForm(descriptor.Form) ?? descriptor.Form.ToString();
         return descriptor.Capabilities.HasFlag(PluginCapabilities.Unload) ? $"{form}, reclaimable" : form;
     }
 

@@ -13,7 +13,9 @@ public sealed record InstalledPluginMetadata(
     string? Entry,
     string? ArtifactPath,
     string? InstallDirectory,
-    string? ManifestPath);
+    string? ManifestPath,
+    string? IgnoredClientEntry = null,
+    IReadOnlyList<string>? DirectCapabilities = null);
 
 /** Canonical formatting and parsing for `@[label](dsh-plugin:<package>)` and bare `@<package>` plugin references. */
 public static partial class PluginMentionCodec

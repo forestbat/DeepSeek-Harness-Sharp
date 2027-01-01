@@ -22,6 +22,8 @@ internal sealed class PluginSandboxSupervisor(Context context, PluginExecutionEn
     private Domain? _domain;
     private bool _disposed;
 
+    internal Context Context => context;
+
     internal sealed class Domain
     {
         internal string Directory { get; } = System.IO.Directory.CreateTempSubdirectory("dsh-plugin-worker-").FullName;

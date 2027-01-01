@@ -94,7 +94,7 @@ namespace Dsh.Safety;
             }, definition.PresentationMeta);
         }
 
-        private static JsonElement SerializeExecution(ToolExecution execution)
+        public static JsonElement SerializeExecution(ToolExecution execution)
         {
             var payload = new JsonObject
             {

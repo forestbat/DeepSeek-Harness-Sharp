@@ -31,9 +31,10 @@ internal static class TypeScriptPluginPackage
         try
         {
             var assembly = context.LoadManagedAssembly(artifactPath);
-            if (assembly.GetCustomAttributes(typeof(SharpTSHostedProgramAttribute), inherit: false).Length == 0)
+            var hosted = assembly.GetCustomAttributes(typeof(SharpTSHostedProgramAttribute), inherit: false).Length > 0;
+            if (!hosted && FindFallbackMain(assembly) is null)
                 return TypeScriptPluginLoad.Skip(artifactPath,
-                    "制品不是 SharpTS hosted TypeScript 插件(缺少 SharpTSHostedProgramAttribute)");
+                    "制品不是 SharpTS hosted TypeScript 插件(缺少 SharpTSHostedProgramAttribute)且缺少 $Program.Main 入口");
             var descriptor = PluginDescriptor.For(manifest.Package, PluginForm.CompiledTypeScript) with
             {
                 Entry = manifest.Entry,
@@ -85,5 +86,11 @@ internal static class TypeScriptPluginPackage
             skipped = $"{error.Message} ({artifactPath})";
         }
     }
+
+    private static System.Reflection.MethodInfo? FindFallbackMain(System.Reflection.Assembly assembly)
+        => assembly.GetType("$Program")?.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)
+            .FirstOrDefault(method => method.Name == "Main"
+                && (method.GetParameters().Length == 0
+                    || method.GetParameters() is [{ ParameterType: var parameter }] && parameter == typeof(string[])));
 
 }

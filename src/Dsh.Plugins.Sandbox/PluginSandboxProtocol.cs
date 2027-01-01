@@ -17,6 +17,8 @@ internal static class PluginSandboxMethods
     internal const string UnregisterTool = "sandbox/unregisterTool";
     internal const string HostCall = "sandbox/hostCall";
     internal const string Log = "sandbox/log";
+    internal const string ToolCallback = "sandbox/toolCallback";
+    internal const string Event = "sandbox/event";
     internal const int MaximumFrameBytes = PluginHostOperations.MaximumFrameBytes;
     internal const int MaximumTools = PluginHostOperations.MaximumTools;
     internal const int MaximumPendingRequests = 16;
@@ -31,11 +33,16 @@ public sealed record PluginSandboxMetadata(string Package, PluginForm Form, stri
 public sealed record PluginSandboxInspection(PluginSandboxMetadata[] Packages, string[] Errors, bool Released = true);
 public sealed record PluginSandboxLoadRequest(string? ArtifactPath, string Package, JsonElement Configuration);
 public sealed record PluginSandboxUnloadRequest(string Package);
-public sealed record PluginSandboxInvokeRequest(string Package, int ToolId, JsonElement Arguments, string Invocation);
+public sealed record PluginSandboxInvokeRequest(string Package, int ToolId, JsonElement Arguments, string Invocation,
+    JsonElement? Execution = null);
 public sealed record PluginSandboxToolRequest(string Package, int ToolId, string Name, string Description, JsonElement Parameters,
-    JsonElement? OutputSchema = null, long? TimeoutMs = null, string? AgentId = null);
+    JsonElement? OutputSchema = null, long? TimeoutMs = null, string? AgentId = null,
+    bool HasRender = false, bool HasPresentation = false, bool HasConcurrencySafe = false, bool HasFinalizeContent = false);
 public sealed record PluginSandboxUnregisterTool(string Package, int ToolId);
 public sealed record PluginSandboxHostCall(string Package, string? Invocation, string Operation, JsonElement Arguments);
+public sealed record PluginSandboxToolCallbackRequest(string Package, int ToolId, string Kind, JsonElement Arguments,
+    JsonElement? Value = null, JsonElement? Execution = null, JsonElement? Result = null);
+public sealed record PluginSandboxEventRequest(string Package, string EventName, string PayloadJson);
 public sealed record PluginSandboxLog(string Package, int Level, string Message);
 public sealed record PluginSandboxAck(bool Success = true);
 
@@ -50,6 +57,8 @@ public sealed record PluginSandboxAck(bool Success = true);
 [JsonSerializable(typeof(PluginSandboxToolRequest))]
 [JsonSerializable(typeof(PluginSandboxUnregisterTool))]
 [JsonSerializable(typeof(PluginSandboxHostCall))]
+[JsonSerializable(typeof(PluginSandboxToolCallbackRequest))]
+[JsonSerializable(typeof(PluginSandboxEventRequest))]
 [JsonSerializable(typeof(PluginSandboxLog))]
 [JsonSerializable(typeof(PluginSandboxAck))]
 // JSON-RPC 外壳本身也要这两样: 错误数据与原始 JSON 载荷, 缺了会让应答序列化失败并把连接带走。

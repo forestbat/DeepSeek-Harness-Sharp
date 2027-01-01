@@ -10,7 +10,8 @@ public sealed record TypeScriptPluginManifest(
     IReadOnlyList<string> Inject,
     string? Entry = null,
     string? Version = null,
-    string? ClientEntry = null)
+    string? ClientEntry = null,
+    IReadOnlyList<string>? DirectCapabilities = null)
 {
     public const string FileName = "dsh-plugin.json";
     public const int CurrentSchemaVersion = 1;
@@ -80,8 +81,20 @@ public sealed record TypeScriptPluginManifest(
             failure = injectFailure;
             return null;
         }
+        var directCapabilities = ReadStrings(root, "directCapabilities", out var capabilityFailure);
+        if (capabilityFailure is not null)
+        {
+            failure = capabilityFailure;
+            return null;
+        }
+        if (directCapabilities.Any(value => value is not ("read" or "write" or "network")))
+        {
+            failure = $"{FileName} 的 directCapabilities 只允许 read/write/network";
+            return null;
+        }
         return new TypeScriptPluginManifest(version, package, artifact, inject,
-            OptionalString(root, "entry"), OptionalString(root, "version"), OptionalString(root, "clientEntry"));
+            OptionalString(root, "entry"), OptionalString(root, "version"), OptionalString(root, "clientEntry"),
+            directCapabilities);
     }
 
     private static bool TryString(JsonElement root, string name, out string value)

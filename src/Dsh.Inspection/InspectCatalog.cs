@@ -10,7 +10,7 @@ using Dsh.Agent;
 
 namespace Dsh.Inspection;
 
-/** Public read-only service, configuration and tool inspection, with event inspection explicitly unavailable. */
+/** Public read-only service, event, configuration and tool inspection. */
 public static class InspectCatalog
 {
     public const string Service = "service";
@@ -21,9 +21,6 @@ public static class InspectCatalog
     public const int MaxDetailLength = 160;
 
     public static readonly IReadOnlyList<string> Categories = [Service, Event, Config, Tool];
-
-    private const string EventUnavailable =
-        "the event category is not wired yet; Context.EventSubscriptions already exposes a public read-only subscription snapshot";
 
     public static JsonObject List(Context ctx, ScopeKey? scope, string? category)
     {
@@ -41,7 +38,7 @@ public static class InspectCatalog
         => category switch
         {
             Service => ServiceQuery(ctx, name),
-            Event => throw new InvalidOperationException(EventUnavailable),
+            Event => EventQuery(ctx, name),
             Config => ConfigQuery(ctx, name),
             Tool => ToolQuery(ctx, scope, name),
             _ => throw new InvalidOperationException(
@@ -52,7 +49,7 @@ public static class InspectCatalog
         => category switch
         {
             Service => Available(Service, ServiceItems(ctx)),
-            Event => Unavailable(Event, EventUnavailable),
+            Event => Available(Event, EventItems(ctx)),
             Config => ConfigList(ctx),
             Tool => Available(Tool, ToolItems(ctx, scope)),
             _ => throw new InvalidOperationException($"unknown inspect category \"{category}\""),
@@ -202,6 +199,45 @@ public static class InspectCatalog
         return array;
     }
 
+    private static JsonArray EventItems(Context ctx)
+    {
+        var array = new JsonArray();
+        foreach (var subscription in ctx.EventSubscriptions
+                     .OrderBy(item => item.NotificationType, StringComparer.Ordinal)
+                     .ThenBy(item => item.Handler, StringComparer.Ordinal))
+            array.Add(Item(subscription.NotificationType,
+                $"handler={subscription.Handler} global={(subscription.Global ? "true" : "false")} prepend={(subscription.Prepend ? "true" : "false")}"));
+        return array;
+    }
+
+    private static JsonObject EventQuery(Context ctx, string name)
+    {
+        var subscriptions = ctx.EventSubscriptions
+            .Where(item => string.Equals(item.NotificationType, name, StringComparison.Ordinal))
+            .OrderBy(item => item.Handler, StringComparer.Ordinal)
+            .ToArray();
+        if (subscriptions.Length == 0)
+            throw new InvalidOperationException($"unknown inspectable event \"{name}\"");
+        var items = new JsonArray();
+        foreach (var subscription in subscriptions)
+            items.Add(new JsonObject
+            {
+                ["handler"] = subscription.Handler,
+                ["global"] = subscription.Global,
+                ["prepend"] = subscription.Prepend,
+            });
+        return new JsonObject
+        {
+            ["category"] = Event,
+            ["name"] = name,
+            ["data"] = new JsonObject
+            {
+                ["notificationType"] = name,
+                ["subscriptions"] = items,
+            },
+        };
+    }
+
     private static JsonObject ServiceQuery(Context ctx, string name)
     {
         var root = ctx.Root.Activation;
@@ -282,9 +318,6 @@ public static class InspectCatalog
 
     private static JsonObject Available(string category, JsonArray items)
         => new() { ["category"] = category, ["available"] = true, ["items"] = items };
-
-    private static JsonObject Unavailable(string category, string reason)
-        => new() { ["category"] = category, ["available"] = false, ["items"] = new JsonArray(), ["reason"] = reason };
 
     private static JsonObject Item(string name, string detail)
         => new() { ["name"] = name, ["detail"] = detail };

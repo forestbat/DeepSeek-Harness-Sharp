@@ -39,7 +39,8 @@ internal sealed class PluginHostServiceBridge(
             || operation.StartsWith(AgentsPrefix, StringComparison.Ordinal)
             || operation.StartsWith(SessionsPrefix, StringComparison.Ordinal)
             || operation is HostReleasePackageOperation or HostReleaseOperation or "runtime.capabilities"
-                or "host.systemPrompt.section"
+                or PluginHostOperations.RequireCapabilities
+                or "host.systemPrompt.section" or "host.tools.get" or "host.tools.list" or "host.settings.schema"
             || PluginHostServiceFacades.Handles(operation);
 
     public async Task<JsonElement> ExecuteAsync(string package, string operation, JsonElement arguments,
@@ -57,9 +58,13 @@ internal sealed class PluginHostServiceBridge(
                 ["agents"] = true,
                 ["sessions"] = true,
             }),
+            PluginHostOperations.RequireCapabilities => RequireCapabilities(package, arguments),
             HostReleaseOperation => ReleaseLease(arguments),
             HostReleasePackageOperation => ReleasePackage(package),
             "host.systemPrompt.section" => HostSystemPromptSection(package, arguments),
+            "host.tools.get" => HostTool(arguments),
+            "host.tools.list" => HostTools(),
+            "host.settings.schema" => HostSettingsSchema(package, arguments),
             SettingsPrefix + "status" => SettingsStatus(),
             SettingsPrefix + "describe" => DescribeSettings(arguments),
             SettingsPrefix + "register" => RegisterNamespace(package, arguments),
@@ -251,6 +256,54 @@ internal sealed class PluginHostServiceBridge(
         var section = new PromptSection(name, _ => text, complete, false, after, before);
         var lease = service.Section(section);
         return Ok(new JsonObject { ["handle"] = AddLease(package, lease) });
+    }
+
+    private JsonElement HostTool(JsonElement arguments)
+    {
+        var tools = context.Get<ToolRuntime>(ToolRuntime.ServiceName, false)
+            ?? throw new InvalidOperationException("the tools service is not registered");
+        var name = arguments.TryGetProperty("name", out var nameProperty) ? nameProperty.GetString() : null;
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("tools.get requires a tool name");
+        return Ok(new JsonObject { ["tool"] = ToolJson(tools.Get(name)) });
+    }
+
+    private JsonElement HostTools()
+    {
+        var tools = context.Get<ToolRuntime>(ToolRuntime.ServiceName, false)
+            ?? throw new InvalidOperationException("the tools service is not registered");
+        var array = new JsonArray();
+        foreach (var definition in tools.All())
+            array.Add(ToolJson(definition));
+        return Ok(new JsonObject { ["tools"] = array });
+    }
+
+    private JsonElement HostSettingsSchema(string package, JsonElement arguments)
+    {
+        var specs = TypeScriptPluginRuntime.ReadSettingsSchema(arguments);
+        if (specs.Count == 0)
+            return Ok();
+        var lease = DshPluginSettingsRegistry.RegisterScoped(package, specs);
+        return Ok(new JsonObject { ["handle"] = AddLease(package, lease) });
+    }
+
+    private JsonElement RequireCapabilities(string package, JsonElement arguments)
+    {
+        if (!arguments.TryGetProperty("capabilities", out var capabilities) || capabilities.ValueKind != JsonValueKind.Array)
+            throw new ArgumentException("runtime.requireCapabilities requires a capabilities array");
+        foreach (var capability in capabilities.EnumerateArray())
+        {
+            var name = capability.GetString();
+            var permission = name switch
+            {
+                "read" => PluginPermission.Read,
+                "write" => PluginPermission.Write,
+                "network" => PluginPermission.Network,
+                _ => throw new ArgumentException($"unknown direct capability: {name}"),
+            };
+            require(package, permission);
+        }
+        return Ok();
     }
 
     private JsonElement RegisterNamespace(string package, JsonElement arguments)

@@ -18,6 +18,12 @@ public interface IPluginHostFactory
     IPluginHost Create(string package, Context context);
 }
 
+/** Optional worker bridge for event subscriptions whose notification pipeline lives in the host. */
+public interface IPluginHostRemoteEvents
+{
+    IDisposable RegisterEventDispatcher(Func<string, string, Task<string>> dispatch);
+}
+
 public sealed record PluginToolDefinition(
     string Name,
     string Description,
@@ -60,4 +66,7 @@ public static class PluginHostOperations
 
     /// <summary>{url, method?, headers?, body?: base64} returns {status, headers, body: base64}.</summary>
     public const string SendHttp = "http.send";
+
+    /// <summary>{capabilities: string[]} requires direct Node capabilities before activation.</summary>
+    public const string RequireCapabilities = "runtime.requireCapabilities";
 }

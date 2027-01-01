@@ -13,12 +13,13 @@ internal static class TypeScriptPluginFactory
     {
         private readonly string _package;
         private readonly Assembly _assembly;
+        private readonly IReadOnlyList<string> _directCapabilities;
 
         public Plugin(string package, TypeScriptPluginManifest manifest, Assembly assembly)
         {
             _package = package;
             _assembly = assembly;
-            _ = manifest;
+            _directCapabilities = manifest.DirectCapabilities ?? [];
             Inject = [IPluginHostFactory.ServiceName];
         }
 
@@ -30,7 +31,7 @@ internal static class TypeScriptPluginFactory
                 ?? throw new RuntimeException("PLUGIN_TS_CAPABILITIES_MISSING",
                     $"TypeScript plugin {_package} requires the pluginCapabilities service.");
             var host = factory.Create(_package, ctx);
-            var runtime = new TypeScriptPluginRuntime(_package, ctx, _assembly, host);
+            var runtime = new TypeScriptPluginRuntime(_package, ctx, _assembly, host, _directCapabilities);
             try
             {
                 await runtime.StartAsync(config, cancellationToken).ConfigureAwait(false);

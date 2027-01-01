@@ -58,6 +58,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private readonly Context _context;
     private readonly Assembly _assembly;
     private readonly IPluginHost _host;
+    private readonly IReadOnlyList<string> _directCapabilities;
     private readonly TypeScriptOwnerThread _dispatcher;
     private readonly TypeScriptHostLifetime _lifetime;
     private readonly TypeScriptErrorSink _errorSink;
@@ -68,6 +69,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private readonly Dictionary<int, IDisposable> _services = [];
     private readonly List<SharpTSHostedError> _errors = [];
     private IDisposable? _settingsSchema;
+    private IDisposable? _remoteEvents;
     private Func<bool>? _settingsChangedSubscription;
     private ISharpTSHostedRuntime? _runtime;
     private Func<string, string>? _dispatch;
@@ -77,12 +79,14 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private int _started;
     private int _stopped;
 
-    public TypeScriptPluginRuntime(string package, Context context, Assembly assembly, IPluginHost host)
+    public TypeScriptPluginRuntime(string package, Context context, Assembly assembly, IPluginHost host,
+        IReadOnlyList<string>? directCapabilities = null)
     {
         _package = package;
         _context = context;
         _assembly = assembly;
         _host = host;
+        _directCapabilities = directCapabilities ?? [];
         _dispatcher = new TypeScriptOwnerThread($"dsh-ts:{package}", error =>
             context.LoggerFor("plugin-ts").Error("%s",
                 $"TypeScript plugin {package} owner thread failed: {error.Message}"));
@@ -105,15 +109,29 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
                 HostBridge.Bind(this);
                 return true;
             }, cancellationToken).ConfigureAwait(false);
-            _runtime = SharpTSHostedAssembly.CreateRuntime(_assembly, _dispatcher, _lifetime, _errorSink);
-            await _runtime.InitializeAsync(cancellationToken).ConfigureAwait(false);
-            if (_runtime.State != SharpTSHostedRuntimeState.Running)
-                throw new RuntimeException("PLUGIN_TS_START_FAILED",
-                    $"TypeScript plugin {_package} stopped during initialization: {_runtime.State}");
+            if (_assembly.GetCustomAttributes(typeof(SharpTSHostedProgramAttribute), inherit: false).Length > 0)
+            {
+                _runtime = SharpTSHostedAssembly.CreateRuntime(_assembly, _dispatcher, _lifetime, _errorSink);
+                await _runtime.InitializeAsync(cancellationToken).ConfigureAwait(false);
+                if (_runtime.State != SharpTSHostedRuntimeState.Running)
+                    throw new RuntimeException("PLUGIN_TS_START_FAILED",
+                        $"TypeScript plugin {_package} stopped during initialization: {_runtime.State}");
+            }
+            else
+            {
+                await _dispatcher.InvokeAsync(() =>
+                {
+                    InvokeFallbackMain();
+                    return true;
+                }, cancellationToken).ConfigureAwait(false);
+            }
             if (Volatile.Read(ref _dispatch) is null)
                 throw new RuntimeException("PLUGIN_TS_BRIDGE_MISSING",
                     $"TypeScript plugin {_package} did not call HostBridge.initialize; the bundle is not a DSH TypeScript plugin.");
+            if (_host is IPluginHostRemoteEvents remote)
+                _remoteEvents = remote.RegisterEventDispatcher(DispatchRemoteEventAsync);
             ThrowIfErrors("initialize");
+            RequireDirectCapabilities();
             _settingsChangedSubscription = _context.OnAsync<PluginHostSettingsChangedNotification>(
                 HandleHostSettingsChangedAsync);
             var configJson = SerializeConfig(config);
@@ -131,36 +149,90 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private static string SerializeConfig(object? config)
         => ToNode(config)?.ToJsonString() ?? "{}";
 
+    private void InvokeFallbackMain()
+    {
+        var program = _assembly.GetType("$Program")
+            ?? throw new RuntimeException("PLUGIN_TS_ENTRY_MISSING", "The compiled TypeScript assembly has no $Program type.");
+        var main = program.GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .FirstOrDefault(method => method.Name == "Main"
+                && (method.GetParameters().Length == 0
+                    || method.GetParameters() is [{ ParameterType: var parameter }] && parameter == typeof(string[])))
+            ?? throw new RuntimeException("PLUGIN_TS_ENTRY_MISSING", "The compiled TypeScript assembly has no $Program.Main entry.");
+        var result = main.Invoke(null, main.GetParameters().Length == 0 ? null : [Array.Empty<string>()]);
+        if (result is Task task)
+            task.GetAwaiter().GetResult();
+    }
+
+    private void RequireDirectCapabilities()
+    {
+        if (_directCapabilities.Count == 0)
+            return;
+        var payload = new JsonObject
+        {
+            ["capabilities"] = new JsonArray([.. _directCapabilities.Select(value => (JsonNode?)JsonValue.Create(value))]),
+        }.ToJsonString();
+        var response = ForwardHostCall(PluginHostOperations.RequireCapabilities, payload);
+        using var document = JsonDocument.Parse(response);
+        if (document.RootElement.TryGetProperty("ok", out var ok) && ok.GetBoolean())
+            return;
+        var error = document.RootElement.TryGetProperty("error", out var errorProperty)
+            ? errorProperty.GetString() ?? "direct capability permission is denied"
+            : "direct capability permission is denied";
+        var code = document.RootElement.TryGetProperty("code", out var codeProperty)
+            ? codeProperty.GetString()
+            : null;
+        throw new RuntimeException(code ?? "PLUGIN_PERMISSION_DENIED", error);
+    }
+
     private void RegisterSettingsSchema(string startResponse)
     {
         try
         {
             using var document = JsonDocument.Parse(startResponse);
-            if (!document.RootElement.TryGetProperty("result", out var result)
-                || result.ValueKind != JsonValueKind.Object
-                || !result.TryGetProperty("schema", out var schema)
-                || schema.ValueKind != JsonValueKind.Object)
+            var specs = ReadSettingsSchema(document.RootElement);
+            if (specs.Count == 0)
                 return;
-            if (!schema.TryGetProperty("kind", out var kind)
-                || !string.Equals(kind.GetString(), "object", StringComparison.Ordinal))
-                return;
-            var specs = new List<PluginSettingSpec>();
-            if (schema.TryGetProperty("fields", out var fields) && fields.ValueKind == JsonValueKind.Object)
+            if (_context.GetProp("harnessOptions") is null && _context.GetProp("dshHomePath") is null)
             {
-                foreach (var field in fields.EnumerateObject())
+                var response = ForwardHostCall("host.settings.schema", startResponse);
+                using var remote = JsonDocument.Parse(response);
+                if (remote.RootElement.TryGetProperty("handle", out var handleProperty)
+                    && handleProperty.TryGetInt32(out var remoteHandle))
                 {
-                    if (SettingSpec(field.Name, field.Value) is { } spec)
-                        specs.Add(spec);
+                    _settingsSchema = new DelegateDisposable(() =>
+                        ForwardHostCall("host.release", new JsonObject { ["handle"] = remoteHandle }.ToJsonString()));
                 }
+                return;
             }
-            if (specs.Count > 0)
-                _settingsSchema = DshPluginSettingsRegistry.RegisterScoped(_package, specs);
+            _settingsSchema = DshPluginSettingsRegistry.RegisterScoped(_package, specs);
         }
         catch (Exception error)
         {
             _context.LoggerFor("plugin-ts").Warn("%s",
                 $"TypeScript plugin {_package} settings schema could not be registered: {error.Message}");
         }
+    }
+
+    internal static IReadOnlyList<PluginSettingSpec> ReadSettingsSchema(JsonElement root)
+    {
+        if (!root.TryGetProperty("result", out var result)
+            || result.ValueKind != JsonValueKind.Object
+            || !result.TryGetProperty("schema", out var schema)
+            || schema.ValueKind != JsonValueKind.Object)
+            return [];
+        if (!schema.TryGetProperty("kind", out var kind)
+            || !string.Equals(kind.GetString(), "object", StringComparison.Ordinal))
+            return [];
+        var specs = new List<PluginSettingSpec>();
+        if (schema.TryGetProperty("fields", out var fields) && fields.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var field in fields.EnumerateObject())
+            {
+                if (SettingSpec(field.Name, field.Value) is { } spec)
+                    specs.Add(spec);
+            }
+        }
+        return specs;
     }
 
     private static PluginSettingSpec? SettingSpec(string key, JsonElement schema)
@@ -271,10 +343,16 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         {
             await _dispatcher.InvokeAsync(() =>
             {
-                if (_runtime is not { State: SharpTSHostedRuntimeState.Running } runtime
-                    || Volatile.Read(ref _dispatch) is not { } dispatch)
+                if (Volatile.Read(ref _dispatch) is not { } dispatch)
                     throw new InvalidOperationException("The TypeScript plugin runtime is not running.");
-                runtime.Invoke(() => dispatch(message));
+                if (_runtime is { } runtime)
+                {
+                    if (runtime.State != SharpTSHostedRuntimeState.Running)
+                        throw new InvalidOperationException("The TypeScript plugin runtime is not running.");
+                    runtime.Invoke(() => dispatch(message));
+                }
+                else
+                    dispatch(message);
                 return true;
             }, cancellationToken).ConfigureAwait(false);
         }
@@ -444,8 +522,9 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             : null;
         if (string.IsNullOrWhiteSpace(name))
             return ErrorJson("tools.get requires a tool name");
-        var service = _context.Get("tools", strict: false)
-            ?? throw MissingService("tools");
+        var service = _context.Get("tools", strict: false);
+        if (service is null)
+            return ForwardHostCall("host.tools.get", payloadJson);
         var get = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .SingleOrDefault(method => method.Name == "Get"
                 && method.GetParameters().Length == 2
@@ -458,8 +537,9 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
 
     private string ListTools()
     {
-        var service = _context.Get("tools", strict: false)
-            ?? throw MissingService("tools");
+        var service = _context.Get("tools", strict: false);
+        if (service is null)
+            return ForwardHostCall("host.tools.list", "{}");
         var all = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .SingleOrDefault(method => method.Name == "All"
                 && method.GetParameters().Length == 1);
@@ -1023,7 +1103,19 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         if (string.IsNullOrWhiteSpace(eventName))
             return ErrorJson("events.on requires an event name");
         if (_context.GetProp("harnessOptions") is null && _context.GetProp("dshHomePath") is null)
-            return ErrorJson($"event subscriptions ({eventName}) are not available in the sandbox worker; use execution: host or remove the event listener");
+        {
+            var response = ForwardHostCall("events.subscribe", payloadJson);
+            using var remoteDocument = JsonDocument.Parse(response);
+            var remoteRoot = remoteDocument.RootElement;
+            if (!remoteRoot.TryGetProperty("ok", out var remoteOk) || !remoteOk.GetBoolean())
+                return response;
+            var remoteHandle = remoteRoot.GetProperty("handle").GetInt32();
+            var localHandle = Interlocked.Increment(ref _nextService);
+            lock (_sync)
+                _services[localHandle] = new DelegateDisposable(() =>
+                    ForwardHostCall("events.unsubscribe", new JsonObject { ["handle"] = remoteHandle }.ToJsonString()));
+            return new JsonObject { ["ok"] = true, ["handle"] = localHandle }.ToJsonString();
+        }
         var notificationType = EventTypes.GetOrAdd(eventName, ResolveEventType);
         if (notificationType is null)
             return ErrorJson($"event type is not available in this host: {eventName}");
@@ -1089,7 +1181,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
                     : "TypeScript event handler failed");
             if (root.TryGetProperty("result", out var result)
                 && result.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
-                return ConvertWaterfallResult(eventName, result, slot, notification);
+            return ConvertWaterfallResult(eventName, result, slot.NextResult, notification);
             return slot.NextResult;
         }
         catch (Exception error)
@@ -1123,7 +1215,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         }
     }
 
-    private static JsonNode? SerializeWaterfallValue(string eventName, object? value)
+    internal static JsonNode? SerializeWaterfallValue(string eventName, object? value)
     {
         if (value is null)
             return null;
@@ -1208,18 +1300,18 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         target[key] = EventValue(value, [], 0);
     }
 
-    private object? ConvertWaterfallResult(string eventName, JsonElement result, WaterfallSlot slot,
+    internal static object? ConvertWaterfallResult(string eventName, JsonElement result, object? nextResult,
         object notification)
     {
         return eventName switch
         {
             "agent/pre-step" => ConvertPreStepDecision(result, notification),
-            "agent/request" => ConvertLlmCallConfig(result, slot),
+            "agent/request" => ConvertLlmCallConfig(result, nextResult),
             "agent/request-error" => ConvertRequestErrorAction(result),
             "system-prompt/assemble" => ConvertPromptAssembly(result, notification),
             "tools/pre-execute" => ConvertPreToolDecision(result),
             "tools/post-execute" => ConvertPostToolDecision(result),
-            _ => slot.NextResult,
+            _ => nextResult,
         };
     }
 
@@ -1247,12 +1339,12 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         return method.Invoke(null, [result]);
     }
 
-    private static object? ConvertLlmCallConfig(JsonElement result, WaterfallSlot slot)
+    private static object? ConvertLlmCallConfig(JsonElement result, object? nextResult)
     {
         var configType = FindLoadedType("Dsh.Llm.LlmCallConfig")
             ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "LlmCallConfig type was not found.");
         var merged = new JsonObject();
-        if (slot.NextResult is { } fallback
+        if (nextResult is { } fallback
             && SerializeWaterfallValue("agent/request", fallback) is JsonObject fallbackObject)
         {
             foreach (var property in fallbackObject)
@@ -1417,7 +1509,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         return null;
     }
 
-    private static Type? ResolveEventType(string eventName)
+    internal static Type? ResolveEventType(string eventName)
     {
         foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
         {
@@ -1454,7 +1546,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         return null;
     }
 
-    private static JsonArray EventArguments(string eventName, Type notificationType, object notification)
+    internal static JsonArray EventArguments(string eventName, Type notificationType, object notification)
     {
         var args = new JsonArray();
         var constructor = notificationType.GetConstructors()
@@ -1744,10 +1836,15 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         {
             var rendered = _dispatcher.InvokeAsync(() =>
             {
-                if (_runtime is not { State: SharpTSHostedRuntimeState.Running } runtime
-                    || Volatile.Read(ref _dispatch) is not { } dispatch)
+                if (Volatile.Read(ref _dispatch) is not { } dispatch)
                     return "";
-                return runtime.Invoke(() => dispatch(message))?.ToString() ?? "";
+                if (_runtime is { } runtime)
+                {
+                    if (runtime.State != SharpTSHostedRuntimeState.Running)
+                        return "";
+                    return runtime.Invoke(() => dispatch(message))?.ToString() ?? "";
+                }
+                return dispatch(message)?.ToString() ?? "";
             }, CancellationToken.None).GetAwaiter().GetResult();
             return string.IsNullOrWhiteSpace(rendered) ? null : rendered;
         }
@@ -1813,6 +1910,8 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
                 service.Dispose();
             _settingsSchema?.Dispose();
             _settingsSchema = null;
+            _remoteEvents?.Dispose();
+            _remoteEvents = null;
             _settingsChangedSubscription?.Invoke();
             _settingsChangedSubscription = null;
             _dispatcher.Dispose();
@@ -1822,6 +1921,54 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     }
 
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
+
+    private async Task<string> DispatchRemoteEventAsync(string eventName, string payloadJson)
+    {
+        using var document = JsonDocument.Parse(payloadJson);
+        var root = document.RootElement;
+        var mainEventId = root.TryGetProperty("eventId", out var idProperty) ? idProperty.GetString() : null;
+        var args = root.TryGetProperty("args", out var argsProperty) ? argsProperty.Clone() : default;
+        var localId = NextId("eventw");
+        var slot = new WaterfallSlot(eventName, () =>
+        {
+            if (mainEventId is null)
+                return ValueTask.FromResult<object?>(null);
+            var response = ForwardHostCall("events.next", new JsonObject { ["id"] = mainEventId }.ToJsonString());
+            using var nextDocument = JsonDocument.Parse(response);
+            var nextRoot = nextDocument.RootElement;
+            if (!nextRoot.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+                throw new InvalidOperationException(nextRoot.TryGetProperty("error", out var error)
+                    ? error.GetString() ?? "event next failed"
+                    : "event next failed");
+            if (!nextRoot.TryGetProperty("value", out var value) || value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+                return ValueTask.FromResult<object?>(null);
+            return ValueTask.FromResult<object?>(JsonNode.Parse(value.GetRawText()));
+        });
+        _waterfallNext[localId] = slot;
+        var pending = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pending[localId] = pending;
+        try
+        {
+            var guestPayload = new JsonObject
+            {
+                ["event"] = eventName,
+                ["args"] = args.ValueKind is JsonValueKind.Undefined ? new JsonArray() : JsonNode.Parse(args.GetRawText()),
+            }.ToJsonString();
+            var message = new JsonObject
+            {
+                ["id"] = localId,
+                ["op"] = "event.waterfall",
+                ["payload"] = guestPayload,
+            }.ToJsonString();
+            await DispatchToGuestAsync(message, localId, pending, CancellationToken.None).ConfigureAwait(false);
+            return await AwaitResponseAsync(pending, localId, CancellationToken.None).ConfigureAwait(false);
+        }
+        finally
+        {
+            _pending.TryRemove(localId, out _);
+            _waterfallNext.TryRemove(localId, out _);
+        }
+    }
 
     private void ReportError(SharpTSHostedError error)
     {

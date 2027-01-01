@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
+using Dsh.Runtime.Events;
 using static Dsh.Inspection.Plugin;
 using Dsh.Agent;
 
@@ -11,7 +12,7 @@ namespace Dsh.Tests;
 public sealed class InspectionToolsTests
 {
     [Fact]
-    public async Task List_ReportsFourSources_WithExplicitEventDegradation()
+    public async Task List_ReportsFourSources_IncludingEventSubscriptions()
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
@@ -31,8 +32,9 @@ public sealed class InspectionToolsTests
         Assert.Contains(service["items"]!.AsArray(), item => item!["name"]!.GetValue<string>() == "seed-provided");
 
         var events = Category(categories, "event");
-        Assert.False(events["available"]!.GetValue<bool>());
-        Assert.False(string.IsNullOrWhiteSpace(events["reason"]!.GetValue<string>()));
+        Assert.True(events["available"]!.GetValue<bool>());
+        Assert.Contains(events["items"]!.AsArray(),
+            item => item!["name"]!.GetValue<string>() == nameof(SeedNotification));
 
         var config = Category(categories, "config");
         Assert.True(config["available"]!.GetValue<bool>());
@@ -120,16 +122,19 @@ public sealed class InspectionToolsTests
     }
 
     [Fact]
-    public async Task Query_Event_IsExplicitlyUnavailable()
+    public async Task Query_KnownEvent_ReturnsSubscriptions_AndUnknownNameFails()
     {
         using var harness = new Harness();
         await harness.ComposeAsync();
         var agent = new TestAgent(harness.Ctx, openTurn: true);
 
-        var result = await harness.Execute("creative_inspect_query", """{"category":"event","name":"anything"}""", agent);
-
-        var failure = Assert.IsType<ToolExecutionResult.Failure>(result);
-        Assert.Contains("not wired yet", string.Concat(failure.Content.OfType<TextBlock>().Select(block => block.Text)));
+        var known = harness.Ctx.EventSubscriptions.First();
+        var data = await Query(harness, agent,
+            $$"""{"category":"event","name":{{JsonSerializer.Serialize(known.NotificationType)}}}""");
+        Assert.Equal(known.NotificationType, data["notificationType"]!.GetValue<string>());
+        Assert.NotEmpty(data["subscriptions"]!.AsArray());
+        var missing = await harness.Execute("creative_inspect_query", """{"category":"event","name":"anything"}""", agent);
+        Assert.IsType<ToolExecutionResult.Failure>(missing);
     }
 
     [Fact]
@@ -239,6 +244,7 @@ public sealed class InspectionToolsTests
 
         public async Task<PluginActivation> ComposeAsync()
         {
+            Ctx.On(typeof(SeedNotification), _ => ValueTask.CompletedTask);
             Ctx.Plugin(new PluginDefinition
             {
                 Name = "seed-provider",
@@ -268,5 +274,10 @@ public sealed class InspectionToolsTests
             if (Directory.Exists(Root))
                 Directory.Delete(Root, true);
         }
+    }
+
+    private sealed record SeedNotification : INotification
+    {
+        public static string EventName => "seed/event";
     }
 }

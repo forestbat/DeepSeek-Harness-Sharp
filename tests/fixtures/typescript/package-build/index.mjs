@@ -2,6 +2,7 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 import z from "@deepseek-ai/schemastery";
 import { Service } from "@deepseek-ai/cordis";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import { existsSync } from "node:fs";
 
 export const inject = [];
 export const Config = z.object({
@@ -12,6 +13,7 @@ export const Config = z.object({
 export function apply(ctx, config) {
   const unused = Service;
   void unused;
+  void existsSync;
   void createUserMessage;
   const prefix = config && config.prefix ? String(config.prefix) : "missing";
   ctx.effect(() => ctx.systemPrompt.section({
