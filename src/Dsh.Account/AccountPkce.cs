@@ -1,27 +1,15 @@
-﻿using System.Buffers.Text;
-using System.Security.Cryptography;
-using System.Text;
+﻿using Dsh.Llm;
 
 namespace Dsh.Account;
 
-/** PKCE(S256) 与 state 生成/校验: verifier 与 state 均为 32 字节 base64url 随机。 */
+/** PKCE S256 and constant-time state utilities backed by Dsh.Llm shared OAuth helpers. */
 public static class AccountPkce
 {
-    private const int VerifierBytes = 32;
+    public static string NewVerifier() => OAuthPkce.NewVerifier();
 
-    private const int StateBytes = 32;
+    public static string NewState() => OAuthPkce.NewState();
 
-    public static string NewVerifier() => Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(VerifierBytes));
+    public static string Challenge(string verifier) => OAuthPkce.Challenge(verifier);
 
-    public static string NewState() => Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(StateBytes));
-
-    public static string Challenge(string verifier)
-        => Base64Url.EncodeToString(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
-
-    public static bool FixedTimeEquals(string expected, string actual)
-    {
-        var left = Encoding.ASCII.GetBytes(expected);
-        var right = Encoding.ASCII.GetBytes(actual);
-        return left.Length == right.Length && CryptographicOperations.FixedTimeEquals(left, right);
-    }
+    public static bool FixedTimeEquals(string expected, string actual) => OAuthPkce.FixedTimeEquals(expected, actual);
 }

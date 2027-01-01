@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json.Nodes;
 using Dsh.Runtime;
 
@@ -67,13 +68,13 @@ public interface ILlmAdapterFactory
     LlmAdapter Create(ResolvedLlmProvider provider);
 }
 
-/** 一次推理请求实际携带的凭据: 令牌与它要走的请求头。 */
+/** Credential scheme carried on an outgoing LLM request. */
 public enum LlmCredentialScheme
 {
-    /** `Authorization: Bearer <token>`: 开放平台 API Key 与绝大多数第三方端点。 */
+    /** `Authorization: Bearer <token>`: open-platform API keys, OAuth tokens, and most endpoints. */
     Bearer,
 
-    /** `x-api-key: <token>`: Anthropic / DeepSeek Messages 协议 API Key。 */
+    /** `x-api-key: <token>`: Anthropic / DeepSeek Messages 协议或期望通过 `x-api-key` 认证的端点。 */
     ApiKey,
 
     /** `x-dsh-auth-token: <token>`: DeepSeek 账号登录换来的平台授权, 与 API Key 互不通用。 */
@@ -83,29 +84,58 @@ public enum LlmCredentialScheme
 public sealed record LlmCredential(
     string Token,
     LlmCredentialScheme Scheme,
+    /** Optional per-credential static headers attached alongside the primary credential header. */
     IReadOnlyDictionary<string, string>? ExtraHeaders = null)
 {
-    /** 账号授权所在的请求头名; 平台侧同时存在该头时 Authorization 会被忽略。 */
+    /** Account grant header name; platform endpoints ignore Authorization when present. */
     public const string DshAuthTokenHeader = "x-dsh-auth-token";
 
-    /** 按方案写入请求头: 同一个请求只允许一种凭据, 两种都发会让服务端按账号鉴权。 */
-    public void Apply(HttpRequestMessage request)
+    /** API key header name used by native Anthropic API key endpoints. */
+    public const string ApiKeyHeaderName = "x-api-key";
+
+    /** Optional credential-derived endpoint base URL override (e.g., Copilot proxy endpoint). */
+    public string? BaseUrl { get; init; }
+
+    /** Optional workspace/account identifier associated with this credential. */
+    public string? AccountId { get; init; }
+
+    /** Optional credential slot key in OAuth storage, used for forced refresh and rate-limit rotation. */
+    public string? AccountKey { get; init; }
+
+    private bool PrintMembers(StringBuilder builder)
     {
-        var (name, value) = Header();
-        request.Headers.TryAddWithoutValidation(name, value);
-        if (ExtraHeaders is null)
-            return;
-        foreach (var (headerName, headerValue) in ExtraHeaders)
-            request.Headers.TryAddWithoutValidation(headerName, headerValue);
+        builder.Append(
+            $"Token = ***, Scheme = {Scheme}, ExtraHeaders = {(ExtraHeaders is null ? "null" : $"[{ExtraHeaders.Count} entries]")}, "
+            + $"BaseUrl = {BaseUrl}, AccountId = {AccountId}, AccountKey = {AccountKey}");
+        return true;
     }
 
-    /** 通用 HTTP 表达: 账号令牌走 x-dsh-auth-token, Messages API Key 走 x-api-key, 其余走 Authorization: Bearer。 */
-    public (string Name, string Value) Header() => Scheme switch
+    /**
+     * Writes the credential header and any credential-scoped extra headers onto the request.
+     * An empty token writes no primary header at all (rather than an empty `Authorization: Bearer `),
+     * so unauthenticated local endpoints do not see a malformed credential.
+     */
+    public void Apply(HttpRequestMessage request)
     {
-        LlmCredentialScheme.DshAuthToken => (DshAuthTokenHeader, Token),
-        LlmCredentialScheme.ApiKey => ("x-api-key", Token),
-        _ => ("Authorization", $"Bearer {Token}"),
-    };
+        if (Token.Length > 0)
+        {
+            var (name, value) = Header();
+            request.Headers.TryAddWithoutValidation(name, value);
+        }
+        if (ExtraHeaders is null)
+            return;
+        foreach (var header in ExtraHeaders)
+            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+    }
+
+    /** Formats the primary credential as an HTTP header name and value pair. */
+    public (string Name, string Value) Header()
+        => Scheme switch
+        {
+            LlmCredentialScheme.DshAuthToken => (DshAuthTokenHeader, Token),
+            LlmCredentialScheme.ApiKey => (ApiKeyHeaderName, Token),
+            _ => ("Authorization", $"Bearer {Token}"),
+        };
 }
 
 /**

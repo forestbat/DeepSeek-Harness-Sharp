@@ -29,7 +29,10 @@ public sealed class Plugin(string packageName) : IDshPlugin
         _ = new FileAttachmentStore(ctx);
         _ = new LlmRuntime(ctx, LlmStreamLimitsFrom(config));
         _ = new LlmAdapterFactoryRegistry(ctx);
-        return new NoopDisposable();
+        var oauthStore = new OAuthCredentialStore(OAuthCredentialStore.ResolveDirectory(ctx));
+        ctx.Provide(OAuthCredentialStore.ServiceName, oauthStore);
+        var authFlows = new AuthFlowService(ctx, oauthStore);
+        return new CoreRegistrations(oauthStore, authFlows);
     }
 
     /** 流式看门狗阈值: 默认对齐 qwen-code (idle 4 分钟 / lifetime 15 分钟); 非正值关闭该守卫。 */
@@ -49,10 +52,12 @@ public sealed class Plugin(string packageName) : IDshPlugin
             _ => null,
         };
 
-    private sealed class NoopDisposable : IDisposable
+    private sealed class CoreRegistrations(OAuthCredentialStore oauthStore, AuthFlowService authFlows) : IDisposable
     {
         public void Dispose()
         {
+            authFlows.Dispose();
+            oauthStore.Dispose();
         }
     }
 }
