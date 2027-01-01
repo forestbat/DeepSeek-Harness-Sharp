@@ -20,6 +20,7 @@ public sealed record DshPaths(string Root, IReadOnlyDictionary<string, string> P
     public const string ToolResults = "tool-results";
     public const string Telemetry = "telemetry";
     public const string Run = "run";
+    public const string Credentials = "credentials";
 
     /** 命令输出溢出的原文目录: 跟随存储根派生, 不作为 `storage:` 配置键暴露。 */
     public const string Spill = "spill";
@@ -35,6 +36,7 @@ public sealed record DshPaths(string Root, IReadOnlyDictionary<string, string> P
         ToolResults,
         Telemetry,
         Run,
+        Credentials,
     ];
 
     /** 分区默认值(缺省即分区名本身): telemetry 是文件而非目录, 默认值与改造前的 <root>/telemetry.jsonl 一致。 */
@@ -88,6 +90,7 @@ public sealed record DshPaths(string Root, IReadOnlyDictionary<string, string> P
     public string SpillPath => Path(Spill);
     public string TelemetryPath => Path(Telemetry);
     public string RunPath => Path(Run);
+    public string CredentialsPath => Path(Credentials);
 
     public string SettingsFile => System.IO.Path.Combine(Root, "settings.yaml");
 
