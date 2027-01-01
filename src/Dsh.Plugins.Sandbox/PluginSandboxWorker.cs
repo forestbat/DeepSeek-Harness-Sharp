@@ -576,9 +576,6 @@ internal static class PluginSandboxWorker
             }
             if (Host is not null)
             {
-                if (Host.Catalog.Descriptors.Any(descriptor => descriptor.Form == PluginForm.CompiledTypeScript)
-                    && Context is not null)
-                    PluginHost.ReleaseTypeScriptEphemerons(Context);
                 foreach (var package in Host.Catalog.PackageNames.ToArray())
                     Host.Catalog.Remove(package);
                 Host.SharedPool?.Release(SharedDependencies);

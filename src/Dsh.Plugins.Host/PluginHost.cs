@@ -100,15 +100,8 @@ public class PluginHost
 
     public void Release(PluginScanResult loaded)
     {
-        var releasedContexts = new HashSet<PluginLoadContext>();
         foreach (var managed in loaded.Managed)
-        {
-            if (Catalog.TryDescribe(managed.Package, out var descriptor)
-                && descriptor.Form == PluginForm.CompiledTypeScript
-                && releasedContexts.Add(managed.Context))
-                TypeScriptPluginPackage.ReleaseSharedKeyedEphemerons(managed.Context);
             Catalog.Remove(managed.Package);
-        }
         foreach (var native in loaded.Native)
         {
             Catalog.Remove(native.Package);
@@ -251,10 +244,6 @@ public class PluginHost
     /** Loads one `plugins/<directory>/dsh-plugin.json` compiled TypeScript package. */
     public TypeScriptPluginLoad TryLoadTypeScriptPackage(string packageDirectory)
         => TypeScriptPluginPackage.Load(this, packageDirectory);
-
-    /** Removes known shared-framework ephemeron keys before unloading a compiled TypeScript load context. */
-    public static void ReleaseTypeScriptEphemerons(PluginLoadContext context)
-        => TypeScriptPluginPackage.ReleaseSharedKeyedEphemerons(context);
 
     private void LoadArtifact(
         string file,

@@ -1032,9 +1032,6 @@ public sealed class HarnessPluginManager : IDisposable
     {
         if (reclaim && _loadedContexts.Remove(package, out var context))
         {
-            if (_host.Catalog.TryDescribe(package, out var descriptor)
-                && descriptor.Form == PluginForm.CompiledTypeScript)
-                PluginHost.ReleaseTypeScriptEphemerons(context);
             _host.Catalog.Remove(package);
             _sharedDependencies.Remove(package, out var shared);
             // One assembly can register several packages; unload its ALC and shared lease only after the last registration is gone.
@@ -1145,9 +1142,6 @@ public sealed class HarnessPluginManager : IDisposable
                     _host.Catalog.Remove(package);
         foreach (var group in _loadedContexts.GroupBy(entry => entry.Value))
         {
-            if (group.Any(entry => _host.Catalog.TryDescribe(entry.Key, out var descriptor)
-                && descriptor.Form == PluginForm.CompiledTypeScript))
-                PluginHost.ReleaseTypeScriptEphemerons(group.Key);
             foreach (var entry in group)
                 _host.Catalog.Remove(entry.Key);
             if (_sharedDependencies.TryGetValue(group.First().Key, out var shared))

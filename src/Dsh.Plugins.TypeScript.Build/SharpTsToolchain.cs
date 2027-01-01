@@ -27,12 +27,12 @@ public sealed record SharpTsToolchainCheck(
 public static class SharpTsToolchain
 {
     /** GitHub main commit verified for hosted TypeScript plugin compilation. */
-    public const string PinnedCommit = "46d495f0fb776c6ebeb872f7f12682bd35cc5af7";
+    public const string PinnedCommit = "5c627a3fdcc1748c3052eaf3e6f0fd64b155688c";
 
     /** .NET SDK used to build the pinned SharpTS toolchain. */
     public const string PinnedSdk = "10.0.405";
-    public const string CompilerSha256 = "E0FAC2934554603E65B9A222D8656BA38B0772FCF56F4CDDA2BDEDD71E352BC0";
-    public const string HostingAbstractionsSha256 = "C93002AB88FD9B880A1DB36F6CF548D55E7BCD85A779CA100D89296CEF3F5F4A";
+    public const string CompilerSha256 = "2C197F70DEC80AEE8A531DC0355C5E025FB3CFE24D2AF328D63C0FA803720582";
+    public const string HostingAbstractionsSha256 = "14294AF1E520C820B521D7EBEB9D4A0B3058FB35693ADE02DFF2856CD830CEFF";
 
     public static string CompanionPath(string compilerPath)
         => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(compilerPath))!, "SharpTS.Hosting.Abstractions.dll");

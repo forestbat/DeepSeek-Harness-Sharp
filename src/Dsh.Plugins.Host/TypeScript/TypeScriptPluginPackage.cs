@@ -1,6 +1,5 @@
 #pragma warning disable SHARPTS_HOSTING001
 
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using SharpTS.Hosting;
 
@@ -87,36 +86,4 @@ internal static class TypeScriptPluginPackage
         }
     }
 
-    /**
-     * SharpTS main stores typeof(Task<object>) as a key in a static ConditionalWeakTable.
-     * An ephemeron whose key outlives the collectible ALC keeps its value (and therefore the ALC) alive forever.
-     * Removing that known shared key before unload breaks the path that would otherwise root the load context.
-     */
-    public static void ReleaseSharedKeyedEphemerons(PluginLoadContext context)
-    {
-        try
-        {
-            var sharedKeys = new object[] { typeof(Task<object>) };
-            foreach (var assembly in context.Assemblies)
-            {
-                foreach (var type in assembly.GetTypes())
-                foreach (var field in type.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
-                {
-                    if (!field.FieldType.IsGenericType
-                        || field.FieldType.GetGenericTypeDefinition() != typeof(ConditionalWeakTable<,>)
-                        || field.GetValue(null) is not { } table)
-                        continue;
-                    var remove = table.GetType().GetMethod("Remove", [field.FieldType.GetGenericArguments()[0]]);
-                    if (remove is null)
-                        continue;
-                    foreach (var key in sharedKeys)
-                        remove.Invoke(table, [key]);
-                }
-            }
-        }
-        catch (Exception)
-        {
-            // Best-effort cleanup before ALC unload; a plugin with unusual static state must not break the release path.
-        }
-    }
 }
