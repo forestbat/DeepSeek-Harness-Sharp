@@ -370,41 +370,6 @@ public static class ScheduleTests
         /** Bounds every wait so a stuck turn fails this test instead of hanging the whole run. */
         private static readonly TimeSpan TurnDeadline = TimeSpan.FromSeconds(5);
 
-        private sealed class ScriptedAdapter : LlmAdapter
-        {
-            private readonly Queue<Func<Task<IReadOnlyList<StreamChunk>>>> _script = new();
-
-            public override LlmProviderInfo ProviderInfo { get; } = new("test-provider", "test-provider");
-
-            public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
-
-            public List<GenerateOptions> Requests { get; } = [];
-
-            public TaskCompletionSource FirstRequest { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-            public void Then(Func<Task<IReadOnlyList<StreamChunk>>> response) => _script.Enqueue(response);
-
-            public void Then(IReadOnlyList<StreamChunk> response) => _script.Enqueue(() => Task.FromResult(response));
-
-            public override IAsyncEnumerable<StreamChunk> Stream(GenerateOptions options, CancellationToken cancellationToken)
-            {
-                Requests.Add(options);
-                FirstRequest.TrySetResult();
-                return Yield(_script.Dequeue(), cancellationToken);
-            }
-
-            private static async IAsyncEnumerable<StreamChunk> Yield(
-                Func<Task<IReadOnlyList<StreamChunk>>> response, [EnumeratorCancellation] CancellationToken cancellationToken)
-            {
-                foreach (var chunk in await response())
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    yield return chunk;
-                    await Task.Yield();
-                }
-            }
-        }
-
         private sealed class LoopFixture : IDisposable
         {
             private readonly IDisposable _scheduleTools;
@@ -428,7 +393,7 @@ public static class ScheduleTests
 
             public Context Ctx { get; } = new();
             public FakeTimeProvider Time { get; } = new(Start);
-            public ScriptedAdapter Adapter { get; } = new();
+            public ScriptedLlmAdapter Adapter { get; } = new("test-provider");
             public AgentRegistry Agents { get; }
             public ScheduleService Schedules { get; }
 

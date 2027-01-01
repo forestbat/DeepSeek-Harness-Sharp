@@ -43,7 +43,7 @@ public sealed class AnthropicReasoningEffortProbeTests
     [Fact]
     public async Task Probe_Adopts_Declared_Efforts_From_The_Rejection()
     {
-        var endpoint = new StubEndpoint(_ => Text(HttpStatusCode.BadRequest, RejectionBody));
+        var endpoint = new RecordingPostHandler(_ => Text(HttpStatusCode.BadRequest, RejectionBody));
         var adapter = CreateAdapter(endpoint);
 
         Assert.Null(adapter.ResolveModel("relay-model").Reasoning);
@@ -54,7 +54,7 @@ public sealed class AnthropicReasoningEffortProbeTests
             ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
             efforts.Efforts.Select(effort => effort.Id.Value));
         Assert.Equal("medium", efforts.DefaultEffort?.ToString());
-        Assert.Equal(1, endpoint.Messages);
+        Assert.Equal(1, endpoint.Posts);
         Assert.Contains("\"effort\":\"__dsh_probe__\"", endpoint.LastBody);
     }
 
@@ -62,7 +62,7 @@ public sealed class AnthropicReasoningEffortProbeTests
     [Fact]
     public async Task Probe_Falls_Back_To_Standard_Efforts_When_The_Endpoint_Does_Not_Validate()
     {
-        var endpoint = new StubEndpoint(_ => Text(HttpStatusCode.OK, MessageSse));
+        var endpoint = new RecordingPostHandler(_ => Text(HttpStatusCode.OK, MessageSse));
         var adapter = CreateAdapter(endpoint);
 
         Assert.Null(adapter.ResolveModel("relay-model").Reasoning);
@@ -71,31 +71,31 @@ public sealed class AnthropicReasoningEffortProbeTests
         Assert.Equal(
             ["low", "medium", "high", "max", "xhigh"],
             adapter.ResolveModel("relay-model").Reasoning!.Efforts.Select(effort => effort.Id.Value));
-        Assert.Equal(1, endpoint.Messages);
+        Assert.Equal(1, endpoint.Posts);
     }
 
     /** 结论写进缓存文件: 换一个适配器/重启后直接用, 不再打端点。 */
     [Fact]
     public async Task Probe_Result_Survives_A_New_Adapter()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-anthropic-efforts-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-anthropic-efforts");
         Directory.CreateDirectory(root);
         try
         {
             var cacheFile = Path.Combine(root, "reasoning-efforts.json");
-            var first = new StubEndpoint(_ => Text(HttpStatusCode.BadRequest, RejectionBody));
+            var first = new RecordingPostHandler(_ => Text(HttpStatusCode.BadRequest, RejectionBody));
             var probed = CreateAdapter(first, new ReasoningEffortsCache(cacheFile));
             Assert.Null(probed.ResolveModel("relay-model").Reasoning);
             await WaitForReasoningAsync(probed);
-            Assert.Equal(1, first.Messages);
+            Assert.Equal(1, first.Posts);
 
-            var second = new StubEndpoint(_ => Text(HttpStatusCode.InternalServerError, "{}"));
+            var second = new RecordingPostHandler(_ => Text(HttpStatusCode.InternalServerError, "{}"));
             var restarted = CreateAdapter(second, new ReasoningEffortsCache(cacheFile));
 
             Assert.Equal(
                 ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
                 restarted.ResolveModel("relay-model").Reasoning!.Efforts.Select(effort => effort.Id.Value));
-            Assert.Equal(0, second.Messages);
+            Assert.Equal(0, second.Posts);
         }
         finally
         {
@@ -118,7 +118,7 @@ public sealed class AnthropicReasoningEffortProbeTests
         Assert.Empty(AnthropicEffortValues.ParseSupported(null));
     }
 
-    private static AnthropicAdapter CreateAdapter(StubEndpoint endpoint, ReasoningEffortsCache? cache = null)
+    private static AnthropicAdapter CreateAdapter(RecordingPostHandler endpoint, ReasoningEffortsCache? cache = null)
         => new(
             "relay",
             Endpoint,
@@ -126,33 +126,12 @@ public sealed class AnthropicReasoningEffortProbeTests
             httpClient: new HttpClient(endpoint),
             reasoningEfforts: cache);
 
-    private static async Task WaitForReasoningAsync(LlmAdapter adapter)
-    {
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(20);
-        while (adapter.ResolveModel("relay-model")?.Reasoning is null && DateTimeOffset.UtcNow < deadline)
-            await Task.Delay(50, TestContext.Current.CancellationToken);
-    }
+    private static Task WaitForReasoningAsync(LlmAdapter adapter)
+        => TestWait.EventuallyAsync(
+            () => adapter.ResolveModel("relay-model")?.Reasoning is not null,
+            TestContext.Current.CancellationToken, TimeSpan.FromSeconds(20), TimeSpan.FromMilliseconds(50));
 
     private static HttpResponseMessage Text(HttpStatusCode status, string body)
         => new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
 
-    private sealed class StubEndpoint(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
-    {
-        private int _messages;
-
-        /** 只数 /v1/messages: 适配器启动时还会 GET /v1/models 取模型清单。 */
-        public int Messages => Volatile.Read(ref _messages);
-
-        public string? LastBody { get; private set; }
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            if (request.Method == HttpMethod.Post)
-            {
-                Interlocked.Increment(ref _messages);
-                LastBody = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
-            }
-            return respond(request);
-        }
-    }
 }

@@ -359,6 +359,18 @@ scripts:
 ## 各版本新增功能
 
 <details>
+<summary><b>0.5.1</b> — 会话打开提速、LSP 工具面与 TUI 修复</summary>
+
+- 打开会话时流式取历史并在后台合并碎帧，修复重放途中来实时事件导致整段历史被跳过。
+- LSP 工具面补全技能说明，把 pending 等待与预览语义写进实现；MCP 端点归宿主所有并自动重建监听，死亡的语言会话自动拉起；Unix 上端口冲突可重试接管。
+- TUI 修复工具文本复制、detach 与旧 `tui` 命令，新增可配置上下分屏；修复排队消息钉住转录末尾导致滚不动、功能键 PUA 码点落成输入框乱码。
+- GUI 折叠留白收回不再在 `ScrollChanged` 里无限重入，Avalonia 升级到 12.2.2。
+- 只有思维链的 stop 算空响应并重试，不再静默结束回合；停止的子代理可通过 `send_message` 续跑；`web_search` 默认跟随所选模型 provider 计费。
+- Dsh 各模块打包为 NuGet 包，CI 使用 trusted publishing 发布。
+
+</details>
+
+<details>
 <summary><b>0.5.0</b> — 对话中工具变更、图片附件与会话状态</summary>
 
 - 对话中途工具集增删时，以 developer 消息向模型做增量通告，历史工具声明按路由能力保留或裁剪；`settings.yaml` 可按模型覆盖 `tool_update`（`addition-only` / `in-history`）。

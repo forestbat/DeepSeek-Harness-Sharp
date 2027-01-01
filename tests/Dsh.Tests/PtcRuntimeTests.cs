@@ -121,7 +121,7 @@ public sealed class PtcRuntimeTests
     public async Task RunCode_CallForm_ReachesNonIdentifierTool()
     {
         using var harness = new Harness();
-        var agent = new FakeAgent(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx);
         RegisterEcho(harness.Tools, "my-tool");
 
         var result = await RunCode(harness.Tools, agent, """
@@ -142,7 +142,7 @@ public sealed class PtcRuntimeTests
         using var home = new CompositionHome("");
         using var harness = new Harness();
         using var write = Dsh.Tools.WriteTool.Register(harness.Ctx);
-        var agent = new FakeAgent(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx);
         var path = Path.Combine(home.Root, "composed-result.txt");
         var invocation = namedBinding ? "tools.write(arguments)" : """tools.call("write", arguments)""";
         var result = await RunCode(harness.Tools, agent, $$"""
@@ -264,59 +264,6 @@ public sealed class PtcRuntimeTests
         }
     }
 
-    private sealed class FakeAgent : IAgent
-    {
-        public FakeAgent(Context ctx)
-        {
-            Ctx = ctx;
-            var id = SessionId.Create($"session-{Guid.NewGuid():N}");
-            Session = Session.Create(id, null, new SessionHeader
-            {
-                Version = SessionHeader.SessionFormatVersion,
-                Id = id,
-                CreatedAt = 0,
-                Cwd = Path.GetTempPath(),
-                IsSeeded = false,
-            });
-        }
-
-        public SessionId Id => Session.Id;
-
-        public AgentId AgentId => Session.Header.AgentId ?? AgentId.FromSession(Id);
-
-        public Session Session { get; }
-
-        public ScopeKey ScopeKey { get; } = new();
-
-        public Context Ctx { get; }
-
-        public AgentStatus Status => AgentStatus.Idle;
-
-        public AgentOptions Options { get; } = new();
-
-        public void Cancel(AgentCancelCause cause, bool keepInbox = false)
-        {
-        }
-
-        public Task WhenIdle() => Task.CompletedTask;
-
-        public void Send(UserMessage message, string target, bool wakeup)
-        {
-        }
-
-        public void Followup(UserMessage message)
-        {
-        }
-
-        public void Steer(UserMessage message)
-        {
-        }
-
-        public void Inject(UserMessage message)
-        {
-        }
-    }
-
     private static void RegisterEcho(ToolRuntime tools, string name)
         => tools.Register(new ToolDefinition
         {
@@ -351,7 +298,7 @@ public sealed class PtcRuntimeTests
     public async Task RunCode_PureComputation_ReturnsValue()
     {
         using var harness = new Harness();
-        var agent = new FakeAgent(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx);
 
         var result = await RunCode(harness.Tools, agent, "return JsonValue.Create(3 + 4);", timeoutMs: 20000);
 
@@ -364,7 +311,7 @@ public sealed class PtcRuntimeTests
     public async Task RunCode_BindingCall_LandsDispatchEventsAndReturnsValue()
     {
         using var harness = new Harness();
-        var agent = new FakeAgent(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx);
         RegisterEcho(harness.Tools, "echo");
 
         var result = await RunCode(harness.Tools, agent, """
@@ -387,7 +334,7 @@ public sealed class PtcRuntimeTests
     public async Task RunCode_InfiniteLoop_TimesOutAndIsKilled()
     {
         using var harness = new Harness();
-        var agent = new FakeAgent(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx);
         var stopwatch = Stopwatch.StartNew();
 
         var result = await RunCode(harness.Tools, agent, "while (true) { }", timeoutMs: 750);
@@ -402,7 +349,7 @@ public sealed class PtcRuntimeTests
     public async Task RunCode_CompileError_ReportsDiagnostics()
     {
         using var harness = new Harness();
-        var agent = new FakeAgent(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx);
 
         var result = await RunCode(harness.Tools, agent, "this is not valid C# ;;;");
 
@@ -417,7 +364,7 @@ public sealed class PtcRuntimeTests
         using var home = new CompositionHome("");
         using var harness = new Harness();
         using var write = Dsh.Tools.WriteTool.Register(harness.Ctx);
-        var agent = new FakeAgent(harness.Ctx);
+        var agent = new TestAgent(harness.Ctx);
         var directPath = Path.Combine(home.Root, "direct.txt");
         var nestedPath = Path.Combine(home.Root, "nested.txt");
         var blockedPath = Path.Combine(home.Root, "blocked.txt");

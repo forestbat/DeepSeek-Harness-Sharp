@@ -123,62 +123,11 @@ public sealed class SessionChunkedFrameIndexTests : IDisposable
         Assert.Equal((100L, 300L, 0), (mergedAllEmpty[1].Start, mergedAllEmpty[1].End, mergedAllEmpty[1].EventCount));
     }
 
-    private string NewRoot()
-    {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-chunked-index-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(root);
-        _roots.Add(root);
-        return root;
-    }
+    private string NewRoot() => TempTree.CreateTracked(_roots, "dsh-chunked-index");
 
-    private static SessionHeader NewHeader(string root) => new()
-    {
-        Version = SessionHeader.SessionFormatVersion,
-        Id = SessionId.Create(Guid.NewGuid().ToString("N")),
-        CreatedAt = 1_700_000_000_000,
-        Cwd = Path.Combine(root, "workspace"),
-        IsSeeded = false,
-    };
+    private static SessionHeader NewHeader(string root) => SessionLogFixture.HeaderIn(root);
 
-    /** 大量 chunk(默认打包成多行记录) + 每 40 回合一条请求头: 与现场日志的比例一致。 */
-    private static List<SessionEvent> BuildEvents(SessionHeader header, int count)
-    {
-        var session = Session.Create(header.Id, null, header);
-        var turn = 1;
-        while (session.Seq < count)
-        {
-            if (turn % 40 == 1)
-            {
-                session.Append(new RequestHeaderPayload(
-                    new EpochHeader(new LlmCallConfig("deepseek-official", "deepseek-v4-flash")),
-                    RequestHeaderReasons.Initial));
-                if (session.Seq >= count) break;
-                session.Append(new RequestContextPayload("deepseek-official", "deepseek-v4-flash"));
-                if (session.Seq >= count) break;
-            }
-            session.Append(new TurnStartPayload(turn));
-            if (session.Seq >= count) break;
-            session.Append(new StepStartPayload(turn, 1));
-            if (session.Seq >= count) break;
-            session.Append(new AssistantChunkPayload(turn, 1, new StreamChunk.TextDelta(0, $"chunk {session.Seq} 行内容\n")));
-            if (session.Seq >= count) break;
-            session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"q{turn}")), new SurfaceOp.Append());
-            if (session.Seq >= count) break;
-            session.Append(
-                new AssistantMessagePayload(turn, 1,
-                    MessageFactory.CreateAssistantMessage([new TextBlock($"a{turn}")], "deepseek-official", "deepseek-v4-flash")),
-                new SurfaceOp.Append(),
-                [session.Seq - 2]);
-            turn += 1;
-        }
-        return [.. session.SnapshotEvents()];
-    }
+    private static List<SessionEvent> BuildEvents(SessionHeader header, int count) => SessionLogFixture.Events(header, count);
 
-    public void Dispose()
-    {
-        foreach (var root in _roots)
-        {
-            try { Directory.Delete(root, recursive: true); } catch (IOException) { }
-        }
-    }
+    public void Dispose() => TempTree.DeleteAll(_roots);
 }

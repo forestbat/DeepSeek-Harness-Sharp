@@ -292,9 +292,7 @@ public sealed class BorrowedOutboundProxyTests
         await using var ssh = await TestSshServer.StartAsync(TestContext.Current.CancellationToken);
         await using var baseline = new TestForwardProxy();
         var root = TempTree.CreateSocketDirectory("b80d");
-        using var releases = new TcpListener(IPAddress.Loopback, 0);
-        releases.Start();
-        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        await using var releases = new FleetTestReleaseServer(null);
         try
         {
             var home = new HarnessHome(root);
@@ -303,9 +301,9 @@ public sealed class BorrowedOutboundProxyTests
             HarnessSettings.SaveBorrowedOutboundMachine(home, "missing");
             var before = await File.ReadAllTextAsync(home.SettingsFile, Ct);
             var serving = via == DownloadVia.Auto
-                ? FleetSshEndToEndTests.ServeReleaseAsync(releases, null, cancellation.Token)
+                ? releases.Transferred
                 : Task.CompletedTask;
-            var port = ((IPEndPoint)releases.LocalEndpoint).Port;
+            var port = releases.Port;
             var progress = new List<string>();
             var installer = new RemoteDsharpInstaller(new SshTransport(ssh.Machine("download-target", root)));
             var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => installer.EnsureAsync(
@@ -314,7 +312,7 @@ public sealed class BorrowedOutboundProxyTests
             Assert.Equal("The selected outbound machine does not exist.", failure.Message);
             await serving;
             Assert.Equal(via == DownloadVia.Auto, progress.Any(message => message.Contains("改由本地下发", StringComparison.Ordinal)));
-            Assert.False(releases.Pending(), "A rejected local archive route must never make a direct HTTP request.");
+            Assert.False(releases.Pending, "A rejected local archive route must never make a direct HTTP request.");
             Assert.Empty(baseline.Requests);
             Assert.Equal(before, await File.ReadAllTextAsync(home.SettingsFile, Ct));
             Assert.Null((await installer.InspectAsync(Ct)).CommandPath);
@@ -322,7 +320,6 @@ public sealed class BorrowedOutboundProxyTests
         }
         finally
         {
-            cancellation.Cancel();
             TempTree.Delete(root);
         }
     }
@@ -399,6 +396,8 @@ public sealed class BorrowedOutboundProxyTests
             Assert.Equal(invalidSelection, HarnessSettings.Load(home).Network?.BorrowedOutboundMachine);
             Assert.Single(baseline.Requests);
             Assert.Empty(replacement.Requests);
+            await using var cold = new BorrowedOutboundRoute(home, new OutboundProxy());
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await cold.AcquireAsync(Ct));
 
             await route.SelectAsync(null, Ct);
             await using var repaired = await route.AcquireAsync(Ct);
@@ -422,10 +421,7 @@ public sealed class BorrowedOutboundProxyTests
         try
         {
             var home = Configure(root, ssh, unused, "A", baseline: baseline);
-            using var endpoint = new TcpListener(IPAddress.Loopback, 0);
-            endpoint.Start();
-            var port = ((IPEndPoint)endpoint.LocalEndpoint).Port;
-            endpoint.Stop();
+            var port = TestPort.FreeLoopback();
             var store = new MachineStore(home);
             store.Upsert(store.Load().Find("A")! with { OutboundTunnel = new("proxyCommand", $"http://127.0.0.1:{port}") });
             using var proxy = new OutboundProxy();
@@ -696,7 +692,7 @@ public sealed class BorrowedOutboundProxyTests
         {
             TempTree.AssertFitsMacOsSocketLimit(Path.Combine(remote, "run", "host.sock"));
             var archive = await FleetSshEndToEndTests.BuildArchiveAsync(executable, RuntimeInformation.RuntimeIdentifier, ssh.Root, Ct);
-            await using var release = new ReleaseArchiveProxy(archive);
+            await using var release = new FleetTestReleaseServer(archive);
             var home = new HarnessHome(root);
             var borrowed = ObserveSsh(ssh.Machine("archive-route", root), root) with
             {
@@ -954,39 +950,6 @@ public sealed class BorrowedOutboundProxyTests
         }
     }
 
-    [Fact(Explicit = true)]
-    public async Task InvalidSavedSelection_FailsClosed_AndNeverClearsOrFallsBackToBaseline()
-    {
-        FleetSshEndToEndTests.RequireEnvironment();
-        await using var ssh = await TestSshServer.StartAsync(TestContext.Current.CancellationToken);
-        await using var forwarding = new TestForwardProxy(keepAlive: true);
-        await using var baseline = new TestForwardProxy(keepAlive: true);
-        var root = TempTree.CreateSocketDirectory("b80i");
-        try
-        {
-            var home = Configure(root, ssh, forwarding, "A", baseline: baseline);
-            using var proxy = new OutboundProxy();
-            await using var route = new BorrowedOutboundRoute(home, proxy);
-            await using var lease = await route.AcquireAsync(Ct);
-            using var client = new HttpClient(proxy.CreateHandler());
-            Assert.Equal(TestForwardProxy.ProxiedBody, await client.GetStringAsync("http://example.com/before-invalid", Ct));
-            HarnessSettings.SaveBorrowedOutboundMachine(home, "does-not-exist");
-            var saved = await File.ReadAllTextAsync(home.SettingsFile, Ct);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => route.ReloadAsync(Ct));
-            await FleetConnectionTests.WaitForAsync(() => forwarding.ActiveConnections == 0);
-            Assert.NotNull(await Record.ExceptionAsync(() => client.GetStringAsync("http://example.com/must-fail", Ct)));
-            Assert.True(saved == await File.ReadAllTextAsync(home.SettingsFile, Ct), "Reload must not clear or replace an invalid saved selection.");
-            Assert.Empty(baseline.Requests);
-            Assert.Single(forwarding.Requests);
-            await using var cold = new BorrowedOutboundRoute(home, new OutboundProxy());
-            await Assert.ThrowsAsync<InvalidOperationException>(async () => await cold.AcquireAsync(Ct));
-        }
-        finally
-        {
-            TempTree.Delete(root);
-        }
-    }
-
     internal static MachineSpec ObserveSsh(MachineSpec machine, string root)
     {
         var commands = RemoteShell.Quote(Path.Combine(root, "owned-ssh-commands.txt"));
@@ -1029,53 +992,6 @@ public sealed class BorrowedOutboundProxyTests
             });
             Assert.True(fields.Length == 2 && fields[1].Length > 0, "Each owned password-authentication transport must identify its askpass file.");
             Assert.False(File.Exists(fields[1]), "The owned SSH askpass must be absent after retirement.");
-        }
-    }
-
-    private sealed class ReleaseArchiveProxy : IAsyncDisposable
-    {
-        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
-        private readonly CancellationTokenSource _stop = new();
-        private readonly Task _serve;
-
-        public ReleaseArchiveProxy(string archive)
-        {
-            _listener.Start();
-            _serve = ServeAsync(archive);
-        }
-
-        public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
-        public string? Request { get; private set; }
-        public long BytesTransferred { get; private set; }
-        public Task Transferred => _serve;
-
-        private async Task ServeAsync(string archive)
-        {
-            using var client = await _listener.AcceptTcpClientAsync(_stop.Token);
-            await using var stream = client.GetStream();
-            using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
-            Request = await reader.ReadLineAsync(_stop.Token);
-            while (await reader.ReadLineAsync(_stop.Token) is { Length: > 0 }) { }
-            await using var file = File.OpenRead(archive);
-            var header = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {file.Length}\r\nConnection: close\r\n\r\n");
-            await stream.WriteAsync(header, _stop.Token);
-            await file.CopyToAsync(stream, _stop.Token);
-            BytesTransferred = file.Position;
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await _stop.CancelAsync();
-            _listener.Stop();
-            try
-            {
-                await _serve;
-            }
-            catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
-            finally
-            {
-                _stop.Dispose();
-            }
         }
     }
 

@@ -12,18 +12,9 @@ namespace Dsh.Tests;
 public sealed class SessionFoldCheckpointTests : IDisposable
 {
     private const string TestCwd = "/tmp/dsh-fold-checkpoint";
-    private readonly string _root = Path.Combine(Path.GetTempPath(), $"dsh-fold-{Guid.NewGuid():N}");
+    private readonly string _root = TempTree.CreateDirectory("dsh-fold");
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(_root, recursive: true);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-        }
-    }
+    public void Dispose() => TempTree.Delete(_root);
 
     [Fact]
     public void Checkpoint_CarriesRequestHeaderAndContext_AndWindowedRestoreMatchesFull()
@@ -267,17 +258,6 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         Assert.NotNull(session.FoldSnapshotIfDue());
     }
 
-    private static SessionHeader NewHeader()
-    {
-        var id = SessionId.Create(Guid.NewGuid().ToString("N"));
-        return new SessionHeader
-        {
-            Version = SessionHeader.SessionFormatVersion,
-            Id = id,
-            CreatedAt = 1700000000000,
-            Cwd = TestCwd,
-            IsSeeded = false
-        };
-    }
+    private static SessionHeader NewHeader() => SessionLogFixture.Header(TestCwd);
 }
 

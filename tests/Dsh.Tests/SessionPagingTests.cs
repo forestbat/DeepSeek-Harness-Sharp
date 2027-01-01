@@ -133,14 +133,7 @@ public sealed class SessionPagingTests
     /** 造一份稠密 seq 的事件序列(真实会话就是这么长的: 绝大多数是流式 chunk)。 */
     private static (Session Source, IReadOnlyList<SessionEvent> Events) BuildSource(int count)
     {
-        var header = new SessionHeader
-        {
-            Version = SessionHeader.SessionFormatVersion,
-            Id = SessionId.Create(Guid.NewGuid().ToString("N")),
-            Cwd = Path.GetFullPath("."),
-            CreatedAt = 0,
-            IsSeeded = false,
-        };
+        var header = SessionLogFixture.Header(Path.GetFullPath("."), createdAt: 0);
         var session = Session.Create(header.Id, null, header);
         var turn = 1;
         while (session.Seq < count)

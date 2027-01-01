@@ -239,9 +239,6 @@ public sealed class FleetSshEndToEndTests
         var harness = TempTree.CreateSocketDirectory("fd");
         var clientHome = RealHostProcesses.CreateHome("fdr");
         await using var localBaseline = new TestForwardProxy();
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        using var transferCancellation = CancellationTokenSource.CreateLinkedTokenSource(Ct);
         try
         {
             var direct = server.Machine("download-proxy", harness);
@@ -254,8 +251,9 @@ public sealed class FleetSshEndToEndTests
             var proxy = $"ssh -T -p {direct.Port} -i {RemoteShell.Quote(direct.KeyPath!)} {string.Join(' ', direct.SshOptions!.Select(option => $"-o {RemoteShell.Quote(option)}"))} -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o IdentitiesOnly=yes -W %h:%p {direct.User}@{direct.Host}";
             var machine = direct with { Proxy = proxy };
             var archive = await BuildArchiveAsync(executable, Rid, server.Root, Ct);
-            var serving = ServeReleaseAsync(listener, archive, transferCancellation.Token);
-            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            await using var release = new FleetTestReleaseServer(archive, $"GET /releases/latest/download/{RemoteDsharpInstaller.AssetName(Rid)} HTTP/1.1");
+            var serving = release.Transferred;
+            var port = release.Port;
             var settings = new DeploySettings
             {
                 Via = via,
@@ -275,38 +273,11 @@ public sealed class FleetSshEndToEndTests
         }
         finally
         {
-            transferCancellation.Cancel();
             RealHostProcesses.KillAll(harness);
             TempTree.Delete(harness);
             TempTree.Delete(clientHome);
         }
         guard.AssertUnchanged();
-    }
-
-    internal static async Task ServeReleaseAsync(TcpListener listener, string? archive, CancellationToken cancellationToken)
-    {
-        using var client = await listener.AcceptTcpClientAsync(cancellationToken);
-        await using var stream = client.GetStream();
-        using var reader = new StreamReader(stream, leaveOpen: true);
-        var request = await reader.ReadLineAsync(cancellationToken);
-        Assert.Equal($"GET /releases/latest/download/{RemoteDsharpInstaller.AssetName(Rid)} HTTP/1.1", request);
-        while (await reader.ReadLineAsync(cancellationToken) is { Length: > 0 })
-        {
-        }
-        if (archive is null)
-        {
-            await using var missing = new StreamWriter(stream, leaveOpen: true);
-            await missing.WriteAsync("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            await missing.FlushAsync(cancellationToken);
-            return;
-        }
-        await using var file = File.OpenRead(archive);
-        await using (var writer = new StreamWriter(stream, leaveOpen: true))
-        {
-            await writer.WriteAsync($"HTTP/1.1 200 OK\r\nContent-Length: {file.Length}\r\nConnection: close\r\n\r\n");
-            await writer.FlushAsync(cancellationToken);
-        }
-        await file.CopyToAsync(stream, cancellationToken);
     }
 
     /** The CLI of another harness home lists the remote session and diagnoses the machine through the same ssh path. */
@@ -412,7 +383,7 @@ internal sealed class TestSshServer : IAsyncDisposable
         await RunAsync("ssh-keygen", ["-q", "-t", "ed25519", "-C", "dsh-test", "-N", "", "-f", Path.Combine(root, "host_key")], cancellationToken);
         await RunAsync("ssh-keygen", ["-q", "-t", "ed25519", "-C", "dsh-test", "-N", "", "-f", Path.Combine(root, "client_key")], cancellationToken);
         File.Copy(Path.Combine(root, "client_key.pub"), Path.Combine(root, "authorized_keys"));
-        var port = FreePort();
+        var port = TestPort.FreeLoopback();
         var config = Path.Combine(root, "sshd_config");
         await File.WriteAllTextAsync(config, Config(root, port, allowTcpForwarding), cancellationToken);
         var process = TestProcessScope.Start(new ProcessStartInfo("/usr/sbin/sshd", ["-D", "-e", "-f", config])
@@ -496,13 +467,6 @@ internal sealed class TestSshServer : IAsyncDisposable
 
     /** The .NET installation running this test (<root>/shared/Microsoft.NETCore.App/<version>), which the framework-dependent build needs on the "remote" side too. */
     private static string DotnetRoot => Path.GetFullPath(Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location)!, "..", "..", ".."));
-
-    private static int FreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
 
     private Task WaitListeningAsync(CancellationToken cancellationToken)
         => _listening.Task.WaitAsync(StartTimeout, cancellationToken);

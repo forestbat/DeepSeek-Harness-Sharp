@@ -77,9 +77,7 @@ public sealed class LspSearchAnchorTests
 
             Assert.Equal("csharp", result["languageId"]!.GetValue<string>());
             var metadata = result["metadata"]!;
-            Assert.False(metadata["partial"]!.GetValue<bool>());
-            Assert.False(metadata["truncated"]!.GetValue<bool>());
-            Assert.Null(metadata["pending"]);
+            TestLspMetadata.AssertComplete(metadata);
         }
         finally
         {

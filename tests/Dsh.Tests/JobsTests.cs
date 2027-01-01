@@ -27,7 +27,7 @@ public partial class JobsTests : IDisposable
         _subprocess = new SubprocessService(_ctx);
         _agents = new AgentRegistry(_ctx);
         _jobs = new LocalJobsService(_ctx);
-        _tempDir = Path.Combine(Path.GetTempPath(), $"dsh-jobs-tests-{Guid.NewGuid():N}");
+        _tempDir = TempTree.CreateDirectory("dsh-jobs-tests");
         Directory.CreateDirectory(_tempDir);
     }
 
@@ -78,46 +78,6 @@ public partial class JobsTests : IDisposable
 
         Assert.Equal(0, outcome.ExitCode);
         Assert.Equal("pipe-input", handle.StdoutReader.ReadFrom(0).Text);
-    }
-
-    private sealed class FakeAgent : IAgent
-    {
-        public FakeAgent(Context ctx, string directory, AgentRegistry agents, AgentStatus status = AgentStatus.Idle)
-        {
-            Ctx = ctx;
-            Status = status;
-            _agents = agents;
-            var id = SessionId.Create($"session-{Guid.NewGuid():N}");
-            Session = Session.Create(id, null, new SessionHeader
-            {
-                Version = SessionHeader.SessionFormatVersion,
-                Id = id,
-                CreatedAt = 0,
-                Cwd = directory,
-                IsSeeded = false,
-            });
-        }
-
-        private readonly AgentRegistry _agents;
-
-        public SessionId Id => Session.Id;
-        public AgentId AgentId => Session.Header.AgentId ?? AgentId.FromSession(Id);
-        public Session Session { get; }
-        public ScopeKey ScopeKey { get; } = new();
-        public Context Ctx { get; }
-        public AgentStatus Status { get; }
-        public AgentOptions Options { get; } = new();
-        public List<UserMessage> Injected { get; } = [];
-        public List<UserMessage> Followups { get; } = [];
-        public List<UserMessage> Steers { get; } = [];
-
-        public void Register() => _agents.Register(this);
-        public void Cancel(AgentCancelCause cause, bool keepInbox = false) { }
-        public Task WhenIdle() => Task.CompletedTask;
-        public void Send(UserMessage message, string target, bool wakeup) { }
-        public void Followup(UserMessage message) => Followups.Add(message);
-        public void Steer(UserMessage message) => Steers.Add(message);
-        public void Inject(UserMessage message) => Injected.Add(message);
     }
 
     private string StartBashJob(IAgent? owner, string command, int? outputLimitBytes = null)
@@ -202,9 +162,9 @@ public partial class JobsTests : IDisposable
     private static string TextOf(ToolExecutionResult result)
         => string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text));
 
-    private FakeAgent NewAgent(AgentStatus status = AgentStatus.Idle)
+    private TestAgent NewAgent(AgentStatus status = AgentStatus.Idle)
     {
-        var agent = new FakeAgent(_ctx, _tempDir, _agents, status);
+        var agent = new TestAgent(_ctx, _tempDir, status: status, registry: _agents);
         agent.Register();
         return agent;
     }
@@ -451,9 +411,9 @@ public partial class JobsTests : IDisposable
             var jobs = new LocalJobsService(ctx, new LocalJobsConfig { MaxConcurrentJobsPerOwner = 2 });
             var agents = new AgentRegistry(ctx);
             jobs.AttachController("test");
-            var agentA = new FakeAgent(ctx, _outer._tempDir, agents);
+            var agentA = new TestAgent(ctx, _outer._tempDir, registry: agents);
             agentA.Register();
-            var agentB = new FakeAgent(ctx, _outer._tempDir, agents);
+            var agentB = new TestAgent(ctx, _outer._tempDir, registry: agents);
             agentB.Register();
 
             JobStart Spec(IAgent? owner, string label) => new()
@@ -620,7 +580,7 @@ public partial class JobsTests : IDisposable
             var agents = new AgentRegistry(ctx);
             if (!ProbeBash(subprocess)) return;
             PersistentBashTool.Register(ctx, new PersistentBashConfig { MaxOutputChars = 200, TimeoutMs = 10_000 });
-            var agent = new FakeAgent(ctx, _outer._tempDir, agents);
+            var agent = new TestAgent(ctx, _outer._tempDir, registry: agents);
             agent.Register();
 
             var result = await tools.Execute(new ToolExecutionInput
@@ -664,7 +624,7 @@ public partial class JobsTests : IDisposable
             var agents = new AgentRegistry(ctx);
             Assert.True(ProbeBash(subprocess), "The timeout/reset regression requires a real bash executable.");
             PersistentBashTool.Register(ctx, new PersistentBashConfig { TimeoutMs = 500 });
-            var agent = new FakeAgent(ctx, _outer._tempDir, agents);
+            var agent = new TestAgent(ctx, _outer._tempDir, registry: agents);
             agent.Register();
 
             var slow = await tools.Execute(new ToolExecutionInput
@@ -711,7 +671,7 @@ public partial class JobsTests : IDisposable
                 using var subprocess = new SubprocessService(ctx);
                 var agents = new AgentRegistry(ctx);
                 PersistentBashTool.Register(ctx, new PersistentBashConfig { TimeoutMs = ShortTimeoutMs, BashPath = slowBash });
-                var agent = new FakeAgent(ctx, _outer._tempDir, agents);
+                var agent = new TestAgent(ctx, _outer._tempDir, registry: agents);
                 agent.Register();
 
                 var result = await tools.Execute(new ToolExecutionInput

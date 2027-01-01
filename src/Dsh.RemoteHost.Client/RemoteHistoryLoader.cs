@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Persistence;
@@ -82,6 +83,75 @@ public static class RemoteHistoryLoader
         => LoadRangeAsync(client, sessionId, 0, totalBytes, cancellationToken);
 
     /**
+     * 流式版本: 把整份历史按"总条数 ÷ 核数"切成几段**并行**取, 但**每段到手就交出去**(按序号升序, 不攒齐)。
+     *
+     * 客户端因此可以边收边建索引、边投影: 首屏只等第一段, 不必等整份日志落下来。
+     * 按**事件序号**切而不是按字节偏移切: 日志的帧边界会变(后台会把碎帧合并成粗帧, 那要改字节偏移), 序号不会 ——
+     * 于是后台收拾与正在打开会话的读者可以并行, 谁也不用等谁。
+     * 某一段取不回来就跳过它(留出的缺口由调用方按序号区间补), 其余各段照常交付 ——
+     * 一段坏了不值得把已经到手的几千条历史一起扔掉。
+     *
+     * firstLane: 前几路已经由调用方先取走了(它要先看一眼首段才决定要不要流式), 这一路之后才在这里起。
+     */
+    public static async IAsyncEnumerable<RemoteLogSlice> StreamSlicesAsync(
+        RemoteHostClient client,
+        string sessionId,
+        long totalEvents,
+        int firstLane = 0,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        if (totalEvents <= 0 || !client.Supports(HostProtocol.LogSliceCapability))
+            yield break;
+        var lanes = LaneCount(totalEvents);
+        var sliceEvents = LaneShare(totalEvents);
+        var fetching = new Task<RemoteLogSlice?>[lanes];
+        for (var lane = firstLane; lane < lanes; lane += 1)
+        {
+            var fromEvent = (long)lane * sliceEvents;
+            var want = (int)Math.Min(sliceEvents, totalEvents - fromEvent);
+            fetching[lane] = fromEvent >= totalEvents
+                ? Task.FromResult<RemoteLogSlice?>(null)
+                : FetchSliceAsync(client, sessionId, fromEvent, want, cancellationToken);
+        }
+        // 按序号序交付: 段是并行的, 交出去却必须有序 —— 索引与序号游标都是按顺序接的。
+        for (var lane = Math.Max(0, firstLane); lane < lanes; lane += 1)
+        {
+            if (await fetching[lane].ConfigureAwait(false) is { } slice)
+                yield return slice;
+        }
+    }
+
+    /**
+     * 取一段按事件序号给的日志字节(覆盖 [fromEvent, fromEvent + maxEvents) 的整帧);
+     * 取不回来或哈希不符返回 null(由调用方决定留缺口还是整段退回)。
+     */
+    public static async Task<RemoteLogSlice?> FetchSliceAsync(
+        RemoteHostClient client, string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var slice = await client.GetSessionLogSliceAsync(sessionId, fromEvent, maxEvents, cancellationToken)
+                .ConfigureAwait(false);
+            return slice.ContentHash.Length > 0
+                && !string.Equals(slice.ContentHash, SessionLogSlice.HashOf(slice.Bytes), StringComparison.Ordinal)
+                ? null
+                : slice;
+        }
+        catch (Exception error) when (error is IOException or StreamJsonRpc.RemoteInvocationException
+            or FormatException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /** 整份日志分成几路取: 本机核数, 但总量比它小就一路一份(段不能是 0)。 */
+    public static int LaneCount(long total) => (int)Math.Min(Lanes, Math.Max(1, total));
+
+    /** 每一路拿多少: 总量 ÷ 路数, 向上取整。 */
+    public static int LaneShare(long total)
+        => (int)Math.Min(int.MaxValue, (total + LaneCount(total) - 1) / LaneCount(total));
+
+    /**
      * 取日志字节区间 `[fromByte, fromByte + maxBytes)` 的若干段(并行, 按字节起点升序)。
      *
      * 段大小与整份同样按"这一段有多少字节 ÷ 本机核数"算出, 没有第二套页大小常量的余地:
@@ -114,8 +184,8 @@ public static class RemoteHistoryLoader
         long maxBytes,
         CancellationToken cancellationToken)
     {
-        var lanes = (int)Math.Min(Lanes, maxBytes);
-        var chunkBytes = (int)Math.Min(int.MaxValue, (maxBytes + lanes - 1) / lanes);
+        var lanes = LaneCount(maxBytes);
+        var chunkBytes = LaneShare(maxBytes);
         var fetched = new RemoteLogChunk?[lanes];
         await Parallel.ForAsync(0, lanes,
             new ParallelOptions { MaxDegreeOfParallelism = lanes, CancellationToken = cancellationToken },

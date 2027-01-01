@@ -14,7 +14,7 @@ public class SkillTests
     public async Task FileSystemProvider_Discovers_And_Loads_Directory_Skill()
     {
         var ctx = new Context();
-        _ = new SkillRegistry(ctx, new SkillRegistryConfig()); var root = Path.Combine(Path.GetTempPath(), $"dsh-skills-{Guid.NewGuid():N}");
+        _ = new SkillRegistry(ctx, new SkillRegistryConfig()); var root = TempTree.CreateDirectory("dsh-skills");
         try
         {
             var skillDir = Path.Combine(root, "alpha-skill");
@@ -352,12 +352,7 @@ public class SkillTests
     public async Task Catalog_Is_Injected_As_User_Prefix_Reminder()
     {
         var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        _ = new LlmRuntime(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (_, _, _, agents) = TestAgentRuntime.Compose(ctx);
         var skills = new SkillRegistry(ctx, new SkillRegistryConfig());
         using var registration = skills.Register(new SkillRegistration
         {

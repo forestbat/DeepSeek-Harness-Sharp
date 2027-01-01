@@ -31,111 +31,12 @@ using A2ARole = global::A2A.Role;
 using SendMessageRequest = global::A2A.SendMessageRequest;
 using TaskState = global::A2A.TaskState;
 
+using static Dsh.Tests.TestLlm;
+
 namespace Dsh.Tests;
 
 public sealed class AgentExecutionOrchestrationTests
 {
-    private sealed class TestMessageBus(Context ctx, IPersistentAgentManager? persistent = null) : IAgentMessageBus
-    {
-        private readonly ConcurrentDictionary<AgentId, List<AgentEnvelope>> _offline = new();
-        private readonly HashSet<string> _seenKeys = [];
-        private readonly Lock _sync = new();
-
-        public List<AgentEnvelope> DeliveredEnvelopes { get; } = [];
-
-        public async Task<AgentDeliveryResult> SendAsync(AgentEnvelope envelope, CancellationToken cancellationToken = default)
-        {
-            lock (_sync)
-            {
-                DeliveredEnvelopes.Add(envelope);
-                if (envelope.IdempotencyKey is { Length: > 0 } key && !_seenKeys.Add(key))
-                    return new AgentDeliveryResult(envelope.EnvelopeId, AgentDeliveryStatus.Deduplicated, envelope.TargetAgentId);
-            }
-
-            if (envelope.Sender.Kind == PrincipalKind.Agent
-                && envelope.TrustLevel == MessageTrustLevel.ExternalAgent
-                && envelope.Intent == AgentMessageIntent.Control)
-            {
-                return new AgentDeliveryResult(
-                    envelope.EnvelopeId,
-                    AgentDeliveryStatus.Rejected,
-                    envelope.TargetAgentId,
-                    Reason: "ExternalAgent cannot send Control intent");
-            }
-
-            var agents = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
-            var target = ResolveLive(agents, envelope.TargetAgentId, envelope.TargetSessionId);
-            var woke = false;
-            if (target is null && envelope.WakeIfSuspended && persistent is not null)
-            {
-                target = await persistent.WakeAsync(envelope.TargetAgentId, cancellationToken);
-                woke = true;
-            }
-            if (target is null)
-            {
-                var list = _offline.GetOrAdd(envelope.TargetAgentId, _ => []);
-                lock (list)
-                    list.Add(envelope);
-                return new AgentDeliveryResult(envelope.EnvelopeId, AgentDeliveryStatus.QueuedOffline, envelope.TargetAgentId);
-            }
-
-            target.Session.Append(new AgentEnvelopePayload(
-                envelope,
-                woke ? AgentDeliveryStatus.WokeAndDelivered : AgentDeliveryStatus.DeliveredLive));
-            var msg = MessageFactory.CreateUserText(envelope.Body);
-            if (envelope.Intent == AgentMessageIntent.Steer)
-                target.Steer(msg);
-            else
-                target.Followup(msg);
-            return new AgentDeliveryResult(
-                envelope.EnvelopeId,
-                woke ? AgentDeliveryStatus.WokeAndDelivered : AgentDeliveryStatus.DeliveredLive,
-                target.AgentId,
-                target.Id);
-        }
-
-        public Task<int> FlushOfflineAsync(AgentId agentId, CancellationToken cancellationToken = default)
-        {
-            if (!_offline.TryRemove(agentId, out var queued))
-                return Task.FromResult(0);
-            var agents = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
-            var target = ResolveLive(agents, agentId, null);
-            if (target is null)
-                return Task.FromResult(0);
-            foreach (var envelope in queued)
-                target.Followup(MessageFactory.CreateUserText(envelope.Body));
-            return Task.FromResult(queued.Count);
-        }
-
-        public IReadOnlyList<AgentEnvelope> PeekOffline(AgentId agentId)
-            => _offline.TryGetValue(agentId, out var queued) ? [.. queued] : [];
-
-        public IDisposable Subscribe(AgentEventSubscription subscription, Func<AgentRuntimeEvent, ValueTask>? handler = null)
-            => new NoopDisposable();
-
-        public IReadOnlyList<AgentEventSubscription> ListSubscriptions(AgentId? publisher = null) => [];
-
-        public Task PublishEventAsync(AgentRuntimeEvent runtimeEvent, CancellationToken cancellationToken = default)
-            => Task.CompletedTask;
-
-        private static IAgent? ResolveLive(AgentRegistry? agents, AgentId agentId, SessionId? sessionId)
-        {
-            if (agents is null)
-                return null;
-            if (sessionId is { } sid && agents.Get(sid) is { } bySession)
-                return bySession;
-            return agents.List().FirstOrDefault(agent =>
-                agent.AgentId == agentId || agent.Session.Header.AgentId == agentId || agent.Id.Value == agentId.Value);
-        }
-
-        private sealed class NoopDisposable : IDisposable
-        {
-            public void Dispose()
-            {
-            }
-        }
-    }
-
     private sealed class TestPersistentManager(Context ctx) : IPersistentAgentManager
     {
         private readonly Dictionary<AgentId, AgentProfile> _profiles = [];
@@ -222,85 +123,6 @@ public sealed class AgentExecutionOrchestrationTests
             => throw new NotSupportedException();
 
         public Task<bool> DeleteAsync(AgentId id, CancellationToken cancellationToken = default) => Task.FromResult(false);
-    }
-
-    private sealed class ScriptedAdapter : LlmAdapter
-    {
-        private readonly Queue<Func<GenerateOptions, IReadOnlyList<StreamChunk>>> _script;
-
-        public ScriptedAdapter(string provider, IEnumerable<Func<GenerateOptions, IReadOnlyList<StreamChunk>>> script)
-        {
-            _script = new Queue<Func<GenerateOptions, IReadOnlyList<StreamChunk>>>(script);
-            ProviderInfo = new LlmProviderInfo(provider, provider);
-        }
-
-        public override LlmProviderInfo ProviderInfo { get; }
-        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
-
-        public override IAsyncEnumerable<StreamChunk> Stream(GenerateOptions options, CancellationToken cancellationToken)
-        {
-            if (_script.Count == 0)
-                throw new InvalidOperationException("scripted adapter: no scripted response left");
-            return Yield(_script.Dequeue()(options), cancellationToken);
-        }
-
-        private static async IAsyncEnumerable<StreamChunk> Yield(
-            IEnumerable<StreamChunk> chunks,
-            [EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            foreach (var chunk in chunks)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                yield return chunk;
-                await Task.Yield();
-            }
-        }
-    }
-
-    private sealed class MockLlmServer : IAsyncDisposable
-    {
-        private readonly WebApplication _app;
-        private readonly Queue<string> _replies;
-
-        private MockLlmServer(IEnumerable<string> replies)
-        {
-            _replies = new Queue<string>(replies);
-            var builder = WebApplication.CreateSlimBuilder();
-            builder.Logging.ClearProviders();
-            builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-            _app = builder.Build();
-            _app.Run(Serve);
-        }
-
-        public static async Task<MockLlmServer> StartAsync(params string[] replies)
-        {
-            var server = new MockLlmServer(replies);
-            await server._app.StartAsync(TestContext.Current.CancellationToken);
-            server.Port = new Uri(server._app.Urls.Single()).Port;
-            return server;
-        }
-
-        public int Port { get; private set; }
-        public string BaseUrl => $"http://127.0.0.1:{Port}";
-
-        private async Task Serve(HttpContext context)
-        {
-            using var reader = new StreamReader(context.Request.Body);
-            _ = await reader.ReadToEndAsync(context.RequestAborted);
-            string reply;
-            lock (_replies)
-                reply = _replies.Count > 0 ? _replies.Dequeue() : "default-reply";
-
-            var lines = V050TestHelpers.TextSse(reply);
-            context.Response.ContentType = "text/event-stream";
-            foreach (var line in lines)
-            {
-                await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes($"{line}\n"), context.RequestAborted);
-                await context.Response.Body.FlushAsync(context.RequestAborted);
-            }
-        }
-
-        public ValueTask DisposeAsync() => _app.DisposeAsync();
     }
 
     private sealed class FakeFleetHost : InMemoryWorkspaceHost
@@ -404,7 +226,8 @@ public sealed class AgentExecutionOrchestrationTests
     public async Task Router_DispatchesAcrossFleetA2aAndMockBackends()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var llmServer = await MockLlmServer.StartAsync("a2a-one", "a2a-two");
+        var replies = new Queue<string>(["a2a-one", "a2a-two"]);
+        await using var llmServer = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse(replies.Dequeue()), TestContext.Current.CancellationToken);
         var a2aCtx = CreateLlmContext(llmServer.BaseUrl);
         using var a2aHandler = new DshAgentHandler(a2aCtx, "test-provider", "test-model");
         using var a2aHost = new A2aHost(a2aHandler, new A2aHostOptions());
@@ -508,13 +331,13 @@ public sealed class AgentExecutionOrchestrationTests
     public async Task DshAgentHandler_SupportsContinuationOnServerAssignedContext_WithExternalAgentTrust()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var llmServer = await MockLlmServer.StartAsync("first-reply", "continued-reply");
+        var replies = new Queue<string>(["first-reply", "continued-reply"]);
+        await using var llmServer = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse(replies.Dequeue()), TestContext.Current.CancellationToken);
         var ctx = CreateLlmContext(llmServer.BaseUrl);
         var agents = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         var persistent = new TestPersistentManager(ctx);
         ctx.Provide(IPersistentAgentManager.ServiceName, persistent);
-        var bus = new TestMessageBus(ctx, persistent);
-        ctx.Provide(IAgentMessageBus.ServiceName, bus);
+        using var bus = new AgentMessageBus(ctx);
 
         using var handler = new DshAgentHandler(ctx, "test-provider", "test-model");
         using var host = new A2aHost(handler, new A2aHostOptions());
@@ -536,7 +359,8 @@ public sealed class AgentExecutionOrchestrationTests
         Assert.False(string.IsNullOrWhiteSpace(r1.Task.ContextId));
         var createdAgent = agents.Get(SessionId.Create(r1.Task.ContextId));
         Assert.NotNull(createdAgent);
-        var firstEnvelope = bus.DeliveredEnvelopes[0];
+        var firstEnvelope = Assert.Single(
+            createdAgent.Session.SnapshotEvents().Select(sessionEvent => sessionEvent.Data).OfType<AgentEnvelopePayload>()).Envelope;
         Assert.Equal(PrincipalKind.Agent, firstEnvelope.Sender.Kind);
         Assert.Equal(MessageTrustLevel.ExternalAgent, firstEnvelope.TrustLevel);
         Assert.Equal(AgentMessageIntent.Task, firstEnvelope.Intent);
@@ -561,13 +385,13 @@ public sealed class AgentExecutionOrchestrationTests
     public async Task DshAgentHandler_RejectsUnknownAndProactiveContinuationContextId()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var llmServer = await MockLlmServer.StartAsync("unused");
+        var replies = new Queue<string>(["unused"]);
+        await using var llmServer = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse(replies.Dequeue()), TestContext.Current.CancellationToken);
         var ctx = CreateLlmContext(llmServer.BaseUrl);
         var agents = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         var persistent = new TestPersistentManager(ctx);
         ctx.Provide(IPersistentAgentManager.ServiceName, persistent);
-        var bus = new TestMessageBus(ctx, persistent);
-        ctx.Provide(IAgentMessageBus.ServiceName, bus);
+        using var bus = new AgentMessageBus(ctx);
 
         var internalLive = await agents.Create(new CreateAgentOptions(
             SessionId.Create("internal-live-session"),
@@ -644,12 +468,7 @@ public sealed class AgentExecutionOrchestrationTests
     {
         var ct = TestContext.Current.CancellationToken;
         var ctx = new Context();
-        var sessions = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        var tools = new ToolRuntime(ctx);
-        var llm = new LlmRuntime(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (sessions, tools, llm, agents) = TestAgentRuntime.Compose(ctx);
         var subagents = new SubagentRuntime(ctx);
         using var spawnReg = SubagentInProcessProviders.RegisterSpawn(ctx);
         using var forkReg = SubagentInProcessProviders.RegisterFork(ctx);
@@ -657,7 +476,7 @@ public sealed class AgentExecutionOrchestrationTests
         using var subagentToolReg = SubagentTool.Apply(ctx, new SubagentToolConfig { Provider = "spawn" });
         using var forkToolReg = SubagentTool.Apply(ctx, new SubagentToolConfig { Provider = "fork", ToolName = "fork_subagent" });
 
-        llm.RegisterAdapter(["test-provider"], new ScriptedAdapter("test-provider",
+        llm.RegisterAdapter(["test-provider"], new ScriptedLlmAdapter("test-provider",
         [
             _ => TextAnswer("parent-got-msg"),
             _ => TextAnswer("parent-got-bus-msg"),
@@ -705,14 +524,14 @@ public sealed class AgentExecutionOrchestrationTests
         await parentHandle.Agent.WhenIdle();
 
         // Now attach IAgentMessageBus and test target:"parent" plus rejection of peer routing via send_message.
-        var bus = new TestMessageBus(ctx);
-        ctx.Provide(IAgentMessageBus.ServiceName, bus);
+        using var bus = new AgentMessageBus(ctx);
 
         var busParentResult = await ExecuteTool(tools, childAgent, SubagentControlTools.SendMessageToolName,
             new JsonObject { ["target"] = "parent", ["content"] = "bus hello parent" }, ct);
         Assert.True(Assert.IsType<ToolExecutionResult.Success>(busParentResult).Value.GetProperty("delivered").GetBoolean());
-        Assert.Single(bus.DeliveredEnvelopes);
-        Assert.Equal(parentHandle.Agent.AgentId, bus.DeliveredEnvelopes[0].TargetAgentId);
+        var delivered = Assert.Single(
+            parentHandle.Agent.Session.SnapshotEvents().Select(sessionEvent => sessionEvent.Data).OfType<AgentEnvelopePayload>());
+        Assert.Equal(parentHandle.Agent.AgentId, delivered.Envelope.TargetAgentId);
 
         var peerRejectedTool = await ExecuteTool(tools, childAgent, SubagentControlTools.SendMessageToolName,
             new JsonObject { ["target"] = peerHandle.Agent.Id.Value, ["content"] = "hello peer" }, ct);
@@ -798,12 +617,7 @@ public sealed class AgentExecutionOrchestrationTests
         session.Cancel();
 
         var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        var tools = new ToolRuntime(ctx);
-        _ = new LlmRuntime(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (_, tools, _, agents) = TestAgentRuntime.Compose(ctx);
         using var persistent = new PersistentAgentManager(ctx);
         using var coordReg = AgentCoordinationTools.Register(ctx);
         var caller = await agents.Create(new CreateAgentOptions(SessionId.Create("spawn-caller")), ct);
@@ -850,17 +664,12 @@ public sealed class AgentExecutionOrchestrationTests
     {
         var ct = TestContext.Current.CancellationToken;
         var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        var llm = new LlmRuntime(ctx);
-        _ = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (_, _, llm, _) = TestAgentRuntime.Compose(ctx);
         _ = ApprovalService.Register(ctx);
         _ = new SubagentRuntime(ctx);
         using var subprocess = new SubprocessService(ctx);
         using var spawn = SubagentInProcessProviders.RegisterSpawn(ctx);
-        llm.RegisterAdapter(["test-provider"], new ScriptedAdapter("test-provider",
+        llm.RegisterAdapter(["test-provider"], new ScriptedLlmAdapter("test-provider",
         [
             _ => TextAnswer("local-result"),
         ]));
@@ -902,12 +711,7 @@ public sealed class AgentExecutionOrchestrationTests
     private static Context CreateLlmContext(string llmBaseUrl)
     {
         var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        var llm = new LlmRuntime(ctx);
-        _ = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (_, _, llm, _) = TestAgentRuntime.Compose(ctx);
         var connection = new Dsh.Llm.DeepSeek.DeepSeekConnectionOptions(
             llmBaseUrl,
             "TEST_KEY",
@@ -927,14 +731,6 @@ public sealed class AgentExecutionOrchestrationTests
         llm.RegisterAdapter(["test-provider"], adapter);
         return ctx;
     }
-
-    private static IReadOnlyList<StreamChunk> TextAnswer(string text) =>
-    [
-        new StreamChunk.BlockStart(0, "text"),
-        new StreamChunk.TextDelta(0, text),
-        new StreamChunk.BlockEnd(0, new TextBlock(text)),
-        new StreamChunk.Finish(new FinishReason.Stop()),
-    ];
 
     private static Task<ToolExecutionResult> ExecuteTool(
         ToolRuntime tools,

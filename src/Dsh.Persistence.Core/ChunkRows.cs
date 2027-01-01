@@ -343,34 +343,44 @@ internal static class ChunkRows
     }
 
     /**
-     * 快速判型: 这条存储记录是不是正文类(消息与工具结果)。
+     * 快速判型: 这条存储记录的类型名是不是给定的那几类之一。
      *
      * 本仓库写的记录都是紧凑 JSON 且 `type` 在最前(打包的 chunk 行同样如此), 所以绝大多数行
      * (流式 chunk, 占日志九成以上) 只比对十几字节的前缀就扔掉, 不进 JSON 解析。
-     * 非常规形状(属性顺序不同的旧日志)一律交给 AsTextEvent 按 type 属性判型。
+     * 非常规形状(属性顺序不同的旧日志)一律返回 true, 交给 `AsEventOfType` 按 type 属性判型。
      */
-    internal static bool MightBeTextRecord(ReadOnlySpan<byte> line)
+    internal static bool MightBeRecordOfType(ReadOnlySpan<byte> line, ReadOnlySpan<byte[]> types)
     {
         if (!line.StartsWith("{\"type\":\""u8))
             return true;
         var rest = line[9..];
-        return rest.StartsWith("user/message\""u8)
-            || rest.StartsWith("assistant/message\""u8)
-            || rest.StartsWith("tool/result\""u8);
+        var end = rest.IndexOf((byte)'"');
+        if (end < 0)
+            return true;
+        var name = rest[..end];
+        foreach (var type in types)
+        {
+            if (name.SequenceEqual(type))
+                return true;
+        }
+        return false;
     }
 
     /**
-     * 把一条正文记录解成信封(负载仍按需解); 不是正文记录返回 null。
-     * 记录可以指向调用方复用的解压缓冲 —— 调用方要在缓冲被复用之前把负载解掉。
+     * 把一条记录解成信封(负载仍按需解); 不是给定类型之一返回 null。
+     * 记录可以指向调用方复用的解压缓冲 —— 调用方要在缓冲被复用之前把负载解掉(或先复制记录字节)。
+     * 前缀判型在调用方做(见 `MightBeRecordOfType`), 这里只负责解信封与按类型筛。
      */
-    internal static SessionEvent? AsTextEvent(ReadOnlyMemory<byte> record)
+    internal static SessionEvent? AsEventOfType(ReadOnlyMemory<byte> record, ReadOnlySpan<string> types)
     {
-        if (!MightBeTextRecord(record.Span)
-            || RecordTypeOf(record.Span) is not { } type
-            || !SessionEventTypes.IsSearchableText(type))
+        if (ParseEnvelope(record, null, out _) is not { } sessionEvent)
             return null;
-        return ParseEnvelope(record, null, out _)
-            ?? throw new FormatException($"text record \"{type}\" is unexpectedly a packed chunk row");
+        foreach (var type in types)
+        {
+            if (sessionEvent.Type == type)
+                return sessionEvent;
+        }
+        return null;
     }
 
     /**

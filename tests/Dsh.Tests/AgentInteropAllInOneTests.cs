@@ -285,8 +285,8 @@ public sealed class AgentInteropAllInOneTests : IDisposable
 
         // Verify scoped peer lacking Agent/Owner privilege cannot access owner LAN beacons or host board.
         var dir = CreateScratchDir("lan-scope");
-        var harness = await MeshHostAndGuiTests.MeshTestHarness.CreateAsync(dir, Ct);
-        await using var host = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness, token: null, Ct);
+        var harness = await MeshTestHarness.CreateAsync(dir, Ct);
+        await using var host = await MeshServerFixture.StartAsync(harness, token: null, Ct);
         var space = harness.ShareControl.Store.CreateSpace(harness.ShareControl.Identity, "lan-space");
         using var peerIdentity = CreatePeerIdentity(dir, "scoped-lan-peer");
         var (_, invite) = harness.ShareControl.Store.CreateInvitation(
@@ -415,8 +415,8 @@ public sealed class AgentInteropAllInOneTests : IDisposable
         => HeadlessGui.RunAsync(async () =>
         {
             var dir = CreateScratchDir("mesh-cockpit-ui");
-            var harness = await MeshHostAndGuiTests.MeshTestHarness.CreateAsync(dir, Ct);
-            await using var host = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness, token: null, Ct);
+            var harness = await MeshTestHarness.CreateAsync(dir, Ct);
+            await using var host = await MeshServerFixture.StartAsync(harness, token: null, Ct);
             await using var client = await host.ConnectAsync("ui-owner", cancellationToken: Ct);
 
             using var vm = new AgentMeshViewModel();

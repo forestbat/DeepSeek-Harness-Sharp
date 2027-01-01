@@ -118,37 +118,22 @@ public sealed class TuiHistoryAcceptanceTests
 
     private static async Task<string?> ValidateAsync(string root, Pick pick, Random random)
     {
-        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
-        Seed(environment.App.Home, root, pick);
-        await using var restarted = await environment.RestartAsync();
-        var agents = restarted.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         using var budget = new CancellationTokenSource(PerSessionBudget);
-        var handle = await agents.Resume(
-            new ResumeAgentOptions(SessionId.Create(pick.Id), new AgentOptions("test", "test-model")),
-            budget.Token);
-        var agent = (AgentLoopAgent)handle.Agent;
-        // 纯头日志(没有任何事件): 转录本来就是空的, "到顶/到底/跳转"都无从谈起, 记为跳过而不是失败。
-        if (agent.Session.Seq == 0)
-            return null;
-        // 折出检查点再重进一次: 只有带检查点的会话才会窗口化恢复(常驻尾窗 + 前缀按页读),
+        // 折出检查点再重进一次(TestTuiHistorySession): 只有带检查点的会话才会窗口化恢复(常驻尾窗 + 前缀按页读),
         // 整份载入的话"滚到顶补页/锚点还原"这两条路径根本没被执行到。
-        agent.Session.AssertFullyFolded();
-        await restarted.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(agent.Session);
-        var eventsTotal = agent.Session.Seq;
-        await using var windowed = await restarted.RestartAsync();
-        agents = windowed.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
-        handle = await agents.Resume(
-            new ResumeAgentOptions(SessionId.Create(pick.Id), new AgentOptions("test", "test-model")),
-            budget.Token);
-        agent = (AgentLoopAgent)handle.Agent;
-        if (eventsTotal >= WindowedFromEvents)
+        await using var history = await TestTuiHistorySession.OpenCorpusAsync(root, pick, budget.Token);
+        // 纯头日志(没有任何事件): 转录本来就是空的, "到顶/到底/跳转"都无从谈起, 记为跳过而不是失败。
+        if (history.CheckpointEvents == 0)
+            return null;
+        var agent = history.Agent;
+        if (history.CheckpointEvents >= WindowedFromEvents)
             Assert.True(agent.Session.ResidentFrom > 0,
-                $"{pick.Id}: {eventsTotal} 条事件必须窗口化恢复, 实际 residentFrom={agent.Session.ResidentFrom}");
+                $"{pick.Id}: {history.CheckpointEvents} 条事件必须窗口化恢复, 实际 residentFrom={agent.Session.ResidentFrom}");
 
         // ---- 1) 一次补页到顶: 补完必须真的到顶(#0), 且视口不被甩到底部 ----
-        using var chat = new ChatWindow(windowed.App.Ctx, agent, windowed.App.Home);
+        using var chat = new ChatWindow(history.Windowed.App.Ctx, agent, history.Windowed.App.Home);
         var pane = chat.InputPane;
-        Draw(chat);
+        TuiFrame.Draw(chat);
         var topCheck = Stopwatch.StartNew();
         // 这里压的是"整段补到顶"( /timestamp 跳转与"补到日志开头"用的同一个原语);
         // 逐屏按键走到顶由 `TuiHistoryScrollToEndsTests` 覆盖(那是用户真按 PageUp 的路径, 成本随数据线性增长)。
@@ -156,7 +141,7 @@ public sealed class TuiHistoryAcceptanceTests
         if (pane.HasOlderHistory)
         {
             pane.ScrollOffset = 0;
-            Draw(chat);
+            TuiFrame.Draw(chat);
             Assert.True(pane.LoadOlderHistoryTo(0), $"{pick.Id}: 一次的整段补页没有接上更早的历史");
             steps = 1;
             // 补完当场就是到顶: 再画一帧会把这个只增的行缓冲重新收窄成"视口所在的那一页"
@@ -164,7 +149,7 @@ public sealed class TuiHistoryAcceptanceTests
             Assert.Equal(0, pane.ReplayFrom);
             Assert.False(pane.StickToBottom, $"{pick.Id}: 补页把视口甩回了底部");
             Assert.Null(pane.OlderHistoryStatusText);
-            Draw(chat);
+            TuiFrame.Draw(chat);
         }
         topCheck.Stop();
         Assert.NotEmpty(pane.SnapshotLines());
@@ -181,14 +166,14 @@ public sealed class TuiHistoryAcceptanceTests
         for (var attempt = 0; attempt < (linesToCover / pane.PageRows) + 100 && !pane.StickToBottom; attempt += 1)
         {
             pane.HandleKey(new ConsoleKeyInfo('\0', ConsoleKey.PageDown, false, false, false));
-            Draw(chat);
+            TuiFrame.Draw(chat);
         }
         Assert.True(pane.StickToBottom, $"{pick.Id}: PageDown 回不到末尾(不会恢复贴底)");
 
         // ---- 3) 新窗格(只有尾窗)+ 每一条用户消息按随机顺序跳一遍 ----
-        using var fresh = new ChatWindow(windowed.App.Ctx, agent, windowed.App.Home);
+        using var fresh = new ChatWindow(history.Windowed.App.Ctx, agent, history.Windowed.App.Home);
         var freshPane = fresh.InputPane;
-        Draw(fresh);
+        TuiFrame.Draw(fresh);
         // 候选与跳转必须用**同一个窗格**的索引: 新窗格只回放了尾窗, 索引也只覆盖尾窗。
         // 套用另一个窗格的 index/total 会让"渲染侧序号前移"算错, 跳转于是全部落到负下标。
         var scanned = IndexFreshPane(freshPane, agent);
@@ -240,7 +225,7 @@ public sealed class TuiHistoryAcceptanceTests
 
         // 乱跳之后两端仍然可达。
         freshPane.StickToBottom = true;
-        Draw(fresh);
+        TuiFrame.Draw(fresh);
         Assert.NotEmpty(freshPane.SnapshotLines());
 
         return string.Join(',',
@@ -262,13 +247,6 @@ public sealed class TuiHistoryAcceptanceTests
             1,
             20261125);
     }
-
-    /**
-     * 一次按键/滚轮最多还要按几次: 每一次要么滚动一屏、要么接上一段(一条用户消息),
-     * 所以"行数 / 一屏 + 用户消息数"就是上界 —— 用它兜住"按键没生效"的死循环, 而不是写死一个次数。
-     */
-    internal static int PressBudget(ChatPane pane)
-        => (pane.Renderer.LineCount / pane.PageRows) + pane.TimelineEntries.Count + 2;
 
     /**
      * 把窗格的时间线索引补齐到整段: 与 `/timestamp` 打开前那条后台补扫同一条路径
@@ -298,12 +276,6 @@ public sealed class TuiHistoryAcceptanceTests
 
     private static string Truncate(string value, int limit) => value.Length <= limit ? value : value[..limit] + "…";
 
-    private static void Draw(ChatWindow chat)
-    {
-        chat.DrainUi();
-        var grid = new CellGrid(100, 30);
-        chat.Draw(grid, LayoutEngine.Calculate(100, 30));
-    }
 
     /** 轮询到 ready 或超时(每轮都画一帧, 让补页动作真的发生); 返回是否在预算内就绪。 */
     private static bool PumpUntil(ChatWindow chat, Func<bool> ready)
@@ -311,7 +283,7 @@ public sealed class TuiHistoryAcceptanceTests
         var clock = Stopwatch.StartNew();
         while (clock.Elapsed < PerJumpBudget)
         {
-            Draw(chat);
+            TuiFrame.Draw(chat);
             if (ready())
                 return true;
             Thread.Sleep(2);

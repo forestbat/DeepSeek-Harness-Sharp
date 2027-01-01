@@ -447,6 +447,7 @@ public sealed class GuiHostChatIntegrationTests
         await HeadlessGui.RunAsync(async () =>
         {
             using var chat = await HostChatSession.OpenAsync(fleet, host.Root, id.Value, Ct);
+            await chat.HistoryReadyAsync();
             Assert.True(chat.HasWholeHistory, "打开会话必须带整段历史");
             Assert.Equal(0, chat.Events[0].Seq);
             Assert.Equal(total - 1, chat.Events[^1].Seq);

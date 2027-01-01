@@ -199,34 +199,12 @@ public sealed class SessionLogStaleReplayTests : IDisposable
         return [.. session.SnapshotEvents().Take(count)];
     }
 
-    private string NewRoot()
-    {
-        var root = Path.Combine(Path.GetTempPath(), "dsh-stale-replay", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        _roots.Add(root);
-        return root;
-    }
+    private string NewRoot() => TempTree.CreateTracked(_roots, "dsh-stale-replay");
 
-    private static SessionHeader NewHeader(string root) => new()
-    {
-        Id = SessionId.Create(Guid.NewGuid().ToString("N")),
-        Version = SessionHeader.SessionFormatVersion,
-        Cwd = Path.Combine(root, "workspace"),
-        CreatedAt = 1_700_000_000_000,
-        IsSeeded = false,
-    };
+    private static SessionHeader NewHeader(string root) => SessionLogFixture.HeaderIn(root);
 
     public void Dispose()
     {
-        foreach (var root in _roots)
-        {
-            try
-            {
-                Directory.Delete(root, recursive: true);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-            }
-        }
+        TempTree.DeleteAll(_roots);
     }
 }

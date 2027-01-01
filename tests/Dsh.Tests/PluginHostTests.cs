@@ -8,11 +8,9 @@ using Dsh.Runtime;
 using Dsh.Runtime.Composition;
 using Dsh.Runtime.Events;
 using Dsh.Plugins;
-using Dsh.Plugins.Generator;
 using Dsh.Ide;
 using Dsh.Agent;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 
 [assembly: DshPlugin("test/local")]
 
@@ -309,7 +307,7 @@ public sealed class PluginHostTests
     [Fact]
     public void Scan_LoadsPluginFromPerPackageSubdirectory()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-scan-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-scan");
         // 被扫描的必须是真正的插件产物: 测试程序集自己已经在 Default 上下文里跑着, 再装一份也无法回收。
         var pluginDir = Path.Combine(root, "plugins", "Dsh.ManagedPluginSample");
         Directory.CreateDirectory(pluginDir);
@@ -342,7 +340,7 @@ public sealed class PluginHostTests
     [Fact]
     public void Scan_FlatLayoutStillLoadsButWarns()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-scan-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-scan");
         var pluginsDir = Path.Combine(root, "plugins");
         Directory.CreateDirectory(pluginsDir);
         File.Copy(
@@ -372,7 +370,7 @@ public sealed class PluginHostTests
     [Fact]
     public void SharedPool_LoadsOnceAndRejectsMajorVersionMismatch()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-pool-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-pool");
         Directory.CreateDirectory(root);
         try
         {
@@ -405,7 +403,7 @@ public sealed class PluginHostTests
         {
             var depPath = Path.Combine(root, "DepSample.dll");
             var pluginPath = Path.Combine(root, "PrimaryDepPlugin.dll");
-            EmitLibrary(depPath, "DepSample", """public static class DepBanner { public static string Text => "dep-v1"; }""", [], false);
+            TestPluginCompiler.Emit(depPath, "DepSample", """public static class DepBanner { public static string Text => "dep-v1"; }""", [], runPluginGenerator: false);
             var pluginSource = """
                 using System;
                 using Dsh.Plugins;
@@ -437,7 +435,7 @@ public sealed class PluginHostTests
                 MetadataReference.CreateFromFile(typeof(Context).Assembly.Location),
                 MetadataReference.CreateFromFile(depPath),
             ];
-            EmitLibrary(pluginPath, "PrimaryDepPlugin", pluginSource, refs, true);
+            TestPluginCompiler.Emit(pluginPath, "PrimaryDepPlugin", pluginSource, refs);
             File.WriteAllText(Path.Combine(root, "PrimaryDepPlugin.deps.json"), """
                 {
                   "runtimeTarget": { "name": ".NETCoreApp,Version=v11.0" },
@@ -457,7 +455,7 @@ public sealed class PluginHostTests
             Assert.True(PluginUnloader.WaitForCollection(firstWeak, out var firstReport, maxRounds: 60), firstReport);
 
             var depReplacement = Path.Combine(root, "DepSample.v2.dll");
-            EmitLibrary(depReplacement, "DepSample", """public static class DepBanner { public static string Text => "dep-v2"; }""", [], false);
+            TestPluginCompiler.Emit(depReplacement, "DepSample", """public static class DepBanner { public static string Text => "dep-v2"; }""", [], runPluginGenerator: false);
             File.Move(depReplacement, depPath, overwrite: true);
 
             (string? secondValue, WeakReference secondWeak) = LoadApplyAndUnloadDependencyValue(pluginPath);
@@ -477,34 +475,6 @@ public sealed class PluginHostTests
         var context = new Context();
         using var scope = factory!().Apply(context, null);
         return (context.GetProp("depValue") as string, PluginUnloader.Unload(result.Context!));
-    }
-
-    private static void EmitLibrary(
-        string outputPath,
-        string assemblyName,
-        string source,
-        IEnumerable<MetadataReference> extraReferences,
-        bool runPluginGenerator)
-    {
-        var trusted = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
-            .Split(Path.PathSeparator)
-            .Where(path => !string.IsNullOrEmpty(path))
-            .Distinct(StringComparer.Ordinal)
-            .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path));
-        var compilation = CSharpCompilation.Create(
-            assemblyName,
-            [CSharpSyntaxTree.ParseText(source)],
-            trusted.Concat(extraReferences),
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
-        if (runPluginGenerator)
-        {
-            CSharpGeneratorDriver.Create(new DshPluginCatalogGenerator())
-                .RunGeneratorsAndUpdateCompilation(compilation, out var updated, out var diagnostics);
-            Assert.DoesNotContain(diagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
-            compilation = (CSharpCompilation)updated;
-        }
-        var emit = compilation.Emit(outputPath);
-        Assert.True(emit.Success, string.Join(Environment.NewLine, emit.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)));
     }
 
     [Fact]

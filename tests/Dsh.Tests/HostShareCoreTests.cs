@@ -86,7 +86,7 @@ public sealed class HostShareCoreTests
             var control = new HostShareControl(dirA);
             var space = control.Store.CreateSpace(idA, "auth-space");
             var (_, inviteToken) = control.Store.CreateInvitation(idA, space.SpaceId, HostShareCapabilities.FilesRead, [dirA], TimeSpan.FromMinutes(10));
-            var backend = new ScopedFakeBackend(control);
+            await using var backend = await TestRemoteHostBackend.CreateAsync(new() { Root = control.StateDirectory, Share = control }, ct);
             var server = new RemoteHostServer(new RemoteHostServerOptions("owner-secret"), backend);
 
             // Disabled by default: scoped peer hello must fail with an actionable enable hint
@@ -107,10 +107,9 @@ public sealed class HostShareCoreTests
 
             // Valid invite redemption + hello authentication over standard JsonRpcChannel
             var goodAuth = HostShareIdentity.SignHelloAuth(idB, space.SpaceId, inviteToken);
-            var (clientB, cleanupB) = await ConnectScopedAsync(server, goodAuth, "peer-b", ct);
-            await using (cleanupB)
+            await using (var connB = await ConnectScopedAsync(server, goodAuth, "peer-b", ct))
             {
-                var spaces = await clientB.ListShareSpacesAsync(ct);
+                var spaces = await connB.Client.ListShareSpacesAsync(ct);
                 var fetched = Assert.Single(spaces);
                 Assert.Equal(space.SpaceId, fetched.SpaceId);
                 Assert.Equal(1, control.Leases.ActiveLeaseCount);
@@ -244,31 +243,30 @@ public sealed class HostShareCoreTests
             using var idB = HostShareIdentity.LoadOrCreate(dirB);
             var control = new HostShareControl(dirA);
             await control.StartAsync(new HostShareStartOptions(ListenScope: "loopback"), ct);
-            var server = new RemoteHostServer(new RemoteHostServerOptions(null), new ScopedFakeBackend(control));
+            await using var backend = await TestRemoteHostBackend.CreateAsync(new() { Root = control.StateDirectory, Share = control }, ct);
+            var server = new RemoteHostServer(new RemoteHostServerOptions(null), backend);
 
             var space = control.Store.CreateSpace(idA, "lease-space");
             var (_, token1) = control.Store.CreateInvitation(idA, space.SpaceId, HostShareCapabilities.All, [dirA], TimeSpan.FromMinutes(10));
 
-            var (client1, cleanup1) = await ConnectScopedAsync(server, HostShareIdentity.SignHelloAuth(idB, space.SpaceId, token1), "peer-b", ct);
-            await using (cleanup1)
+            await using (var conn1 = await ConnectScopedAsync(server, HostShareIdentity.SignHelloAuth(idB, space.SpaceId, token1), "peer-b", ct))
             {
                 Assert.Equal(1, control.Leases.ActiveLeaseCount);
                 var revokeResult = control.Current!.RevokePeer(space.SpaceId, idB.NodeId);
                 Assert.Equal(1, revokeResult.RevokedSpaces);
                 Assert.Equal(1, revokeResult.CancelledLeases);
-                await client1.WhenClosed.WaitAsync(ct);
+                await conn1.Client.WhenClosed.WaitAsync(ct);
                 await WaitForAsync(() => control.Leases.ActiveLeaseCount == 0, ct);
             }
 
             // Second round via RevokeAll
             var (_, token2) = control.Store.CreateInvitation(idA, space.SpaceId, HostShareCapabilities.All, [dirA], TimeSpan.FromMinutes(10));
-            var (client2, cleanup2) = await ConnectScopedAsync(server, HostShareIdentity.SignHelloAuth(idB, space.SpaceId, token2), "peer-b", ct);
-            await using (cleanup2)
+            await using (var conn2 = await ConnectScopedAsync(server, HostShareIdentity.SignHelloAuth(idB, space.SpaceId, token2), "peer-b", ct))
             {
                 Assert.Equal(1, control.Leases.ActiveLeaseCount);
                 var revokeAllResult = control.Current!.RevokeAll(space.SpaceId);
                 Assert.Equal(1, revokeAllResult.CancelledLeases);
-                await client2.WhenClosed.WaitAsync(ct);
+                await conn2.Client.WhenClosed.WaitAsync(ct);
                 await WaitForAsync(() => control.Leases.ActiveLeaseCount == 0, ct);
             }
 
@@ -405,7 +403,7 @@ public sealed class HostShareCoreTests
                 await File.WriteAllTextAsync(peerHome.SettingsFile, "logging:\n  file: false\n", ct);
                 await using var hostControl = new HostShareControl(Path.Combine(home.HostPath, "share"));
                 await hostControl.StartAsync(new HostShareStartOptions(ListenScope: "loopback"), ct);
-                var listenerBackend = new ScopedFakeBackend(hostControl);
+                await using var listenerBackend = await TestRemoteHostBackend.CreateAsync(new() { Root = hostControl.StateDirectory, Share = hostControl }, ct);
                 var hostServer = new RemoteHostServer(new RemoteHostServerOptions("listen-secret"), listenerBackend);
                 var bound = new TaskCompletionSource<IPEndPoint>(TaskCreationOptions.RunContinuationsAsynchronously);
                 using var listenCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -472,49 +470,12 @@ public sealed class HostShareCoreTests
         }
     }
 
-    private static async Task<(RemoteHostClient Client, IAsyncDisposable Cleanup)> ConnectScopedAsync(
+    private static Task<LoopbackHostConnection> ConnectScopedAsync(
         RemoteHostServer server, HostShareHelloAuth auth, string clientName, CancellationToken ct)
-    {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        var acceptTask = listener.AcceptTcpClientAsync(ct);
-        var clientTcp = new TcpClient();
-        await clientTcp.ConnectAsync(IPAddress.Loopback, port, ct);
-        var serverTcp = await acceptTask;
-        listener.Stop();
+        => LoopbackHostConnection.CreateAsync(server.ServeAsync, clientName: clientName, shareAuth: auth, cancellationToken: ct);
 
-        var serveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var serveTask = Task.Run(() => server.ServeAsync(serverTcp.GetStream(), serveCts.Token), ct);
-        var client = await RemoteHostClient.ConnectAsync(clientTcp.GetStream(), token: null, clientName, auth, ct);
-        var cleanup = new ScopedConnectionCleanup(client, clientTcp, serverTcp, serveCts, serveTask);
-        return (client, cleanup);
-    }
-
-    private static async Task<IOException> ConnectExpectingRejectionAsync(RemoteHostServer server, HostShareHelloAuth auth, CancellationToken ct)
-    {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        var acceptTask = listener.AcceptTcpClientAsync(ct);
-        using var clientTcp = new TcpClient();
-        await clientTcp.ConnectAsync(IPAddress.Loopback, port, ct);
-        using var serverTcp = await acceptTask;
-        listener.Stop();
-
-        using var serveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var serveTask = Task.Run(() => server.ServeAsync(serverTcp.GetStream(), serveCts.Token), ct);
-        try
-        {
-            return await Assert.ThrowsAsync<IOException>(() =>
-                RemoteHostClient.ConnectAsync(clientTcp.GetStream(), token: null, "peer", auth, ct));
-        }
-        finally
-        {
-            await serveCts.CancelAsync();
-            try { await serveTask; } catch (OperationCanceledException) { }
-        }
-    }
+    private static Task<IOException> ConnectExpectingRejectionAsync(RemoteHostServer server, HostShareHelloAuth auth, CancellationToken ct)
+        => Assert.ThrowsAsync<IOException>(() => LoopbackHostConnection.CreateAsync(server.ServeAsync, clientName: "peer", shareAuth: auth, cancellationToken: ct));
 
     private static async Task<T> RunCliJsonAsync<T>(
         HarnessHome home,
@@ -529,62 +490,7 @@ public sealed class HostShareCoreTests
         return JsonSerializer.Deserialize(stdout.ToString().Trim(), typeInfo)!;
     }
 
-    private static async Task WaitForAsync(Func<bool> condition, CancellationToken cancellationToken)
-    {
-        for (var attempt = 0; attempt < 200 && !condition(); attempt++)
-            await Task.Delay(10, cancellationToken);
-        Assert.True(condition(), "condition was not met in time");
-    }
+    private static Task WaitForAsync(Func<bool> condition, CancellationToken cancellationToken) => TestWait.RequiredAsync(condition, cancellationToken, TimeSpan.FromMilliseconds(2000), "condition was not met in time");
 
-    private sealed class ScopedConnectionCleanup(
-        RemoteHostClient client, TcpClient clientTcp, TcpClient serverTcp, CancellationTokenSource serveCts, Task serveTask) : IAsyncDisposable
-    {
-        public async ValueTask DisposeAsync()
-        {
-            await client.DisposeAsync();
-            clientTcp.Dispose();
-            serverTcp.Dispose();
-            await serveCts.CancelAsync();
-            try { await serveTask; } catch (OperationCanceledException) { }
-            serveCts.Dispose();
-        }
-    }
-
-    private sealed class ScopedFakeBackend(HostShareControl control) : IRemoteHostBackend, IRemoteShareBackend, IRemoteSessionBackend
-    {
-        public HostPendingDecisions Pending { get; } = new();
-        public HostSessionRegistry Sessions { get; } = HostSessionRegistry.OpenAsync(Path.Combine(control.StateDirectory, "sessions.json"), new HostPendingDecisions(), CancellationToken.None).GetAwaiter().GetResult();
-        public IRemoteSessionBackend Session => this;
-        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken) => Task.FromResult(new HostInfo(HostProtocol.Version, HostProtocol.ReleaseVersion, "linux", ""));
-        public IRemoteAgentBackend? Agent => null;
-        public IRemotePtyBackend? Pty => null;
-        public HostFileSystem? Files => null;
-        public HostGitService? Git => null;
-        public HostNotificationCenter? Notifications => null;
-        public IRemoteSessionEditingBackend? SessionEditing => null;
-        public IRemotePluginsBackend? Plugins => null;
-        public IRemoteNetworkBackend? Network => null;
-        public IRemoteShareBackend? Share => this;
-
-        HostShareControl IRemoteShareBackend.Control => control;
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([]);
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken ct) => throw new NotSupportedException();
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken ct) => throw new NotSupportedException();
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken ct) => throw new NotSupportedException();
-        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken ct) => throw new NotSupportedException();
-        public Task InterruptAsync(string sessionId, CancellationToken ct) => throw new NotSupportedException();
-        public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken ct) => throw new NotSupportedException();
-        public Task<RemoteHostStream<RemoteSessionEvent>> SubscribeAsync(string sessionId, long fromSeq, CancellationToken ct) => throw new NotSupportedException();
-        public Task<HostShareStatusDto> StatusAsync(CancellationToken ct) => Task.FromResult(new HostShareStatusDto(control.Current is not null, control.State, control.Identity.NodeId, "loopback", [], control.Store.SpaceCount, control.Store.PeerCount, control.Leases.ActiveLeaseCount));
-        public Task<HostShareStatusDto> EnableAsync(HostShareEnableRequest r, CancellationToken ct) => throw new NotSupportedException();
-        public Task<HostShareStatusDto> DisableAsync(CancellationToken ct) => throw new NotSupportedException();
-        public Task<HostShareSpaceDto> CreateSpaceAsync(HostShareSpaceCreateRequest r, CancellationToken ct) => throw new NotSupportedException();
-        public Task<IReadOnlyList<HostShareSpaceDto>> ListSpacesAsync(CancellationToken ct) => throw new NotSupportedException();
-        public Task<HostShareInviteResult> CreateInviteAsync(HostShareInviteRequest r, CancellationToken ct) => throw new NotSupportedException();
-        public Task<HostShareSpaceDto> JoinAsync(HostShareJoinRequest r, CancellationToken ct) => throw new NotSupportedException();
-        public Task<IReadOnlyList<HostSharePeerDto>> ListPeersAsync(CancellationToken ct) => throw new NotSupportedException();
-        public Task<HostShareRevokeResult> RevokePeerAsync(HostShareRevokeRequest r, CancellationToken ct) => throw new NotSupportedException();
-        public Task<HostShareRevokeResult> RevokeAllAsync(HostShareRevokeAllRequest r, CancellationToken ct) => throw new NotSupportedException();
-    }
 }
 

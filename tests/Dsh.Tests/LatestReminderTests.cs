@@ -16,7 +16,7 @@ public sealed class LatestReminderTests : IDisposable
 
     public LatestReminderTests()
     {
-        _tempDir = Path.Combine(Path.GetTempPath(), $"dsh-reminder-{Guid.NewGuid():N}");
+        _tempDir = TempTree.CreateDirectory("dsh-reminder");
         Directory.CreateDirectory(_tempDir);
     }
 
@@ -148,7 +148,7 @@ public sealed class LatestReminderTests : IDisposable
         using var runtimeContext = prompt.Context(new PromptContext("test:runtime", _ => "Runtime marker: stable."));
         _ = new ToolRuntime(ctx);
         var llm = new LlmRuntime(ctx);
-        var adapter = new RecordingAdapter();
+        var adapter = new ScriptedLlmAdapter("test-provider", [_ => OkChunks(), _ => OkChunks()]);
         using var adapterReg = llm.RegisterAdapter(["test-provider"], adapter);
         var agents = new AgentRegistry(ctx);
         _ = new AgentLoop(ctx);
@@ -435,27 +435,14 @@ public sealed class LatestReminderTests : IDisposable
         public override DateTimeOffset GetUtcNow() => getUtcNow();
     }
 
-    private sealed class RecordingAdapter : LlmAdapter
-    {
-        public List<GenerateOptions> Requests { get; } = [];
-        public override LlmProviderInfo ProviderInfo { get; } = new("test-provider", "test-provider");
-        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
+    /** 原记录适配器的响应: "ok" 加 usage(1,1,2), 两轮各取一份。 */
+    private static IReadOnlyList<StreamChunk> OkChunks() =>
+    [
+        new StreamChunk.BlockStart(0, "text"),
+        new StreamChunk.TextDelta(0, "ok"),
+        new StreamChunk.BlockEnd(0, new TextBlock("ok")),
+        new StreamChunk.Usage(new TokenUsage(1, 1, 2)),
+        new StreamChunk.Finish(new FinishReason.Stop()),
+    ];
 
-        public override IAsyncEnumerable<StreamChunk> Stream(GenerateOptions options, CancellationToken cancellationToken)
-        {
-            Requests.Add(options);
-            return Yield(cancellationToken);
-        }
-
-        private static async IAsyncEnumerable<StreamChunk> Yield([EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            await Task.CompletedTask;
-            cancellationToken.ThrowIfCancellationRequested();
-            yield return new StreamChunk.BlockStart(0, "text");
-            yield return new StreamChunk.TextDelta(0, "ok");
-            yield return new StreamChunk.BlockEnd(0, new TextBlock("ok"));
-            yield return new StreamChunk.Usage(new TokenUsage(1, 1, 2));
-            yield return new StreamChunk.Finish(new FinishReason.Stop());
-        }
-    }
 }

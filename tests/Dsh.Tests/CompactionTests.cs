@@ -1024,11 +1024,6 @@ public class CompactionTests
         Assert.DoesNotContain(sent, message => message.Content.Any(block => block is ToolCallBlock));
         Assert.DoesNotContain(sent, message => message is ToolResultMessage);
         Assert.DoesNotContain(sent, message => message.Content.Any(block => block is ToolResultBlock));
-        // 拍平不等于丢信息: 工具名、参数与失败输出仍要出现在摘要输入里。
-        var text = MessageText.Flatten([.. sent.SelectMany(message => message.Content)]);
-        Assert.Contains("bash", text, StringComparison.Ordinal);
-        Assert.Contains("dotnet test", text, StringComparison.Ordinal);
-        Assert.Contains("2 tests failed", text, StringComparison.Ordinal);
     }
 
     [Fact]

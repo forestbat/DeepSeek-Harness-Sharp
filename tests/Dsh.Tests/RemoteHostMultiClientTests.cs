@@ -311,16 +311,14 @@ public sealed class RemoteHostMultiClientTests
     {
         await using var host = await HarnessHostFixture.CreateAsync("mhg", TestContext.Current.CancellationToken);
         var upstream = await host.ConnectAsync("capability-filter", Ct);
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        using var socket = new TcpClient();
-        var accept = listener.AcceptTcpClientAsync(Ct);
-        await socket.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port, Ct);
-        using var accepted = await accept;
-        var peerTask = MultiplexedRpcLink.AcceptAsync(accepted.GetStream(), HostRpcFormatter.CreateJson(),
-            [new JsonRpcTarget(RpcTargetMetadata.FromShape<IHostRpc>(), new HiddenCapabilityRelay(upstream))], [], Ct);
-        await using var client = await RemoteHostClient.ConnectAsync(socket.GetStream(), cancellationToken: Ct);
-        await using var peer = await peerTask;
+        await using var connection = await LoopbackHostConnection.CreateAsync(async (stream, ct) =>
+        {
+            await using var peer = await MultiplexedRpcLink.AcceptAsync(stream, HostRpcFormatter.CreateJson(),
+                [new JsonRpcTarget(RpcTargetMetadata.FromShape<IHostRpc>(), new HiddenCapabilityRelay(upstream))], [], ct);
+            try { await peer.Channel.Completion.WaitAsync(ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        }, cancellationToken: Ct);
+        var client = connection.Client;
         var approval = RaiseApprovalAsync(host, host.Environment.Agent, "write");
         var question = AskQuestionAsync(host, host.Environment.Agent);
         var waiting = (await NextAsync(upstream.PendingChangesAsync(Ct),

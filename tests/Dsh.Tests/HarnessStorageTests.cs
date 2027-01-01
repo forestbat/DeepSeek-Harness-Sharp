@@ -10,7 +10,7 @@ public sealed class HarnessStorageTests
     [Fact]
     public async Task ApplyStorageRoot_MovesExistingDataDirectories()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-storage-{Guid.NewGuid():N}");
+        var dir = TempTree.CreateDirectory("dsh-storage");
         Directory.CreateDirectory(dir);
         try
         {
@@ -50,7 +50,7 @@ public sealed class HarnessStorageTests
     [Fact]
     public void ApplyStorageRoot_KeepsHomeWhenRootUnset()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-storage-{Guid.NewGuid():N}");
+        var dir = TempTree.CreateDirectory("dsh-storage");
         Directory.CreateDirectory(dir);
         try
         {
@@ -78,7 +78,7 @@ public sealed class HarnessStorageTests
     [Fact]
     public async Task LocalEndpointRoot_FollowsTheStorageRootMarker()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-storage-{Guid.NewGuid():N}");
+        var dir = TempTree.CreateDirectory("dsh-storage");
         var home = Path.Combine(dir, "home");
         var target = Path.Combine(dir, "data");
         Directory.CreateDirectory(home);
@@ -100,7 +100,7 @@ public sealed class HarnessStorageTests
     [Fact]
     public void Resolve_PrefersExplicitRoot()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-storage-{Guid.NewGuid():N}");
+        var dir = TempTree.CreateDirectory("dsh-storage");
         Assert.Equal(Path.GetFullPath(dir), HarnessHome.Resolve(dir).Root);
     }
 
@@ -108,7 +108,7 @@ public sealed class HarnessStorageTests
     [Fact]
     public async Task Paths_HonorConfiguredPartitions()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-storage-{Guid.NewGuid():N}");
+        var dir = TempTree.CreateDirectory("dsh-storage");
         Directory.CreateDirectory(dir);
         try
         {
@@ -140,7 +140,7 @@ public sealed class HarnessStorageTests
     [Fact]
     public async Task Migrate_MovesPartitionsAndArchivesOldRoot()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-storage-{Guid.NewGuid():N}");
+        var dir = TempTree.CreateDirectory("dsh-storage");
         Directory.CreateDirectory(dir);
         try
         {

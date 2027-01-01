@@ -20,50 +20,17 @@ public sealed class DatabaseSessionPayloadReadBackTests : IDisposable
     private const int EventCount = 400;
     private readonly List<string> _roots = [];
 
-    private string NewRoot()
-    {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-db-readback-{Guid.NewGuid():N}");
-        _roots.Add(dir);
-        Directory.CreateDirectory(dir);
-        return dir;
-    }
+    private string NewRoot() => TempTree.CreateTracked(_roots, "dsh-db-readback");
 
     public void Dispose()
     {
-        foreach (var root in _roots)
-        {
-            try
-            {
-                Directory.Delete(root, recursive: true);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-            }
-        }
+        TempTree.DeleteAll(_roots);
     }
 
-    private static SessionHeader NewHeader()
-    {
-        var id = SessionId.Create(Guid.NewGuid().ToString("N"));
-        return new SessionHeader
-        {
-            Version = SessionHeader.SessionFormatVersion,
-            Id = id,
-            CreatedAt = 1700000000000,
-            Cwd = TestCwd,
-            IsSeeded = false,
-        };
-    }
+    private static SessionHeader NewHeader() => SessionLogFixture.Header(TestCwd);
 
     /** chunk 事件不在打开期必读类型里, 必然走回读 —— 用它钉住回读路径。 */
-    private static List<SessionEvent> BuildEvents(int count, int start = 0)
-        => [.. Enumerable.Range(start, count).Select(index => new SessionEvent
-        {
-            Type = SessionEventTypes.AssistantChunk,
-            Seq = index,
-            Time = 1700000000000 + index,
-            Data = new AssistantChunkPayload(1, index % 3, new StreamChunk.TextDelta(0, $"tok{index}")),
-        })];
+    private static List<SessionEvent> BuildEvents(int count, int start = 0) => SessionLogFixture.ChunkEvents(count, start);
 
     private static DatabaseSessionPersistence NewPersistence(string root, DatabaseWriteBatch? batch = null,
         bool packChunks = false)

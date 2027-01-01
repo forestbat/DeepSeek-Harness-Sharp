@@ -25,7 +25,7 @@ public sealed class ProviderModelDiscoveryTests
     public async Task Compose_Lists_Models_Discovered_From_The_Endpoint()
     {
         await using var endpoint = await ModelEndpoint.StartAsync(RelayModels);
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-provider-discovery-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-provider-discovery");
         Directory.CreateDirectory(root);
         try
         {
@@ -67,7 +67,7 @@ public sealed class ProviderModelDiscoveryTests
             "https://example.invalid/v1",
             "sk-test",
             [new ProviderModelSpec("declared", "Declared Model")],
-            httpClient: new HttpClient(new JsonEndpoint("""{"data":[{"id":"declared"},{"id":"relay-b"}]}""")));
+            httpClient: new HttpClient(new JsonHttpHandler("""{"data":[{"id":"declared"},{"id":"relay-b"}]}""")));
 
         await WaitForAsync(() => adapter.ListModels().Count, expected: 2);
 
@@ -80,7 +80,7 @@ public sealed class ProviderModelDiscoveryTests
     [Fact]
     public async Task ModelsOnly_Limits_Selection_To_Declared_Models()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-provider-models-only-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-provider-models-only");
         Directory.CreateDirectory(root);
         try
         {
@@ -150,22 +150,9 @@ public sealed class ProviderModelDiscoveryTests
     }
 
     /** 后台拉取不阻塞注册: 等它落地后再断言, 不等就是拿"注册瞬间"的结果下结论。 */
-    private static async Task WaitForAsync(Func<int> count, int expected)
-    {
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(20);
-        while (count() < expected && DateTimeOffset.UtcNow < deadline)
-            await Task.Delay(50, TestContext.Current.CancellationToken);
-    }
+    private static Task WaitForAsync(Func<int> count, int expected) => TestWait.EventuallyAsync(() => count() >= expected, TestContext.Current.CancellationToken, TimeSpan.FromSeconds(20), interval: TimeSpan.FromMilliseconds(50));
 
     /** 固定返回一段 /models 响应的传输层: 适配器自己建元数据源, 这里只替换网络。 */
-    private sealed class JsonEndpoint(string json) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(json, Encoding.UTF8, "application/json"),
-            });
-    }
 
     /** 端点只认 GET /models: 返回固定的模型清单, 别的一律 404。 */
     private sealed class ModelEndpoint : IAsyncDisposable

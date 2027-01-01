@@ -141,14 +141,14 @@ public sealed class TimestampCommandTests
             Commands = CommandsService.Register(Ctx);
             Persistence = new JsonlSessionPersistence(_root, compression: JsonlCompression.None);
             _persistenceRegistration = Ctx.Provide(ISessionPersistence.ServiceName, Persistence);
-            Agent = new FakeAgent(Ctx);
+            Agent = new TestAgent(Ctx);
             _registration = TimestampCommand.Register(Ctx);
         }
 
         public Context Ctx { get; }
         public CommandsService Commands { get; }
         public JsonlSessionPersistence Persistence { get; }
-        public FakeAgent Agent { get; }
+        public TestAgent Agent { get; }
         private readonly IDisposable _registration;
         private readonly EffectHandle _persistenceRegistration;
 
@@ -189,53 +189,4 @@ public sealed class TimestampCommandTests
         }
     }
 
-    private sealed class FakeAgent : IAgent
-    {
-        public FakeAgent(Context ctx)
-        {
-            Ctx = ctx;
-            var id = SessionId.Create($"session-{Guid.NewGuid():N}");
-            Session = Session.Create(id, null, new SessionHeader
-            {
-                Version = SessionHeader.SessionFormatVersion,
-                Id = id,
-                CreatedAt = 0,
-                Cwd = Path.GetTempPath(),
-                IsSeeded = false,
-            });
-        }
-
-        public SessionId Id => Session.Id;
-        public AgentId AgentId => Session.Header.AgentId ?? AgentId.FromSession(Id);
-        public Session Session { get; }
-        public ScopeKey ScopeKey { get; } = new();
-        public Context Ctx { get; }
-        public AgentStatus Status => AgentStatus.Idle;
-        public AgentOptions Options { get; } = new();
-
-        public void Cancel(AgentCancelCause cause, bool keepInbox = false)
-        {
-        }
-
-        public void Followup(UserMessage message)
-        {
-        }
-
-        public void Steer(UserMessage message)
-        {
-        }
-
-        public void Inject(UserMessage message)
-        {
-        }
-
-        public void Send(UserMessage message, string target, bool wakeup)
-        {
-        }
-
-        public Task WhenIdle() => Task.CompletedTask;
-
-
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-    }
 }

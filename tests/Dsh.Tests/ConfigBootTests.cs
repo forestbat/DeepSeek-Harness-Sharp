@@ -13,7 +13,7 @@ public class ConfigBootTests
     [Fact]
     public async Task Compose_ActivatesConfiguredPluginsAndMergesDefaults()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-configboot-{Guid.NewGuid():N}");
+        var dir = TempTree.CreateDirectory("dsh-configboot");
         Directory.CreateDirectory(dir);
         HarnessApp? app = null;
         try
@@ -186,7 +186,7 @@ public class ConfigBootTests
     [Fact]
     public async Task Compose_SkipsDisabledPlugins()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-configboot-{Guid.NewGuid():N}");
+        var dir = TempTree.CreateDirectory("dsh-configboot");
         Directory.CreateDirectory(dir);
         HarnessApp? app = null;
         try
@@ -221,7 +221,7 @@ public class ConfigBootTests
     [Fact]
     public async Task Compose_StorageRootRedirectsHome()
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-configboot-{Guid.NewGuid():N}");
+        var dir = TempTree.CreateDirectory("dsh-configboot");
         Directory.CreateDirectory(dir);
         HarnessApp? app = null;
         try

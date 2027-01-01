@@ -16,7 +16,7 @@ namespace Dsh.Tests;
 
 public sealed class ImageOffloadAndFilesTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), $"dsh-img-offload-{Guid.NewGuid():N}");
+    private readonly string _root = TempTree.CreateDirectory("dsh-img-offload");
 
     public ImageOffloadAndFilesTests()
     {
@@ -166,7 +166,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
     public async Task ProviderFilesClient_SupportsAnthropicAndOpenAiSpecsAndRefusesRedirects()
     {
         var seenRequests = new List<(string Method, string Url, bool HasAnthropicVersion, string? Beta, string Body)>();
-        var handler = new StubHttpHandler(async (request, ct) =>
+        var handler = new DelegateHttpHandler(async (request, ct) =>
         {
             var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(ct);
             var hasVersion = request.Headers.Contains("anthropic-version");
@@ -259,7 +259,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         var deletedIds = new List<string>();
         var hangUpload = false;
 
-        var handler = new StubHttpHandler(async (request, ct) =>
+        var handler = new DelegateHttpHandler(async (request, ct) =>
         {
             var path = request.RequestUri!.AbsolutePath;
             if (request.Method == HttpMethod.Post && path.EndsWith("/files", StringComparison.Ordinal))
@@ -360,7 +360,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         var messagesRequests = new List<(string? Beta, string Body)>();
         var staleOnce = true;
 
-        var handler = new StubHttpHandler(async (request, ct) =>
+        var handler = new DelegateHttpHandler(async (request, ct) =>
         {
             var path = request.RequestUri!.AbsolutePath;
             var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(ct);
@@ -415,7 +415,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         Assert.Contains("\"file_id\":\"file_2\"", messagesRequests[1].Body, StringComparison.Ordinal);
 
         // When /files returns HTTP 500, falls back to inline base64 within 20 MiB budget
-        var fallbackHandler = new StubHttpHandler(async (request, ct) =>
+        var fallbackHandler = new DelegateHttpHandler(async (request, ct) =>
         {
             if (request.RequestUri!.AbsolutePath.EndsWith("/files", StringComparison.Ordinal))
             {
@@ -464,7 +464,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
             ImageOffloadCountQuantum: 1);
 
         var capturedBodies = new List<string>();
-        var handler = new StubHttpHandler(async (request, ct) =>
+        var handler = new DelegateHttpHandler(async (request, ct) =>
         {
             if (request.RequestUri!.AbsolutePath.EndsWith("/files", StringComparison.Ordinal))
             {
@@ -586,9 +586,4 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         };
     }
 
-    private sealed class StubHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-            => respond(request, cancellationToken);
-    }
 }

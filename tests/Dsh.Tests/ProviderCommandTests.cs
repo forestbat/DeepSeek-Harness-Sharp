@@ -11,7 +11,7 @@ public sealed class ProviderCommandTests
     [Fact]
     public async Task ProviderAdd_FirstModelSetsGlobalDefault()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-provider-cmd", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-provider-cmd");
         Directory.CreateDirectory(home);
         try
         {
@@ -21,7 +21,7 @@ public sealed class ProviderCommandTests
                 """);
             using var app = await HarnessComposer.Compose(new HarnessOptions(new HarnessHome(home), Directory.GetCurrentDirectory()), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
-            var agent = new FakeAgent(app.Ctx);
+            var agent = new TestAgent(app.Ctx);
 
             var result = await commands.Execute(agent, "/provider add custom --base-url http://127.0.0.1:11434/v1 --api-key sk-test --model-ids custom-model", TestContext.Current.CancellationToken);
 
@@ -43,7 +43,7 @@ public sealed class ProviderCommandTests
     [Fact]
     public async Task ProviderCatalog_Filters_And_Pages()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-provider-catalog", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-provider-catalog");
         Directory.CreateDirectory(home);
         try
         {
@@ -59,7 +59,7 @@ public sealed class ProviderCommandTests
             File.WriteAllText(ProviderCatalog.CacheFile(harnessHome), $"{{{string.Join(',', entries)}}}");
             using var app = await HarnessComposer.Compose(new HarnessOptions(harnessHome, Directory.GetCurrentDirectory()), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
-            var agent = new FakeAgent(app.Ctx);
+            var agent = new TestAgent(app.Ctx);
 
             var firstPage = await commands.Execute(agent, "/provider catalog", TestContext.Current.CancellationToken);
             var firstText = Assert.IsType<CommandResult.Success>(firstPage!.Result).Text ?? "";
@@ -89,7 +89,7 @@ public sealed class ProviderCommandTests
     [Fact]
     public async Task ProviderAdd_AllModelsMarker_ExpandsFromCatalog()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-provider-all", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-provider-all");
         Directory.CreateDirectory(home);
         try
         {
@@ -102,7 +102,7 @@ public sealed class ProviderCommandTests
             File.WriteAllText(ProviderCatalog.CacheFile(harnessHome), ProviderCatalogTests.Fixture);
             using var app = await HarnessComposer.Compose(new HarnessOptions(harnessHome, Directory.GetCurrentDirectory()), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
-            var agent = new FakeAgent(app.Ctx);
+            var agent = new TestAgent(app.Ctx);
 
             var result = await commands.Execute(
                 agent,
@@ -138,7 +138,7 @@ public sealed class ProviderCommandTests
     [Fact]
     public async Task ProviderAdd_Saves_RequestBody()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-provider-request-body", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-provider-request-body");
         Directory.CreateDirectory(home);
         try
         {
@@ -149,7 +149,7 @@ public sealed class ProviderCommandTests
             var harnessHome = new HarnessHome(home);
             using var app = await HarnessComposer.Compose(new HarnessOptions(harnessHome, Directory.GetCurrentDirectory()), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
-            var agent = new FakeAgent(app.Ctx);
+            var agent = new TestAgent(app.Ctx);
 
             var result = await commands.Execute(
                 agent,
@@ -174,7 +174,7 @@ public sealed class ProviderCommandTests
     [Fact]
     public async Task ProviderAdd_Skips_Models_Known_To_ModelsDev()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-provider-known", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-provider-known");
         Directory.CreateDirectory(home);
         try
         {
@@ -184,7 +184,7 @@ public sealed class ProviderCommandTests
                 """);
             using var app = await HarnessComposer.Compose(new HarnessOptions(new HarnessHome(home), Directory.GetCurrentDirectory()), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
-            var agent = new FakeAgent(app.Ctx);
+            var agent = new TestAgent(app.Ctx);
             const string baseUrl = "https://api.kilo.ai/api/gateway/";
             var catalogIds = ModelsDevCatalog.Embedded.ModelIdsFor("kilo", baseUrl);
             Assert.NotEmpty(catalogIds);
@@ -220,7 +220,7 @@ public sealed class ProviderCommandTests
     [Fact]
     public async Task ProviderAdd_Keeps_Models_Unknown_To_ModelsDev()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-provider-unknown", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-provider-unknown");
         Directory.CreateDirectory(home);
         try
         {
@@ -230,7 +230,7 @@ public sealed class ProviderCommandTests
                 """);
             using var app = await HarnessComposer.Compose(new HarnessOptions(new HarnessHome(home), Directory.GetCurrentDirectory()), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
-            var agent = new FakeAgent(app.Ctx);
+            var agent = new TestAgent(app.Ctx);
             const string baseUrl = "https://api.kilo.ai/api/gateway/";
             var known = ModelsDevCatalog.Embedded.ModelIdsFor("kilo", baseUrl)[0];
 
@@ -254,7 +254,7 @@ public sealed class ProviderCommandTests
     [Fact]
     public async Task ProviderAdd_ModelsOnly_Keeps_Listed_Models_Even_If_Catalog_Knows_Them()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-provider-models-only", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-provider-models-only");
         Directory.CreateDirectory(home);
         try
         {
@@ -264,7 +264,7 @@ public sealed class ProviderCommandTests
                 """);
             using var app = await HarnessComposer.Compose(new HarnessOptions(new HarnessHome(home), Directory.GetCurrentDirectory()), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
-            var agent = new FakeAgent(app.Ctx);
+            var agent = new TestAgent(app.Ctx);
             const string baseUrl = "https://api.kilo.ai/api/gateway/";
             var known = ModelsDevCatalog.Embedded.ModelIdsFor("kilo", baseUrl)[0];
 
@@ -291,7 +291,7 @@ public sealed class ProviderCommandTests
     [Fact]
     public async Task ProviderAdd_ModelsOnly_Requires_ModelIds()
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-provider-models-only-missing", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-provider-models-only-missing");
         Directory.CreateDirectory(home);
         try
         {
@@ -301,7 +301,7 @@ public sealed class ProviderCommandTests
                 """);
             using var app = await HarnessComposer.Compose(new HarnessOptions(new HarnessHome(home), Directory.GetCurrentDirectory()), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
-            var agent = new FakeAgent(app.Ctx);
+            var agent = new TestAgent(app.Ctx);
 
             var result = await commands.Execute(
                 agent,
@@ -332,7 +332,7 @@ public sealed class ProviderCommandTests
     [InlineData("deepseek", ProviderTypes.DeepSeek)]
     public async Task ProviderAdd_Normalizes_Type_To_Canonical(string type, string expected)
     {
-        var home = Path.Combine(Path.GetTempPath(), "dsh-provider-type", Guid.NewGuid().ToString("N"));
+        var home = TempTree.CreateDirectory("dsh-provider-type");
         Directory.CreateDirectory(home);
         try
         {
@@ -342,7 +342,7 @@ public sealed class ProviderCommandTests
                 """);
             using var app = await HarnessComposer.Compose(new HarnessOptions(new HarnessHome(home), Directory.GetCurrentDirectory()), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
-            var agent = new FakeAgent(app.Ctx);
+            var agent = new TestAgent(app.Ctx);
 
             var result = await commands.Execute(
                 agent,
@@ -360,50 +360,4 @@ public sealed class ProviderCommandTests
         }
     }
 
-    private sealed class FakeAgent : IAgent
-    {
-        public FakeAgent(Context ctx)
-        {
-            Ctx = ctx;
-            var id = SessionId.Create($"session-{Guid.NewGuid():N}");
-            Session = Session.Create(id, null, new SessionHeader
-            {
-                Version = SessionHeader.SessionFormatVersion,
-                Id = id,
-                CreatedAt = 0,
-                Cwd = Path.GetTempPath(),
-                IsSeeded = false,
-            });
-        }
-
-        public SessionId Id => Session.Id;
-        public AgentId AgentId => Session.Header.AgentId ?? AgentId.FromSession(Id);
-        public Session Session { get; }
-        public ScopeKey ScopeKey { get; } = new();
-        public Context Ctx { get; }
-        public AgentStatus Status => AgentStatus.Idle;
-        public AgentOptions Options { get; } = new();
-
-        public void Cancel(AgentCancelCause cause, bool keepInbox = false)
-        {
-        }
-
-        public Task WhenIdle() => Task.CompletedTask;
-
-        public void Send(UserMessage message, string target, bool wakeup)
-        {
-        }
-
-        public void Followup(UserMessage message)
-        {
-        }
-
-        public void Steer(UserMessage message)
-        {
-        }
-
-        public void Inject(UserMessage message)
-        {
-        }
-    }
 }

@@ -23,10 +23,10 @@ public sealed class SettingsSetTests
     [Fact]
     public async Task Writes_One_Key_And_Keeps_Everything_Else()
     {
-        using var fixture = new Fixture();
+        using var fixture = new SettingsToolFixture(Initial.ReplaceLineEndings("\n") + "\n");
         await fixture.ComposeAsync();
 
-        var result = await fixture.Set("""{"path":"mcp.phone.url","value":"http://new"}""");
+        var result = await Set(fixture, """{"path":"mcp.phone.url","value":"http://new"}""");
 
         _ = Ok(result);
         var written = File.ReadAllText(fixture.SettingsPath);
@@ -40,11 +40,11 @@ public sealed class SettingsSetTests
     [Fact]
     public async Task Reports_When_The_Change_Takes_Effect()
     {
-        using var fixture = new Fixture();
+        using var fixture = new SettingsToolFixture(Initial.ReplaceLineEndings("\n") + "\n");
         await fixture.ComposeAsync();
 
-        var immediate = await fixture.Set("""{"path":"logging.level","value":"debug"}""");
-        var restart = await fixture.Set("""{"path":"mcp.phone.url","value":"http://new"}""");
+        var immediate = await Set(fixture, """{"path":"logging.level","value":"debug"}""");
+        var restart = await Set(fixture, """{"path":"mcp.phone.url","value":"http://new"}""");
 
         Assert.Contains("next settings read", Result(immediate));
         Assert.Contains("after restart", Result(restart));
@@ -53,10 +53,10 @@ public sealed class SettingsSetTests
     [Fact]
     public async Task Delete_Removes_The_Key()
     {
-        using var fixture = new Fixture();
+        using var fixture = new SettingsToolFixture(Initial.ReplaceLineEndings("\n") + "\n");
         await fixture.ComposeAsync();
 
-        var result = await fixture.Set("""{"path":"mcp.phone.enabled","mode":"delete"}""");
+        var result = await Set(fixture, """{"path":"mcp.phone.enabled","mode":"delete"}""");
 
         _ = Ok(result);
         Assert.DoesNotContain("enabled", File.ReadAllText(fixture.SettingsPath));
@@ -67,11 +67,11 @@ public sealed class SettingsSetTests
     [Fact]
     public async Task Unknown_Path_Is_Rejected_Without_Touching_The_File()
     {
-        using var fixture = new Fixture();
+        using var fixture = new SettingsToolFixture(Initial.ReplaceLineEndings("\n") + "\n");
         await fixture.ComposeAsync();
         var before = File.ReadAllText(fixture.SettingsPath);
 
-        var result = await fixture.Set("""{"path":"globel_default_model","value":"x"}""");
+        var result = await Set(fixture, """{"path":"globel_default_model","value":"x"}""");
 
         var failure = Assert.IsType<ToolExecutionResult.Failure>(result);
         Assert.Contains("unknown settings path", failure.Error.Message);
@@ -82,10 +82,10 @@ public sealed class SettingsSetTests
     [Fact]
     public async Task Writes_Provider_Entry_By_Dynamic_Key()
     {
-        using var fixture = new Fixture();
+        using var fixture = new SettingsToolFixture(Initial.ReplaceLineEndings("\n") + "\n");
         await fixture.ComposeAsync();
 
-        var result = await fixture.Set("""
+        var result = await Set(fixture, """
             {"path":"providers.openrouter-stepfun","value":{"type":"openai-compatible","options":{"baseUrl":"https://openrouter.ai/api/v1","apiKey":"sk-test","requestBody":{"provider":{"only":["stepfun"],"allow_fallbacks":false}}},"models":{"deepseek/deepseek-v4.1-flash-1214":{}},"models_only":true}}
             """);
 
@@ -103,11 +103,11 @@ public sealed class SettingsSetTests
     [Fact]
     public async Task Unknown_Property_Under_Dynamic_Key_Is_Rejected()
     {
-        using var fixture = new Fixture();
+        using var fixture = new SettingsToolFixture(Initial.ReplaceLineEndings("\n") + "\n");
         await fixture.ComposeAsync();
         var before = File.ReadAllText(fixture.SettingsPath);
 
-        var result = await fixture.Set("""{"path":"providers.acme.options.typo","value":"x"}""");
+        var result = await Set(fixture, """{"path":"providers.acme.options.typo","value":"x"}""");
 
         var failure = Assert.IsType<ToolExecutionResult.Failure>(result);
         Assert.Contains("unknown settings path", failure.Error.Message);
@@ -122,54 +122,6 @@ public sealed class SettingsSetTests
     private static string Result(ToolExecutionResult result)
         => Ok(result).Value.GetProperty("result").GetString() ?? "";
 
-    private sealed class Fixture : IDisposable
-    {
-        public Fixture()
-        {
-            Root = Path.Combine(Path.GetTempPath(), $"dsh-set-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(Root);
-            SettingsPath = Path.Combine(Root, "settings.yaml");
-            File.WriteAllText(SettingsPath, Initial.ReplaceLineEndings("\n") + "\n");
-            Ctx = new Context();
-            Ctx.SetOwn("dshHomePath", Root);
-            Ctx.SetOwn("harnessOptions", new HarnessOptions(HarnessHome.Resolve(Root), Root));
-            _ = new SystemPrompt(Ctx, new SystemPromptConfig());
-            Tools = new ToolRuntime(Ctx);
-            Ctx.Provide("approval", new AllowAll());
-        }
-
-        public string Root { get; }
-        public string SettingsPath { get; }
-        public Context Ctx { get; }
-        public ToolRuntime Tools { get; }
-
-        public async Task ComposeAsync()
-        {
-            _ = Ctx.Plugin(InspectionTestPlugin.Definition(PluginManager));
-            await Ctx.Scheduler.SettleAsync();
-        }
-
-        public Task<ToolExecutionResult> Set(string arguments)
-            => Tools.Execute(new ToolExecutionInput
-            {
-                CallId = ToolCallId.Create($"call-{Guid.NewGuid():N}"),
-                Name = Dsh.Inspection.ToolSettings.ToolName,
-                Arguments = JsonDocument.Parse(arguments).RootElement,
-                Agent = InspectionTestAgent.Open(Ctx),
-                Signal = default,
-            });
-
-        public void Dispose()
-        {
-            if (Directory.Exists(Root))
-                Directory.Delete(Root, true);
-        }
-
-        private sealed class AllowAll : IApprovalService
-        {
-            public Task<ApprovalOutcome> Request(ApprovalRequest request, CancellationToken signal)
-                => Task.FromResult(ApprovalOutcome.AllowedOnce);
-            public bool IsDenied(IAgent agent) => false;
-        }
-    }
+    private static Task<ToolExecutionResult> Set(SettingsToolFixture fixture, string arguments)
+        => fixture.ExecuteAsync(Dsh.Inspection.ToolSettings.ToolName, arguments);
 }

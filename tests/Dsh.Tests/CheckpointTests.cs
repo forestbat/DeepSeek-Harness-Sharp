@@ -356,16 +356,5 @@ public sealed class CheckpointTests
                 MessageFactory.CreateToolResultMessage(ToolCallId.Create("call-1"), [new TextBlock("ok")], false)),
             new SurfaceOp.Append());
 
-    private static async Task WaitUntilAsync(Func<bool> condition, string what)
-    {
-        // CI runner 上 git 进程创建 + 磁盘/杀软扫描很慢, 首个检查点可能远超 15s; 放宽上限(满足即返回)。
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (DateTime.UtcNow < deadline)
-        {
-            if (condition())
-                return;
-            await Task.Delay(50);
-        }
-        Assert.Fail($"timed out waiting for {what}");
-    }
+    private static Task WaitUntilAsync(Func<bool> condition, string what) => TestWait.RequiredAsync(condition, TestContext.Current.CancellationToken, TimeSpan.FromSeconds(5), $"timed out waiting for {what}", interval: TimeSpan.FromMilliseconds(50));
 }
