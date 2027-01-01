@@ -60,7 +60,8 @@ public sealed record HarnessHome(string Root)
         "cache",
         ".agent-presets",
         "host",
-        "software"
+        "software",
+        "credentials"
     ];
 
     public void Ensure()
