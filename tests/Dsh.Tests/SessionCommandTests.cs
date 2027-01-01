@@ -13,14 +13,14 @@ public sealed class SessionCommandTests
     [Fact]
     public async Task Rename_UpdatesCurrentSessionAndPersistsAcrossRestart()
     {
-        var root = Path.Combine(Path.GetTempPath(), "dsh-session-cmd", Guid.NewGuid().ToString("N"));
+        var root = TempTree.CreateDirectory("dsh-session-cmd");
         Directory.CreateDirectory(root);
         try
         {
             var ctx = new Context();
             _ = new AgentRegistry(ctx);
             var commands = CommandsService.Register(ctx);
-            var agent = new FakeAgent(ctx);
+            var agent = new TestAgent(ctx);
             using (var persistence = new JsonlSessionPersistence(root, compression: JsonlCompression.None))
             {
                 using var registration = SessionCommand.Register(ctx, persistence);
@@ -51,15 +51,15 @@ public sealed class SessionCommandTests
     [Fact]
     public async Task SessionDelete_RemovesPersistedRecordAndRegistryEntry()
     {
-        var root = Path.Combine(Path.GetTempPath(), "dsh-session-cmd", Guid.NewGuid().ToString("N"));
+        var root = TempTree.CreateDirectory("dsh-session-cmd");
         Directory.CreateDirectory(root);
         try
         {
             var ctx = new Context();
             var registry = new AgentRegistry(ctx);
             var commands = CommandsService.Register(ctx);
-            var current = new FakeAgent(ctx);
-            var target = new FakeAgent(ctx);
+            var current = new TestAgent(ctx);
+            var target = new TestAgent(ctx);
             registry.Register(current);
             registry.Register(target);
             using var persistence = new JsonlSessionPersistence(root, compression: JsonlCompression.None);
@@ -117,50 +117,4 @@ public sealed class SessionCommandTests
         }
     }
 
-    private sealed class FakeAgent : IAgent
-    {
-        public FakeAgent(Context ctx)
-        {
-            Ctx = ctx;
-            var id = SessionId.Create($"session-{Guid.NewGuid():N}");
-            Session = Session.Create(id, null, new SessionHeader
-            {
-                Version = SessionHeader.SessionFormatVersion,
-                Id = id,
-                CreatedAt = 0,
-                Cwd = Path.GetTempPath(),
-                IsSeeded = false
-            });
-        }
-
-        public SessionId Id => Session.Id;
-        public AgentId AgentId => Session.Header.AgentId ?? AgentId.FromSession(Id);
-        public Session Session { get; }
-        public ScopeKey ScopeKey { get; } = new();
-        public Context Ctx { get; }
-        public AgentStatus Status => AgentStatus.Idle;
-        public AgentOptions Options { get; } = new();
-
-        public void Cancel(AgentCancelCause cause, bool keepInbox = false)
-        {
-        }
-
-        public Task WhenIdle() => Task.CompletedTask;
-
-        public void Send(UserMessage message, string target, bool wakeup)
-        {
-        }
-
-        public void Followup(UserMessage message)
-        {
-        }
-
-        public void Steer(UserMessage message)
-        {
-        }
-
-        public void Inject(UserMessage message)
-        {
-        }
-    }
 }

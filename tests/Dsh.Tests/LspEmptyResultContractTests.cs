@@ -54,9 +54,7 @@ public sealed class LspEmptyResultContractTests
     {
         var loading = LspToolSupport.Metadata("roslyn", "正在加载 6 个项目...", truncated: false);
 
-        Assert.True(loading["partial"]!.GetValue<bool>());
-        Assert.Equal("正在加载 6 个项目...", loading["pending"]!.GetValue<string>());
-        Assert.Equal("正在加载 6 个项目...", loading["missing"]!.GetValue<string>());
+        TestLspMetadata.AssertPending(loading, "正在加载 6 个项目...");
     }
 
     [Fact]
@@ -64,10 +62,7 @@ public sealed class LspEmptyResultContractTests
     {
         var complete = LspToolSupport.Metadata("roslyn");
 
-        Assert.False(complete["partial"]!.GetValue<bool>());
-        Assert.Null(complete["pending"]);
-        Assert.False(complete["truncated"]!.GetValue<bool>());
-        Assert.Null(complete["missing"]);
+        TestLspMetadata.AssertComplete(complete);
     }
 
     /** 服务器答不出与"确实没有"也要分开: 失败进 missing, 但不算被截断。 */

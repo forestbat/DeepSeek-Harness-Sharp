@@ -81,8 +81,9 @@ public sealed class AnthropicAdapter : LlmAdapter
     private async Task<LlmCredential> ConnectionCredentialAsync(CancellationToken cancellationToken)
     {
         var credential = await ResolveCredentialAsync(cancellationToken).ConfigureAwait(false);
+        // 用 with 只换 Scheme: 位置构造重建会静默丢掉 BaseUrl/AccountId/AccountKey 等 init-only 字段。
         return credential.Scheme == LlmCredentialScheme.Bearer
-            ? new LlmCredential(credential.Token, LlmCredentialScheme.ApiKey, credential.ExtraHeaders)
+            ? credential with { Scheme = LlmCredentialScheme.ApiKey }
             : credential;
     }
 

@@ -1,11 +1,6 @@
-using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
-using Dsh.Llm;
-using Dsh.Runtime;
 using Dsh.Tui;
-using Dsh.Tui.Services;
-using Dsh.Interaction;
 
 namespace Dsh.Tests;
 
@@ -26,18 +21,16 @@ public sealed class ChatPaneHistoryGapTests : IDisposable
     /** 这一份测试日志的每帧条数(测试自己的分帧粒度, 与产品无关)。 */
     private const int PageSize = 4096;
 
-    private readonly string _homeDir = Path.Combine(
-        Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-homes"),
-        Guid.NewGuid().ToString("N"));
+    private readonly string _homeDir = TempTree.CreateDirectory("tui-history-gap");
 
     [Fact]
     public void UnreadablePrefixPage_IsReportedInTheStatusLine_AndTheTranscriptStaysPut()
     {
-        var events = BuildEvents(TotalEvents);
+        var events = TestTuiChatPane.TurnEvents(TotalEvents);
         var readable = true;
         var reads = 0;
         var readOffsets = new List<long>();
-        var header = Header();
+        var header = TestTuiChatPane.Header();
         var session = Session.FromWindow(
             header.Id,
             new SessionWindow(ResidentFrom, TotalEvents, [.. events.Skip(ResidentFrom)],
@@ -53,23 +46,23 @@ public sealed class ChatPaneHistoryGapTests : IDisposable
                 }),
             header,
             0);
-        var (ctx, agent, home) = BuildAgent(session);
+        var (ctx, agent, home) = TestTuiChatPane.Agent(session, _homeDir);
         // 建 agent 时折叠会自己读一遍前缀(与补页无关), 计数从这里重新开始。
         reads = 0;
         readOffsets.Clear();
         using var chat = new ChatWindow(ctx, agent, home);
         var pane = chat.InputPane;
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.True(pane.HasOlderHistory);
         pane.StickToBottom = false;
         pane.ScrollOffset = 0;
-        Draw(chat);
+        TuiFrame.Draw(chat);
         var topBefore = pane.ViewportTopText();
 
         // 第一段读得回来: 接上更早的历史, 视口留在原来那一行, 且没有失败原因上屏。
         // 补多少由目标位置决定(没有"一页多少条"这种策略数), 所以这里补到"还留一段没补"的位置。
         Assert.True(pane.LoadOlderHistoryTo(ResidentFrom - PageSize));
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.Equal(topBefore, pane.ViewportTopText());
         Assert.False(pane.StickToBottom);
         Assert.Null(pane.OlderHistoryStatusText);
@@ -90,17 +83,17 @@ public sealed class ChatPaneHistoryGapTests : IDisposable
     [Fact]
     public void UnreadablePrefix_IsReportedInTheStatusLine_AndTheTranscriptStaysPut()
     {
-        var events = BuildEvents(TotalEvents);
-        var header = Header();
+        var events = TestTuiChatPane.TurnEvents(TotalEvents);
+        var header = TestTuiChatPane.Header();
         var session = Session.FromWindow(
             header.Id,
             new SessionWindow(ResidentFrom, TotalEvents, [.. events.Skip(ResidentFrom)], _ => []),
             header,
             0);
-        var (ctx, agent, home) = BuildAgent(session);
+        var (ctx, agent, home) = TestTuiChatPane.Agent(session, _homeDir);
         using var chat = new ChatWindow(ctx, agent, home);
         var pane = chat.InputPane;
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.True(pane.HasOlderHistory);
         var linesBefore = pane.Renderer.LineCount;
         var topBefore = pane.ViewportTopText();
@@ -122,22 +115,22 @@ public sealed class ChatPaneHistoryGapTests : IDisposable
     [Fact]
     public void ShowWindowAround_RendersTheTargetMessageAndKeepsTheWindowNarrow()
     {
-        var events = BuildEvents(TotalEvents);
-        var header = Header();
+        var events = TestTuiChatPane.TurnEvents(TotalEvents);
+        var header = TestTuiChatPane.Header();
         var session = Session.FromWindow(
             header.Id,
             new SessionWindow(ResidentFrom, TotalEvents, [.. events.Skip(ResidentFrom)],
                 fromSeq => fromSeq >= events.Count ? [] : [.. events.Skip((int)fromSeq).Take(PageSize)]),
             header,
             0);
-        var (ctx, agent, home) = BuildAgent(session);
+        var (ctx, agent, home) = TestTuiChatPane.Agent(session, _homeDir);
         using var chat = new ChatWindow(ctx, agent, home);
         var pane = chat.InputPane;
-        Draw(chat);
+        TuiFrame.Draw(chat);
         var target = events.First(item => item.Data is UserMessagePayload).Seq;
 
         pane.ShowWindowAround(target);
-        Draw(chat);
+        TuiFrame.Draw(chat);
 
         // 窗口退到目标之前那一条消息: 跳过去是为了看上下文, 不是只看孤零零一条。
         Assert.True(pane.ReplayFrom <= target, $"窗口起点必须不晚于目标({pane.ReplayFrom} > {target})");
@@ -154,10 +147,10 @@ public sealed class ChatPaneHistoryGapTests : IDisposable
     public void JumpThenScrollDown_WalksForwardToTheEnd()
     {
         var (chat, pane, events) = OpenPane(ScrollEvents, ScrollResidentFrom);
-        Draw(chat);
+        TuiFrame.Draw(chat);
         var target = events.First(item => item.Data is UserMessagePayload).Seq;
         pane.ShowWindowAround(target);
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.True(pane.ReplayFrom <= target, $"窗口起点必须不晚于目标({pane.ReplayFrom} > {target})");
         Assert.True(pane.HasNewerHistory);
 
@@ -167,7 +160,7 @@ public sealed class ChatPaneHistoryGapTests : IDisposable
         for (var press = 0; pane.HasNewerHistory && press < events.Count; press += 1)
         {
             pane.HandleKey(new ConsoleKeyInfo('\0', ConsoleKey.PageDown, false, false, false));
-            Draw(chat);
+            TuiFrame.Draw(chat);
             Assert.True(pane.BlockTo >= previous, $"下滚把窗口往回拉了({previous} -> {pane.BlockTo})");
             if (pane.BlockTo > previous)
                 advanced += 1;
@@ -190,10 +183,10 @@ public sealed class ChatPaneHistoryGapTests : IDisposable
     public void JumpThenScrollUp_WalksBackToTheStart()
     {
         var (chat, pane, events) = OpenPane(ScrollEvents, ScrollResidentFrom);
-        Draw(chat);
+        TuiFrame.Draw(chat);
         var last = events.Last(item => item.Data is UserMessagePayload).Seq;
         pane.ShowWindowAround(last);
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.True(pane.HasOlderHistory);
 
         var previous = pane.ReplayFrom;
@@ -202,7 +195,7 @@ public sealed class ChatPaneHistoryGapTests : IDisposable
         for (var press = 0; pane.HasOlderHistory && press < events.Count; press += 1)
         {
             pane.HandleKey(new ConsoleKeyInfo('\0', ConsoleKey.PageUp, false, false, false));
-            Draw(chat);
+            TuiFrame.Draw(chat);
             Assert.True(pane.ReplayFrom <= previous, $"上滚把窗口往后拉了({previous} -> {pane.ReplayFrom})");
             if (pane.ReplayFrom < previous)
                 advanced += 1;
@@ -220,15 +213,15 @@ public sealed class ChatPaneHistoryGapTests : IDisposable
     public void JumpTwiceToTheSameMessage_IsStable()
     {
         var (chat, pane, events) = OpenPane(ScrollEvents, ScrollResidentFrom);
-        Draw(chat);
+        TuiFrame.Draw(chat);
         var target = events.Skip(ScrollEvents / 2).First(item => item.Data is UserMessagePayload).Seq;
         pane.ShowWindowAround(target);
-        Draw(chat);
+        TuiFrame.Draw(chat);
         var lines = pane.Renderer.LineCount;
         var top = pane.ViewportTopText();
 
         pane.ShowWindowAround(target);
-        Draw(chat);
+        TuiFrame.Draw(chat);
         // 再跳一次必须幂等: 窗口与行数都不变(不因为"已经在这一段"而清空或重复)。
         Assert.Equal(lines, pane.Renderer.LineCount);
         Assert.Equal(top, pane.ViewportTopText());
@@ -236,70 +229,18 @@ public sealed class ChatPaneHistoryGapTests : IDisposable
 
     private (ChatWindow Chat, ChatPane Pane, List<SessionEvent> Events) OpenPane(int totalEvents, int residentFrom)
     {
-        var events = BuildEvents(totalEvents);
-        var header = Header();
+        var events = TestTuiChatPane.TurnEvents(totalEvents);
+        var header = TestTuiChatPane.Header();
         var session = Session.FromWindow(
             header.Id,
             new SessionWindow(residentFrom, totalEvents, [.. events.Skip(residentFrom)],
                 fromSeq => fromSeq >= events.Count ? [] : [.. events.Skip((int)fromSeq).Take(PageSize)]),
             header,
             0);
-        var (ctx, agent, home) = BuildAgent(session);
+        var (ctx, agent, home) = TestTuiChatPane.Agent(session, _homeDir);
         var chat = new ChatWindow(ctx, agent, home);
         return (chat, chat.InputPane, events);
     }
-
-    private SessionHeader Header() => new()
-    {
-        Version = SessionHeader.SessionFormatVersion,
-        Id = SessionId.Create($"session-{Guid.NewGuid():N}"),
-        CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-        IsSeeded = false,
-    };
-
-    /** 稠密事件: 回合起点 + 用户消息 + 流式正文, 让转录有行、有用户消息、有回合边界。 */
-    private static List<SessionEvent> BuildEvents(int count)
-    {
-        var events = new List<SessionEvent>(count);
-        var turn = 0;
-        while (events.Count < count)
-        {
-            turn += 1;
-            events.Add(New(events.Count, new TurnStartPayload(turn)));
-            events.Add(New(events.Count, new UserMessagePayload(MessageFactory.CreateUserText($"问题 {turn}")), new SurfaceOp.Append()));
-            events.Add(New(events.Count, new AssistantChunkPayload(turn, 1, new StreamChunk.TextDelta(0, $"回答 {turn} 的一段正文\n"))));
-            events.Add(New(events.Count, new AssistantChunkPayload(turn, 1, new StreamChunk.TextDelta(0, $"回答 {turn} 的第二段\n"))));
-        }
-        return events;
-    }
-
-    private static SessionEvent New(long seq, SessionEventPayload payload, SurfaceOp? surfaceOp = null) => new()
-    {
-        Type = payload.Type,
-        Seq = seq,
-        Time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-        Data = payload,
-        SurfaceOp = surfaceOp,
-    };
-
-    private (Context Ctx, AgentLoopAgent Agent, HarnessHome Home) BuildAgent(Session session)
-    {
-        var ctx = new Context();
-        _ = new SessionStore(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
-        CommandsService.Register(ctx);
-        var agent = new AgentLoopAgent(ctx, session.Id, new AgentOptions("test-provider", "test-model"), session, _ => 0);
-        return (ctx, agent, HarnessHome.Resolve(_homeDir));
-    }
-
-    private static void Draw(ChatWindow chat)
-    {
-        chat.DrainUi();
-        var grid = new CellGrid(100, 30);
-        chat.Draw(grid, LayoutEngine.Calculate(100, 30));
-    }
-
     public void Dispose() => TempTree.Delete(_homeDir);
 }
 

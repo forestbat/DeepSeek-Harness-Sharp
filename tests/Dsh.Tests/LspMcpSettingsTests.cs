@@ -21,7 +21,7 @@ public sealed class LspMcpSettingsTests
     public async Task SettingsRegisteredLspEndpoint_RegistersItsToolsWithTheAgent()
     {
         var directory = TempTree.CreateDirectory("lsp-mcp-settings");
-        var port = FreePort();
+        var port = TestPort.FreeLoopback();
         try
         {
             var home = HarnessHome.Resolve(Path.Combine(directory, "home"));
@@ -69,21 +69,6 @@ public sealed class LspMcpSettingsTests
             if (names.Contains(expected, StringComparer.Ordinal) || DateTime.UtcNow > deadline)
                 return names;
             await Task.Delay(TimeSpan.FromMilliseconds(250), TestContext.Current.CancellationToken);
-        }
-    }
-
-    /** 让内核挑一个空闲端口: 先绑 0 再放开, 避免用例之间抢固定端口。 */
-    private static int FreePort()
-    {
-        var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        try
-        {
-            return ((IPEndPoint)probe.LocalEndpoint).Port;
-        }
-        finally
-        {
-            probe.Stop();
         }
     }
 }

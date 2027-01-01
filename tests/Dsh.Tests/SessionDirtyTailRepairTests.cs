@@ -14,18 +14,9 @@ public sealed class SessionDirtyTailRepairTests : IDisposable
 {
     private const string TestCwd = "/tmp/dsh-dirty-tail";
     private const int ForeignTailBytes = 85;
-    private readonly string _root = Path.Combine(Path.GetTempPath(), $"dsh-dirty-{Guid.NewGuid():N}");
+    private readonly string _root = TempTree.CreateDirectory("dsh-dirty");
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(_root, recursive: true);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-        }
-    }
+    public void Dispose() => TempTree.Delete(_root);
 
     [Fact]
     public void ForeignBytesAtTheTail_AreCutOffAndWritingContinues()
@@ -57,16 +48,5 @@ public sealed class SessionDirtyTailRepairTests : IDisposable
         Assert.True(new FileInfo(sidecar).Length >= cleanLength + ForeignTailBytes);
     }
 
-    private static SessionHeader NewHeader()
-    {
-        var id = SessionId.Create(Guid.NewGuid().ToString("N"));
-        return new SessionHeader
-        {
-            Version = SessionHeader.SessionFormatVersion,
-            Id = id,
-            CreatedAt = 1700000000000,
-            Cwd = TestCwd,
-            IsSeeded = false
-        };
-    }
+    private static SessionHeader NewHeader() => SessionLogFixture.Header(TestCwd);
 }

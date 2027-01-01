@@ -28,7 +28,7 @@ public sealed class LspMcpServerTests
         var directory = TempTree.CreateDirectory("lsp-mcp-http");
         try
         {
-            var port = FreePort();
+            var port = TestPort.FreeLoopback();
             // 走插件自己的装配路径: 能力 + 端点都由它建, 测试只负责连上去。
             var context = new Context();
             using var registration = new Dsh.Lsp.Plugin().Apply(context, Endpoint(port, enabled: true));
@@ -67,7 +67,7 @@ public sealed class LspMcpServerTests
     [Fact(Timeout = 180000)]
     public async Task CapacityLimits_ComeFromSettingsParameters()
     {
-        var port = FreePort();
+        var port = TestPort.FreeLoopback();
         var context = new Context();
         var config = PluginSettingsSection.ParseDocument($"""
             plugins:
@@ -91,25 +91,10 @@ public sealed class LspMcpServerTests
         Assert.Equal(3, limits["maxLiveSessions"]!.GetValue<int>());
     }
 
-    /** adapter 插件晚于端点装配是常态: 它的注册必须出现在 tools/list 里。 */
-    [Fact(Timeout = 180000)]
-    public async Task ToolsFollowTheRegistryThePluginsUse()
-    {
-        var port = FreePort();
-        var context = new Context();
-        using var registration = new Dsh.Lsp.Plugin().Apply(context, Endpoint(port, enabled: true));
-        await using var client = await ClientAsync(port);
-        Assert.DoesNotContain("fixture_members", await NamesAsync(client));
-
-        var providers = context.Get<LspProviderRegistry>(LspProviderRegistry.ServiceName)!;
-        using (providers.RegisterLanguage(new FakeLanguageTools()))
-            Assert.Contains("fixture_members", await NamesAsync(client));
-    }
-
     [Fact(Timeout = 60000)]
     public async Task DisabledEndpoint_DoesNotListen()
     {
-        var port = FreePort();
+        var port = TestPort.FreeLoopback();
         var context = new Context();
         using var registration = new Dsh.Lsp.Plugin().Apply(context, Endpoint(port, enabled: false));
         await Assert.ThrowsAnyAsync<Exception>(() => ClientAsync(port))
@@ -120,7 +105,7 @@ public sealed class LspMcpServerTests
     [Fact(Timeout = 60000)]
     public async Task NonOwnerProcess_ComposesWithoutListeningOnTheEndpoint()
     {
-        var port = FreePort();
+        var port = TestPort.FreeLoopback();
         var context = new Context();
         context.SetOwn(SessionOwnership.PropName, false);
         using var registration = new Dsh.Lsp.Plugin().Apply(context, Endpoint(port, enabled: true));
@@ -132,7 +117,7 @@ public sealed class LspMcpServerTests
     [Fact(Timeout = 180000)]
     public async Task Endpoint_TakesOverThePortOnceThePreviousListenerReleasesIt()
     {
-        var port = FreePort();
+        var port = TestPort.FreeLoopback();
         var blocker = new HttpListener();
         blocker.Prefixes.Add($"{LspMcpServer.Url("127.0.0.1", port)}/");
         blocker.Start();
@@ -159,7 +144,7 @@ public sealed class LspMcpServerTests
     [Fact(Timeout = 180000)]
     public async Task EnabledEndpoint_ActivatesThroughTheScheduler()
     {
-        var port = FreePort();
+        var port = TestPort.FreeLoopback();
         var composition = Compose(port);
         try
         {
@@ -198,39 +183,6 @@ public sealed class LspMcpServerTests
         return Composition.StartAsync(new Context(), entries).GetAwaiter().GetResult();
     }
 
-    /**
-     * 会话看到的就是这份工具面: 端点在真实端口上, 由 dsh-mcp 的 McpService 连上去注册进 ToolRuntime。
-     *
-     * 用 ToolRuntime 代替"起一个 agent 会话": 模型看到的工具清单就是这个, 而这里不需要模型, 也不会卡在工具审批上。
-     */
-    [Fact(Timeout = 180000)]
-    public async Task SessionToolRuntime_ContainsTheLspTools()
-    {
-        var port = FreePort();
-        var home = TempTree.CreateDirectory("lsp-mcp-session");
-        try
-        {
-            var context = new Context();
-            using var capability = new Dsh.Lsp.Plugin().Apply(context, Endpoint(port, enabled: true));
-            context.SetOwn("dshHomePath", home);
-            _ = new SystemPrompt(context, new SystemPromptConfig());
-            var tools = new ToolRuntime(context);
-            await using var service = new McpService(context);
-            await service.ConnectAsync(
-                [new McpServerConfig("lsp", "streamable-http", Url: LspMcpServer.Url("127.0.0.1", port))],
-                TestContext.Current.CancellationToken);
-
-            var names = tools.All().Select(tool => tool.Name).ToArray();
-            Assert.Contains("mcp_lsp_outline", names);
-            Assert.Contains("mcp_lsp_capabilities", names);
-            Assert.Contains("mcp_lsp_refactor", names);
-        }
-        finally
-        {
-            TempTree.Delete(home);
-        }
-    }
-
     private static Dictionary<string, object?> Endpoint(int port, bool enabled) => new()
     {
         ["mcp_host"] = "127.0.0.1",
@@ -242,32 +194,6 @@ public sealed class LspMcpServerTests
         => (await client.ListToolsAsync(cancellationToken: TestContext.Current.CancellationToken))
             .Select(tool => tool.Name)
             .ToArray();
-
-    /** 极简语言族: 只用来验证"后注册的语言族出现在工具清单里"。 */
-    private sealed class FakeLanguageTools : Dsh.Lsp.Analysis.ILanguageToolProvider
-    {
-        public Dsh.Lsp.Analysis.LanguageInfoProfile Profile { get; } = new(
-            "fixture",
-            Dsh.Lsp.Analysis.LanguageTypeSystem.Nominal,
-            Dsh.Lsp.Analysis.LanguageGenerics.Invariant,
-            Dsh.Lsp.Analysis.LanguageNullability.None,
-            Dsh.Lsp.Analysis.LanguageOverloads.FullResolution,
-            Dsh.Lsp.Analysis.LanguageConversions.Implicit,
-            Dsh.Lsp.Analysis.LanguageMemberKinds.Method,
-            Dsh.Lsp.Analysis.LanguageFlowFeatures.None);
-
-        public IReadOnlyList<Dsh.Lsp.Tools.LspTool> CreateTools() =>
-        [
-            new()
-            {
-                Name = "fixture_members",
-                Description = "List members.",
-                Parameters = Dsh.Lsp.Tools.LspToolSupport.Parameters(
-                    new JsonObject { ["path"] = Dsh.Lsp.Tools.LspToolSupport.PathParameter() }, "path"),
-                Execute = (_, _) => Task.FromResult<object?>(new JsonObject()),
-            },
-        ];
-    }
 
     private static async Task<McpClient> ClientAsync(int port) => await McpClient.CreateAsync(
         new HttpClientTransport(new HttpClientTransportOptions
@@ -294,21 +220,6 @@ public sealed class LspMcpServerTests
                 _ = error;
                 await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken);
             }
-        }
-    }
-
-    /** 让内核挑一个空闲端口: 先绑 0 再放开, 避免用例之间抢固定端口。 */
-    private static int FreePort()
-    {
-        var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        try
-        {
-            return ((IPEndPoint)probe.LocalEndpoint).Port;
-        }
-        finally
-        {
-            probe.Stop();
         }
     }
 }

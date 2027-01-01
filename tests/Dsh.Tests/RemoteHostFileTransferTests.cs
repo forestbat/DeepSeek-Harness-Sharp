@@ -120,13 +120,7 @@ public sealed class RemoteHostFileTransferTests
         Assert.Null((await client.Files.ListDirectoryAsync("~", Ct)).Parent);
     }
 
-    private static async Task WaitUntilAsync(Func<bool> condition)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(5));
-        while (!condition())
-            await Task.Delay(20, timeout.Token);
-    }
+    private static Task WaitUntilAsync(Func<bool> condition) => TestWait.RequiredAsync(condition, Ct, TimeSpan.FromSeconds(5), "the condition was not met in time", interval: TimeSpan.FromMilliseconds(20));
 }
 
 

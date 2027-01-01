@@ -115,13 +115,9 @@ public sealed class TerminalSessionDeleteTests
         throw new TimeoutException("the terminal session never reported its exit");
     }
 
-    /** 一个立刻退出的 shell: 会话起完就是"已退出"的终端会话。 */
+    /** 一个立刻退出的 shell: 会话起完就是"已退出"的终端会话(非交互跑完一行即退出, 不等任何东西)。 */
     private static (string FileName, string[] Arguments) ExitingShell
-        => OperatingSystem.IsWindows() ? ("cmd.exe", ["/c", "exit"]) : ("/bin/sh", ["-c", "exit"]);
-
-    /** 启动记录目录: host 的运行目录(与 HostPtySessions 的记录根同一算法)。 */
-    private static string DaemonRunRoot(HarnessHostFixture host)
-        => Path.Combine(host.Environment.App.Home.Root, "run");
+        => (TestShell.FileName, TestShell.RunThenWait("exit", 0));
 
     private static WorkspaceViewModel Open(HarnessHostFixture host)
     {

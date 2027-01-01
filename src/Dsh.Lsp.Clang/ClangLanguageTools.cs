@@ -51,8 +51,10 @@ public sealed class ClangLanguageTools(
             ["root"] = LspToolSupport.RootParameter(),
         };
         if (parameters.Contains("line"))
+        {
             properties["line"] = LspToolSupport.LineParameter();
-        properties["character"] = LspToolSupport.CharacterParameter();
+            properties["character"] = LspToolSupport.CharacterParameter();
+        }
         if (name == "declarations")
         {
             properties["limit"] = LspToolSupport.NumberParameter($"Page size (default {LspToolSupport.DefaultPageLimit}).");

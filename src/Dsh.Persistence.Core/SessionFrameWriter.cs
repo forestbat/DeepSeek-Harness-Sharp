@@ -29,6 +29,37 @@ internal static class SessionFrameWriter
      */
     public static readonly TimeSpan DefaultInterval = TimeSpan.FromMilliseconds(100);
 
+    /**
+     * 按写入方的打包规则数一遍: 预算内的帧累加, 再加一帧就超预算时封帧; 单帧超预算的原样单独成帧。
+     *
+     * 重切判定用它: 把现有帧的明文字节数按预算贪心打包, 得到的帧数就是"重切之后会有几帧"。
+     */
+    public static long PackedFrameCount(ReadOnlySpan<long> sizes, long budget)
+    {
+        var frames = 0L;
+        var pending = 0L;
+        foreach (var size in sizes)
+        {
+            if (size > budget)
+            {
+                if (pending > 0)
+                {
+                    frames += 1;
+                    pending = 0;
+                }
+                frames += 1;
+                continue;
+            }
+            if (pending > 0 && pending + size > budget)
+            {
+                frames += 1;
+                pending = 0;
+            }
+            pending += size;
+        }
+        return pending > 0 ? frames + 1 : frames;
+    }
+
     public static List<EncodedFrame> Encode(IReadOnlyList<SessionEvent> events, bool packChunks, int maxPlaintextBytes, bool compress)
     {
         var records = ChunkRows.EncodeRecords(events, packChunks);

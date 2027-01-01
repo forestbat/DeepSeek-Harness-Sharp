@@ -91,24 +91,15 @@ public sealed class LspStructuredTests
     [Fact]
     public async Task CssRules_ListSelectorsBlocksWithoutASelector()
     {
-        var directory = TempTree.CreateDirectory("lsp-css");
-        try
-        {
-            var path = Path.Combine(directory, "sample.scss");
-            await File.WriteAllTextAsync(path, """
-                .app {
-                  color: red;
-                  &:hover { color: blue; }
-                }
-                """, TestContext.Current.CancellationToken);
-            using var surface = LspTestSurface.ForLanguages(new Dsh.Lsp.Language.CssLanguageTools());
-            var rules = await surface.CallAsync("css_rules", new { path });
-            Assert.Contains(".app", rules.ToJsonString(), StringComparison.Ordinal);
-        }
-        finally
-        {
-            TempTree.Delete(directory);
-        }
+        using var workspace = TestLspWorkspace.Create("lsp-css", "sample.scss", """
+            .app {
+              color: red;
+              &:hover { color: blue; }
+            }
+            """);
+        using var surface = LspTestSurface.ForLanguages(new Dsh.Lsp.Language.CssLanguageTools());
+        var rules = await surface.CallAsync("css_rules", new { path = workspace.SourcePath });
+        Assert.Contains(".app", rules.ToJsonString(), StringComparison.Ordinal);
     }
 
     /** bats 是 shell 脚本, 必须落到 shell 语言档, 否则连通用工具都用不了。 */
@@ -182,7 +173,7 @@ public sealed class LspStructuredTests
     [Fact(Timeout = 30000)]
     public async Task SyntaxBuilder_ReconstructsHierarchyFoldingAndTokens()
     {
-        var channel = new FixtureChannel(
+        var channel = new TestLspRequestChannel(
             ("textDocument/documentSymbol", """
                 [{"name":"Demo","kind":3,"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":48}},"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":4}},"children":[
                   {"name":"C","kind":5,"range":{"start":{"line":0,"character":14},"end":{"line":0,"character":46}},"selectionRange":{"start":{"line":0,"character":20},"end":{"line":0,"character":21}}}
@@ -216,7 +207,7 @@ public sealed class LspStructuredTests
     [Fact(Timeout = 30000)]
     public async Task SyntaxBuilder_ParsesFlatSymbolInformation()
     {
-        var channel = new FixtureChannel(("textDocument/documentSymbol", """
+        var channel = new TestLspRequestChannel(("textDocument/documentSymbol", """
             [{"name":"M","kind":6,"location":{"uri":"file:///demo.cs","range":{"start":{"line":0,"character":14},"end":{"line":0,"character":17}}},"containerName":"C"}]
             """));
         var capabilities = Capabilities("""{"capabilities":{"documentSymbolProvider":true}}""");
@@ -232,7 +223,7 @@ public sealed class LspStructuredTests
     [Fact(Timeout = 30000)]
     public async Task SymbolGraph_ResolvesDefinitionAndReferences()
     {
-        var channel = new FixtureChannel(
+        var channel = new TestLspRequestChannel(
             ("textDocument/definition", """
                 {"uri":"file:///other.cs","range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}}}
                 """),
@@ -262,7 +253,7 @@ public sealed class LspStructuredTests
     [Fact(Timeout = 30000)]
     public async Task TypeFacts_ParsesMarkupHoverAndInlayHints()
     {
-        var channel = new FixtureChannel(
+        var channel = new TestLspRequestChannel(
             ("textDocument/hover", """
                 {"contents":{"kind":"markdown","value":"`int`"},"range":{"start":{"line":0,"character":6},"end":{"line":0,"character":7}}}
                 """),
@@ -295,7 +286,7 @@ public sealed class LspStructuredTests
     [Fact(Timeout = 30000)]
     public async Task SelectionChain_ReadsAncestorRanges()
     {
-        var channel = new FixtureChannel(("textDocument/selectionRange", """
+        var channel = new TestLspRequestChannel(("textDocument/selectionRange", """
             [{
               "range":{"start":{"line":0,"character":6},"end":{"line":0,"character":7}},
               "parent":{
@@ -490,7 +481,7 @@ public sealed class LspStructuredTests
         var item = """
             {"name":"M","kind":6,"uri":"file:///demo.cs","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":9}},"selectionRange":{"start":{"line":0,"character":6},"end":{"line":0,"character":7}}}
             """;
-        var channel = new FixtureChannel(
+        var channel = new TestLspRequestChannel(
             ("textDocument/prepareCallHierarchy", $"[{item}]"),
             ("callHierarchy/incomingCalls", $$"""[{"from":{{item}}}]"""),
             ("callHierarchy/outgoingCalls", $$"""[{"to":{{item}}}]"""),
@@ -663,35 +654,5 @@ public sealed class LspStructuredTests
     {
         using var document = JsonDocument.Parse(json);
         return document.RootElement.Clone();
-    }
-
-    private sealed class FixtureChannel : ILspRequestChannel
-    {
-        private readonly Dictionary<string, JsonElement> _responses;
-
-        public FixtureChannel(params (string Method, string Json)[] responses)
-        {
-            _responses = responses.ToDictionary(
-                response => response.Method,
-                response => ParseJson(response.Json),
-                StringComparer.Ordinal);
-        }
-
-        public Task<JsonElement?> RequestAsync(
-            string method,
-            JsonObject? parameters,
-            CancellationToken cancellationToken = default)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            Calls.Add(method);
-            return Task.FromResult<JsonElement?>(_responses.TryGetValue(method, out var response)
-                ? response
-                : null);
-        }
-
-        public JsonElement? Response(string method)
-            => _responses.TryGetValue(method, out var response) ? response : null;
-
-        public List<string> Calls { get; } = [];
     }
 }

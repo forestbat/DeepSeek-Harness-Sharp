@@ -166,7 +166,7 @@ public sealed class WebBridgeHubTests
             try
             {
                 second = await HarnessHostFixture.CreateAsync("hs", Ct);
-                var closedPort = ClosedLoopbackPort();
+                var closedPort = TestPort.FreeLoopback();
                 MachineSpec[] machines = [MachineSpec.Local(local.Root), MachineSpec.Local(second.Root, SecondMachine), SecretBearingMachine(closedPort)];
                 var options = FleetConnectionTests.TestOptions with { AutoReconnect = false, Deploy = new DeploySettings { AutoDeploy = false } };
                 fleet = new FleetClient(machines, options);
@@ -205,13 +205,6 @@ public sealed class WebBridgeHubTests
                 SshOptions = ["UserKnownHostsFile=/dev/null", "GlobalKnownHostsFile=/dev/null", "ControlMaster=no", "ControlPath=none", $"SetEnv=DSH_TEST={OptionSecret}"],
             };
 
-        /** A loopback port nothing listens on: bound once to pick it, then released. */
-        private static int ClosedLoopbackPort()
-        {
-            using var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-            return ((IPEndPoint)listener.LocalEndpoint).Port;
-        }
     }
 }
 

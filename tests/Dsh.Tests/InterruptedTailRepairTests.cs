@@ -168,14 +168,7 @@ public sealed class InterruptedTailRepairTests
 
     private static Session BuildSession(string id)
     {
-        var header = new SessionHeader
-        {
-            Id = SessionId.Create(id),
-            Version = SessionHeader.SessionFormatVersion,
-            Cwd = Environment.CurrentDirectory,
-            CreatedAt = 1_700_000_000_000,
-            IsSeeded = false,
-        };
+        var header = SessionLogFixture.HeaderFor(SessionId.Create(id), Environment.CurrentDirectory);
         var session = Session.Create(header.Id, null, header);
         session.Append(new TurnStartPayload(1));
         session.Append(new StepStartPayload(1, 1));

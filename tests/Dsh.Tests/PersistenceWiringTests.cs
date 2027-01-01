@@ -25,7 +25,7 @@ public class PersistenceWiringTests
     [Fact]
     public void ConcurrentSessionCreationAndAppends_KeepOneWriterPerLog()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-persist-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-persist");
         var home = new HarnessHome(Path.Combine(root, "home"));
         home.Ensure();
         try

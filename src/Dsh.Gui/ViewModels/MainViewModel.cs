@@ -87,6 +87,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
      * 跳号不再是致命错误: 记下缺的是哪一段, 后面的照常消费(尾巴必须继续流), 缺口按区间补。 */
     private readonly List<SeqRange> _gaps = [];
+    /** 整段历史重放途中到的实时事件: 等重放走完再按序号接上。 */
+    private readonly List<SessionEvent> _deferredLive = [];
 
     /** 正在把补洞回来的迟到事件插回原位: 此时不动忙闲/统计/模型标签, 只补正文与工具卡片。 */
     private bool _fillingGap;
@@ -215,10 +217,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         chat.Filled += ApplyFilled;
         chat.Failed += OnChatFailed;
         // 投影完再跟进实时流: `ShowSessionAsync` 把回调放在整段历史进完之后。
-        _ = ShowSessionAsync(chat.Follow);
+        // 投影是异步流(解码在后台推进), 构造返回时未必已经投影完: 要断言结果的调用方等这一份。
+        ProjectionCompleted = ShowSessionAsync(chat.Follow);
         Page = AppPage.Dashboard;
         Workbench.AttachViewModel(this);
     }
+
+    /** 首次打开那一次整段历史投影的完成时刻(构造时开始); 之后的切换由 `SwitchToAsync` 自己等完再返回。 */
+    internal Task ProjectionCompleted { get; private set; } = Task.CompletedTask;
 
     private WorkspaceViewModel CreateWorkspace(FleetWorkspace fleet)
     {
@@ -2223,6 +2229,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _openTurnStartSeq = null;
         _gaps.Clear();
         _reverted.Clear();
+        _deferredLive.Clear();
         _displayTurn = 0;
         _currentDisplayTurn = 0;
         // 上一个进程可能留下未闭合的 compaction/start: 重放它会把界面卡在"正在压缩",
@@ -2258,7 +2265,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _blocksEndSeq = projection.BlocksEndSeq;
             RestoreProjection(projection);
         }
-        await ApplyHistoryAsync(_chat.HistoryBatches(), show).ConfigureAwait(true);
+        await ApplyHistoryAsync(_chat.HistoryBatchesAsync(), show).ConfigureAwait(true);
         // 分帧期间用户可能已经切走: 这个会话的收尾不再有意义(切过去的那个已经在跑自己的一份)。
         if (_disposed || show != _showGeneration)
             return;
@@ -2436,9 +2443,27 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     /** 实时事件: 不是重放, 因此压缩状态要按真实生命周期切换。 */
-    private void OnChatReceived(IReadOnlyList<SessionEvent> batch)
+    internal void OnChatReceived(IReadOnlyList<SessionEvent> batch)
     {
         _lastEventAt = DateTimeOffset.UtcNow;
+        // 整段历史还在重放: 先把实时事件攒着。此刻渲染游标只走到历史中间, 应用这些序号更靠后的事件
+        // 会把游标一下推到末尾, 剩下的历史随后全被当成"已渲染"而跳过 —— 界面上就是整段整段的消息没了。
+        if (_replayInProgress)
+        {
+            _deferredLive.AddRange(batch);
+            return;
+        }
+        ApplyEvents(batch);
+        RefreshActivity();
+    }
+
+    /** 重放途中攒下的实时事件: 接着历史末尾按序号应用(与历史重复的那些由游标跳过)。 */
+    private void DrainDeferredLive()
+    {
+        if (_deferredLive.Count == 0)
+            return;
+        var batch = _deferredLive.ToArray();
+        _deferredLive.Clear();
         ApplyEvents(batch);
         RefreshActivity();
     }
@@ -2482,51 +2507,59 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     /**
-     * 整段历史**按批**进投影: 每批各走一遍与实时事件相同的规则(同顺序、同跳号判据),
-     * 交出去的那一批随后被会话放掉, 于是峰值只与一批相关而不是整段。
-     *
-     * 收尾(把每条消息刷到最终文本 + 通知视图)只在全部批跑完之后做一次 ——
-     * 与"一次性喂整段"逐字段等价, 差别只在内存占用。
-     */
-    /**
-     * 每投影满这么久就让一帧出去: 长会话不必等整段历史投影完才出现首屏。
+     * 每投影满这么久就让一帧出去: 长会话不必等整段历史投影完才出现首屏, 也不用等一整批。
      * 取的是人还看得出连续的量级: 再小就一直停在渲染上, 再大就变成卡顿。
      */
     private const int ProjectionSliceMs = 120;
 
     /**
-     * 整段历史的投影; 每满一个时间片就让一帧出去(含渲染), 于是首屏出现在第一批之后。
+     * 整段历史**按批**进投影: 每批各走一遍与实时事件相同的规则(同顺序、同跳号判据),
+     * 交出去的那一批随后被会话放掉, 于是峰值只与一批相关而不是整段。
      *
-     * 让帧出去之前先把消息刷到最终文本并通知一次 —— 视图只画"已经被通知过"的内容。
+     * 批是**异步流**给的: 下一帧的解压与解析在后台线程上推进, 界面线程在这里只做投影;
+     * 缓存命中且没有增量事件时一批都没有, 首屏/可输入仍要如实记下(界面此刻已经画好了)。
+     *
+     * 每满一个时间片就让一帧出去(含渲染), 于是首屏出现在第一批之后; 让帧出去之前先把消息刷到最终文本并通知一次 ——
+     * 视图只画"已经被通知过"的内容。时间片按**事件**切而不是按批切: 一批是日志自己的一帧(写盘预算大小),
+     * 但一帧也能装下几万条小事件, 按批让帧的话那些帧仍是一整段同步投影; 按事件切才把每次让出压到时间片本身。
      * 中途切走时不必再往下投影: 序号游标属于当前会话, 继续写会把两个会话的状态混在一起。
      */
-    private async Task ApplyHistoryAsync(IEnumerable<IReadOnlyList<SessionEvent>> batches, long show)
+    private async Task ApplyHistoryAsync(IAsyncEnumerable<IReadOnlyList<SessionEvent>> batches, long show)
     {
         _replayInProgress = true;
         try
         {
             var sliceStart = Environment.TickCount64;
             var firstFrame = true;
-            foreach (var batch in batches)
+            await foreach (var batch in batches.ConfigureAwait(true))
             {
                 if (_disposed || show != _showGeneration)
                     return;
-                if (!ApplyEventsCore(batch, replay: true))
-                    return;
-                if (firstFrame)
+                for (var applied = 0; applied < batch.Count;)
                 {
-                    // 首屏与"可输入"在第一批之后就算达成: 之后是后台补完, 不该算进用户等待。
-                    _openProbe?.MarkFirstPaint();
-                    _openProbe?.MarkInteractive();
-                    firstFrame = false;
+                    var end = ApplyEventsSlice(batch, applied, sliceStart);
+                    applied = end;
+                    if (firstFrame)
+                    {
+                        // 首屏与"可输入"在第一批之后就算达成: 之后是后台补完, 不该算进用户等待。
+                        _openProbe?.MarkFirstPaint();
+                        _openProbe?.MarkInteractive();
+                        firstFrame = false;
+                    }
+                    if (applied < batch.Count || Environment.TickCount64 - sliceStart < ProjectionSliceMs)
+                        continue;
+                    FinishReplay();
+                    await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
+                    if (_disposed || show != _showGeneration)
+                        return;
+                    sliceStart = Environment.TickCount64;
                 }
-                if (Environment.TickCount64 - sliceStart < ProjectionSliceMs)
-                    continue;
-                FinishReplay();
-                await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
-                if (_disposed || show != _showGeneration)
-                    return;
-                sliceStart = Environment.TickCount64;
+            }
+            if (firstFrame)
+            {
+                // 一批都没有(缓存命中且日志没长): 还原出来的投影就是首屏, 两个刻度记在这一刻。
+                _openProbe?.MarkFirstPaint();
+                _openProbe?.MarkInteractive();
             }
         }
         finally
@@ -2534,8 +2567,59 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _replayInProgress = false;
             // 提前返回也收尾: 否则每条消息的正文停在最后一帧之前, 界面看着就是"没写完"。
             if (show == _showGeneration)
+            {
                 FinishReplay();
+                // 重放途中到的实时事件现在才能接上: 序号游标刚走到历史的末尾。
+                DrainDeferredLive();
+            }
         }
+    }
+
+    /**
+     * 把一批里从 `from` 起的事件投影到时间片用完为止, 返回下一件要处理的下标。
+     *
+     * 每投影一条就问一次时间: `TickCount64` 是一次廉价系统调用, 摊到每条事件上微不足道。
+     */
+    private int ApplyEventsSlice(IReadOnlyList<SessionEvent> batch, int from, long sliceStart)
+    {
+        var index = from;
+        _replaying = true;
+        try
+        {
+            for (; index < batch.Count; index += 1)
+            {
+                if (!ApplyOne(batch[index], replay: true))
+                    return batch.Count;
+                if (Environment.TickCount64 - sliceStart >= ProjectionSliceMs)
+                {
+                    index += 1;
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            _replaying = false;
+        }
+        return index;
+    }
+
+    /** 投影一条事件; 返回 false 表示界面已经释放, 这一段不必再往下走。 */
+    private bool ApplyOne(SessionEvent sessionEvent, bool replay)
+    {
+        if (_disposed)
+            return false;
+        if (sessionEvent.Seq < _renderedSeq)
+            return true;
+        // 跳号不是致命的: 记下缺的那一段, 这一条照常投影 —— 同一批里的 turn/end、压缩结束、
+        // 后续正文都必须落地, 否则界面就停在"停止按钮按不动、底部不刷新"的半死状态。
+        if (_renderedAny && sessionEvent.Seq > _renderedSeq)
+            RecordGap(_renderedSeq, sessionEvent.Seq);
+        _renderedAny = true;
+        _renderedSeq = sessionEvent.Seq + 1;
+        _currentSeq = sessionEvent.Seq;
+        ApplyEvent(sessionEvent, replay);
+        return true;
     }
 
     /** replay=true 表示在重放既有历史(切会话/重新加载), 而不是收到了实时事件。 */
@@ -2567,16 +2651,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             foreach (var sessionEvent in batch)
             {
-                if (sessionEvent.Seq < _renderedSeq)
-                    continue;
-                // 跳号不是致命的: 记下缺的那一段, 这一条照常投影 —— 同一批里的 turn/end、压缩结束、
-                // 后续正文都必须落地, 否则界面就停在"停止按钮按不动、底部不刷新"的半死状态。
-                if (_renderedAny && sessionEvent.Seq > _renderedSeq)
-                    RecordGap(_renderedSeq, sessionEvent.Seq);
-                _renderedAny = true;
-                _renderedSeq = sessionEvent.Seq + 1;
-                _currentSeq = sessionEvent.Seq;
-                ApplyEvent(sessionEvent, replay);
+                if (!ApplyOne(sessionEvent, replay))
+                    return false;
             }
         }
         finally
@@ -3741,5 +3817,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     };
 
 }
+
+
 
 

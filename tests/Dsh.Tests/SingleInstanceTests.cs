@@ -6,7 +6,7 @@ namespace Dsh.Tests;
 [Collection(SerialProcessCollection.Name)]
 public sealed class SingleInstanceTests : IDisposable
 {
-    private readonly string _home = Path.Combine(Path.GetTempPath(), "dsh-single-instance", Guid.NewGuid().ToString("N"));
+    private readonly string _home = TempTree.CreateDirectory("dsh-single-instance");
 
     public SingleInstanceTests() => Directory.CreateDirectory(_home);
 

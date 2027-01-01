@@ -11,12 +11,7 @@ public class SessionPersistenceTests : IDisposable
     private const string TestCwd = "/tmp/dsh-persist-proj";
     private readonly List<string> _roots = [];
 
-    private string NewRoot()
-    {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-persist-{Guid.NewGuid():N}");
-        _roots.Add(dir);
-        return dir;
-    }
+    private string NewRoot() => TempTree.CreateTracked(_roots, "dsh-persist");
 
     public void Dispose()
     {
@@ -35,14 +30,7 @@ public class SessionPersistenceTests : IDisposable
     private static Session BuildSourceSession(string cwd)
     {
         var id = SessionId.Create(Guid.NewGuid().ToString("N"));
-        var session = Session.Create(id, header: new SessionHeader
-        {
-            Version = SessionHeader.SessionFormatVersion,
-            Id = id,
-            CreatedAt = 1700000000000,
-            Cwd = cwd,
-            IsSeeded = false,
-        });
+        var session = Session.Create(id, header: SessionLogFixture.HeaderFor(id, cwd));
         session.Append(new TurnStartPayload(1));
         session.Append(new StepStartPayload(1, 1));
         for (var index = 0; index < 5; index += 1)
@@ -719,15 +707,7 @@ public class SessionPersistenceTests : IDisposable
         var root = NewRoot();
         using var persistence = new JsonlSessionPersistence(root, compression: JsonlCompression.None);
         var id = SessionId.Create(Guid.NewGuid().ToString("N"));
-        var session = Session.Create(id, header: new SessionHeader
-        {
-            Version = SessionHeader.SessionFormatVersion,
-            Id = id,
-            CreatedAt = 1700000000000,
-            Cwd = TestCwd,
-            IsSeeded = false,
-            Title = "My session title",
-        });
+        var session = Session.Create(id, header: SessionLogFixture.HeaderFor(id, TestCwd) with { Title = "My session title" });
         var handle = persistence.Create(session.Header);
         handle.Flush();
         handle.Close();

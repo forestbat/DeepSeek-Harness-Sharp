@@ -129,22 +129,9 @@ public sealed class SessionFrameIndexAlignmentTests : IDisposable
         Assert.DoesNotContain(warnings, warning => warning.Contains("could not be read back", StringComparison.Ordinal));
     }
 
-    private string NewRoot()
-    {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-index-alignment-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(root);
-        _roots.Add(root);
-        return root;
-    }
+    private string NewRoot() => TempTree.CreateTracked(_roots, "dsh-index-alignment");
 
-    private static SessionHeader NewHeader(string root) => new()
-    {
-        Version = SessionHeader.SessionFormatVersion,
-        Id = SessionId.Create(Guid.NewGuid().ToString("N")),
-        CreatedAt = 1_700_000_000_000,
-        Cwd = Path.Combine(root, "workspace"),
-        IsSeeded = false,
-    };
+    private static SessionHeader NewHeader(string root) => SessionLogFixture.HeaderIn(root);
 
     private string WriteLog(string root, SessionHeader header, int eventCount)
     {
@@ -167,9 +154,6 @@ public sealed class SessionFrameIndexAlignmentTests : IDisposable
 
     public void Dispose()
     {
-        foreach (var root in _roots)
-        {
-            try { Directory.Delete(root, recursive: true); } catch (IOException) { }
-        }
+        TempTree.DeleteAll(_roots);
     }
 }

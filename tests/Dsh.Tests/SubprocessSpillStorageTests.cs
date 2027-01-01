@@ -21,7 +21,7 @@ public sealed class SubprocessSpillStorageTests
     {
         if (!ShellProbe.Pwsh)
             Assert.Skip("pwsh 不可用, 跳过依赖外部 shell 的用例");
-        var workspace = Path.Combine(Path.GetTempPath(), $"dsh-spill-storage-{Guid.NewGuid():N}");
+        var workspace = TempTree.CreateDirectory("dsh-spill-storage");
         var storageRoot = Path.Combine(workspace, "storage");
         try
         {

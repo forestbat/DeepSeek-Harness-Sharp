@@ -492,12 +492,7 @@ public sealed class FleetProxyProbeTests
 
         public static async Task<ObservedCommandSshServer> StartAsync(TestSshServer source, int exitCode, CancellationToken cancellationToken)
         {
-            int port;
-            using (var listener = new TcpListener(IPAddress.Loopback, 0))
-            {
-                listener.Start();
-                port = ((IPEndPoint)listener.LocalEndpoint).Port;
-            }
+            var port = TestPort.FreeLoopback();
             var commands = Path.Combine(source.Root, $"commands-{Guid.NewGuid():N}");
             var forced = $"printf '%s\\n' \"$SSH_ORIGINAL_COMMAND\" >> {RemoteShell.Quote(commands)}; exit {exitCode}";
             var start = new ProcessStartInfo("/usr/sbin/sshd",

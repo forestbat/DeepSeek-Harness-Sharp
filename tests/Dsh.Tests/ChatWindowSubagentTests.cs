@@ -25,10 +25,10 @@ public sealed class ChatWindowSubagentTests : IDisposable
         AddChild(fixture.Store, fixture.Parent.Id, "alpha", 1000);
         AddChild(fixture.Store, fixture.Parent.Id, "beta", 2000);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.A);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.A);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
         Assert.Contains("子代理 (Ctrl+X A)", frame);
         Assert.Contains("alpha", frame);
         Assert.Contains("beta", frame);
@@ -43,19 +43,19 @@ public sealed class ChatWindowSubagentTests : IDisposable
         using var chat = fixture.Chat;
         var child = AddChild(fixture.Store, fixture.Parent.Id, "alpha", 1000);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.A);
-        Assert.Contains("o ended", DrawFrame(chat));
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.A);
+        Assert.Contains("o ended", TuiFrame.Text(chat));
 
         fixture.Ctx.Events.Emit(fixture.Ctx, new SubagentStartNotification(
             new SubagentRunInfo("run-1", "spawn", child.Id, true)));
         chat.DrainUi();
-        Assert.Contains("* live", DrawFrame(chat));
+        Assert.Contains("* live", TuiFrame.Text(chat));
 
         fixture.Ctx.Events.Emit(fixture.Ctx, new SubagentEndNotification(
             new SubagentRunEndInfo("run-1", "spawn", child.Id, true, SubagentStopReason.Completed)));
         chat.DrainUi();
-        Assert.Contains("o ended", DrawFrame(chat));
+        Assert.Contains("o ended", TuiFrame.Text(chat));
     }
 
     [Fact]
@@ -66,9 +66,9 @@ public sealed class ChatWindowSubagentTests : IDisposable
         var alpha = AddChild(fixture.Store, fixture.Parent.Id, "alpha", 1000, withToolCall: true);
         AddChild(fixture.Store, fixture.Parent.Id, "beta", 2000);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.A);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.A);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.DrainUi();
 
         Assert.Equal(2, chat.PaneCount);
@@ -76,10 +76,10 @@ public sealed class ChatWindowSubagentTests : IDisposable
         Assert.Equal(alpha.Id, chat.FocusedSubagentSessionId);
         Assert.Equal(0, chat.InputPaneId);
 
-        Type(chat, "hello");
+        TuiKeys.Type(chat, "hello");
         Assert.Equal("hello", chat.PaneById(0).Input);
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
         Assert.Contains("子代理 alpha", frame);
         Assert.Contains("child-out", frame);
     }
@@ -92,19 +92,19 @@ public sealed class ChatWindowSubagentTests : IDisposable
         var alpha = AddChild(fixture.Store, fixture.Parent.Id, "alpha", 1000);
         var beta = AddChild(fixture.Store, fixture.Parent.Id, "beta", 2000);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.A);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.A);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.DrainUi();
         Assert.Equal(alpha.Id, chat.FocusedSubagentSessionId);
 
-        Press(chat, ConsoleKey.RightArrow);
+        TuiKeys.Press(chat, ConsoleKey.RightArrow);
         Assert.Equal(beta.Id, chat.FocusedSubagentSessionId);
 
-        Press(chat, ConsoleKey.LeftArrow);
+        TuiKeys.Press(chat, ConsoleKey.LeftArrow);
         Assert.Equal(alpha.Id, chat.FocusedSubagentSessionId);
 
-        Press(chat, ConsoleKey.UpArrow);
+        TuiKeys.Press(chat, ConsoleKey.UpArrow);
         Assert.False(chat.IsFocusedPaneSubagent);
         Assert.Equal(1, chat.PaneCount);
         Assert.Equal(0, chat.FocusedPaneId);
@@ -120,15 +120,15 @@ public sealed class ChatWindowSubagentTests : IDisposable
         AppendDelegation(fixture.Parent, "调研子代理");
         chat.DrainUi();
 
-        var collapsed = DrawFrame(chat);
+        var collapsed = TuiFrame.Text(chat);
         Assert.Contains("subagent: 调研子代理", collapsed);
         Assert.DoesNotContain("child-out", collapsed);
         Assert.DoesNotContain("echo child", collapsed);
 
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
 
-        var expanded = DrawFrame(chat);
+        var expanded = TuiFrame.Text(chat);
         Assert.Contains("echo child", expanded);
         Assert.Contains("child-out", expanded);
     }
@@ -143,7 +143,7 @@ public sealed class ChatWindowSubagentTests : IDisposable
         using var chat = new ChatWindow(fixture.Ctx, fixture.Parent, HarnessHome.Resolve(_homeDir));
         chat.DrainUi();
 
-        var frame = DrawFrame(chat);
+        var frame = TuiFrame.Text(chat);
         Assert.Contains("subagent: 调研子代理", frame);
         Assert.DoesNotContain("child-out", frame);
     }
@@ -159,14 +159,14 @@ public sealed class ChatWindowSubagentTests : IDisposable
             new SubagentRunInfo("run-beta", "spawn", beta.Id, true)));
         chat.DrainUi();
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.A);
-        var frame = DrawFrame(chat);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.A);
+        var frame = TuiFrame.Text(chat);
         Assert.Contains("o ended - alpha", frame);
         Assert.Contains("* live - beta", frame);
 
-        Press(chat, ConsoleKey.Escape);
-        Assert.DoesNotContain("子代理 (Ctrl+X A)", DrawFrame(chat));
+        TuiKeys.Press(chat, ConsoleKey.Escape);
+        Assert.DoesNotContain("子代理 (Ctrl+X A)", TuiFrame.Text(chat));
     }
 
     [Fact]
@@ -177,9 +177,9 @@ public sealed class ChatWindowSubagentTests : IDisposable
         var alpha = AddChild(fixture.Store, fixture.Parent.Id, "alpha", 1000);
         AddChild(fixture.Store, alpha.Id, "gamma", 1500, depth: 2);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.A);
-        var frame = DrawFrame(chat);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.A);
+        var frame = TuiFrame.Text(chat);
         Assert.Contains("> o ended - alpha [one-shot] +", frame);
         Assert.Contains("    o ended - gamma [one-shot]", frame);
         Assert.DoesNotContain("gamma [one-shot] +", frame);
@@ -193,19 +193,19 @@ public sealed class ChatWindowSubagentTests : IDisposable
         var alpha = AddChild(fixture.Store, fixture.Parent.Id, "alpha", 1000);
         var gamma = AddChild(fixture.Store, alpha.Id, "gamma", 1500, depth: 2);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.A);
-        Press(chat, ConsoleKey.DownArrow);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.A);
+        TuiKeys.Press(chat, ConsoleKey.DownArrow);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.DrainUi();
         Assert.Equal(gamma.Id, chat.FocusedSubagentSessionId);
         Assert.Equal(2, chat.PaneCount);
 
-        Press(chat, ConsoleKey.UpArrow);
+        TuiKeys.Press(chat, ConsoleKey.UpArrow);
         Assert.True(chat.IsFocusedPaneSubagent);
         Assert.Equal(alpha.Id, chat.FocusedSubagentSessionId);
         Assert.Equal(2, chat.PaneCount);
-        Assert.Contains("子代理 alpha", DrawFrame(chat));
+        Assert.Contains("子代理 alpha", TuiFrame.Text(chat));
     }
 
     [Fact]
@@ -216,15 +216,15 @@ public sealed class ChatWindowSubagentTests : IDisposable
         AddChild(fixture.Store, fixture.Parent.Id, "alpha", 1000);
         var beta = AddChild(fixture.Store, fixture.Parent.Id, "beta", 2000);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.A);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.A);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.DrainUi();
-        Assert.Contains("兄弟 1/2", DrawFrame(chat));
+        Assert.Contains("兄弟 1/2", TuiFrame.Text(chat));
 
-        Press(chat, ConsoleKey.RightArrow);
+        TuiKeys.Press(chat, ConsoleKey.RightArrow);
         Assert.Equal(beta.Id, chat.FocusedSubagentSessionId);
-        Assert.Contains("兄弟 2/2", DrawFrame(chat));
+        Assert.Contains("兄弟 2/2", TuiFrame.Text(chat));
     }
 
     [Fact]
@@ -237,15 +237,15 @@ public sealed class ChatWindowSubagentTests : IDisposable
             new SubagentRunInfo("run-alpha", "spawn", alpha.Id, true)));
         chat.DrainUi();
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.A);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.A);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.DrainUi();
-        Assert.Contains("* live", DrawFrame(chat));
+        Assert.Contains("* live", TuiFrame.Text(chat));
 
         alpha.Append(new ToolCallPayload(1, 1, ToolCallId.Create("call-live"), "bash", """{"command":"echo live"}"""));
         chat.DrainUi();
-        Assert.Contains("echo live", DrawFrame(chat));
+        Assert.Contains("echo live", TuiFrame.Text(chat));
     }
 
     /**
@@ -261,29 +261,29 @@ public sealed class ChatWindowSubagentTests : IDisposable
         using var chat = fixture.Chat;
         AddChild(fixture.Store, fixture.Parent.Id, "alpha", 1000, withToolCall: true);
 
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.A);
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.A);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.DrainUi();
 
         // 展开态: 结果正文可见。
-        Assert.Contains("child-out", DrawFrame(chat));
+        Assert.Contains("child-out", TuiFrame.Text(chat));
 
-        Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
         chat.DrainUi();
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.DrainUi();
-        var collapsed = DrawFrame(chat);
+        var collapsed = TuiFrame.Text(chat);
         Assert.DoesNotContain("child-out", collapsed);
         // 收起之后头行给出折叠名(工具名), 用户知道这里有条被收起来的内容。
         Assert.Contains("▸ tool bash", collapsed);
 
         // 再选一次并展开, 内容回来。
-        Press(chat, ConsoleKey.Tab);
+        TuiKeys.Press(chat, ConsoleKey.Tab);
         chat.DrainUi();
-        Press(chat, ConsoleKey.Enter);
+        TuiKeys.Press(chat, ConsoleKey.Enter);
         chat.DrainUi();
-        Assert.Contains("child-out", DrawFrame(chat));
+        Assert.Contains("child-out", TuiFrame.Text(chat));
     }
 
     /**
@@ -295,15 +295,15 @@ public sealed class ChatWindowSubagentTests : IDisposable
     {
         var fixture = await CreateFixtureAsync();
         using var chat = fixture.Chat;
-        PressCtrl(chat, ConsoleKey.X);
-        Press(chat, ConsoleKey.A);
-        Assert.DoesNotContain("alpha", DrawFrame(chat));
+        TuiKeys.PressCtrl(chat, ConsoleKey.X);
+        TuiKeys.Press(chat, ConsoleKey.A);
+        Assert.DoesNotContain("alpha", TuiFrame.Text(chat));
 
         // 列表已经打开着: 树变了之后应当自己多出这一条(不等任何按键)。
         var child = AddChild(fixture.Store, fixture.Parent.Id, "alpha", 1000);
         fixture.Ctx.Events.Emit(new SubagentTreeChangedNotification(fixture.Parent.Id, child.Id, Live: true));
         chat.DrainUi();
-        Assert.Contains("alpha", DrawFrame(chat));
+        Assert.Contains("alpha", TuiFrame.Text(chat));
     }
 
     private async Task<Fixture> CreateFixtureAsync(bool createChat = true)
@@ -375,34 +375,9 @@ public sealed class ChatWindowSubagentTests : IDisposable
             [callSeq]);
     }
 
-    private static void Type(ChatWindow chat, string text)
-    {
-        foreach (var character in text)
-            chat.HandleKey(new ConsoleKeyInfo(character, ConsoleKey.NoName, false, false, false));
-    }
 
-    private static void Press(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, false));
 
-    private static void PressCtrl(ChatWindow chat, ConsoleKey key)
-        => chat.HandleKey(new ConsoleKeyInfo('\0', key, false, false, true));
 
-    private static string DrawFrame(ChatWindow chat)
-    {
-        var layout = LayoutEngine.Calculate(120, 40);
-        var grid = new CellGrid(120, 40);
-        chat.Draw(grid, layout);
-        var lines = new List<string>();
-        for (var y = 0; y < grid.Height; y++)
-        {
-            var chars = new char[grid.Width];
-            for (var x = 0; x < grid.Width; x++)
-                chars[x] = grid[x, y].Character;
-            lines.Add(new string(chars).Replace("\0", ""));
-        }
-
-        return string.Join('\n', lines);
-    }
 
     public void Dispose() => TempTree.Delete(_homeDir);
 

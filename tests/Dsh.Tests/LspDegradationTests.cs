@@ -20,7 +20,7 @@ public sealed class LspDegradationTests
     public async Task SymbolGraph_WithoutDocumentSymbol_FallsBackToParserCst()
     {
         var document = LspDocument.Create("file:///a.cs", "csharp", "class C { }");
-        var builder = new SyntaxSnapshotBuilder(new StubChannel(), Capabilities("""{"capabilities":{}}"""));
+        var builder = new SyntaxSnapshotBuilder(new TestLspRequestChannel(), Capabilities("""{"capabilities":{}}"""));
         var snapshot = await builder.BuildShallowAsync(document, [], TestContext.Current.CancellationToken);
 
         Assert.Empty(snapshot.Roots);
@@ -32,7 +32,7 @@ public sealed class LspDegradationTests
     public async Task SymbolGraph_OnlyResolvesTheNodesItWasGiven()
     {
         var document = LspDocument.Create("file:///a.cs", "csharp", "class C { void M() { } void N() { } }");
-        var channel = new StubChannel();
+        var channel = new TestLspRequestChannel();
         var builder = new SymbolGraphBuilder(channel, Capabilities("""{"capabilities":{"definitionProvider":true}}"""));
         var node = Node("C", document, 0);
         var graph = await builder.BuildAsync(
@@ -50,8 +50,8 @@ public sealed class LspDegradationTests
     public async Task References_RespectIncludeDeclaration()
     {
         var document = LspDocument.Create("file:///a.cs", "csharp", "class C { }");
-        var withDeclaration = new StubChannel();
-        var withoutDeclaration = new StubChannel();
+        var withDeclaration = new TestLspRequestChannel();
+        var withoutDeclaration = new TestLspRequestChannel();
 
         await ResolveAsync(withDeclaration, document, includeDeclaration: true);
         await ResolveAsync(withoutDeclaration, document, includeDeclaration: false);
@@ -74,7 +74,7 @@ public sealed class LspDegradationTests
     public async Task Outline_StaysUnderTheTwoSecondBudgetOnAHotWorkspace()
     {
         var document = LspDocument.Create("file:///a.cs", "csharp", string.Join('\n', Enumerable.Repeat("class C { }", 200)));
-        var builder = new SyntaxSnapshotBuilder(new StubChannel(), Capabilities("""{"capabilities":{}}"""));
+        var builder = new SyntaxSnapshotBuilder(new TestLspRequestChannel(), Capabilities("""{"capabilities":{}}"""));
 
         var watch = Stopwatch.StartNew();
         _ = await builder.BuildShallowAsync(document, [], TestContext.Current.CancellationToken);
@@ -83,7 +83,7 @@ public sealed class LspDegradationTests
         Assert.True(watch.ElapsedMilliseconds < 2_000, $"outline took {watch.ElapsedMilliseconds} ms");
     }
 
-    private static async Task ResolveAsync(StubChannel channel, LspDocument document, bool includeDeclaration)
+    private static async Task ResolveAsync(TestLspRequestChannel channel, LspDocument document, bool includeDeclaration)
     {
         var builder = new SymbolGraphBuilder(channel, Capabilities("""{"capabilities":{"referencesProvider":true}}"""));
         var node = Node("C", document, 0);
@@ -108,29 +108,5 @@ public sealed class LspDegradationTests
     {
         using var document = JsonDocument.Parse(json);
         return LspCapabilityParser.Parse(document.RootElement);
-    }
-
-    /** 只记录调用; 没有配置响应, 所有请求都返回 null, 正好对应「服务器不支持」的路径。 */
-    private sealed class StubChannel : ILspRequestChannel
-    {
-        public List<string> Calls { get; } = [];
-
-        public JsonElement? LastContext { get; private set; }
-
-        public Task<JsonElement?> RequestAsync(
-            string method,
-            JsonObject? parameters,
-            CancellationToken cancellationToken = default)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            Calls.Add(method);
-            if (parameters?["context"] is JsonObject context)
-            {
-                using var document = JsonDocument.Parse(context.ToJsonString());
-                LastContext = document.RootElement.Clone();
-            }
-
-            return Task.FromResult<JsonElement?>(null);
-        }
     }
 }

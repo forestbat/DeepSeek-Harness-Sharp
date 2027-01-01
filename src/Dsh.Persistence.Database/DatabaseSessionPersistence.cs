@@ -37,6 +37,10 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     private readonly HashSet<DatabaseSessionHandle> _handles = [];
     /** 每个会话"帧序号 → 日志字节区间"的索引: 帧只追加, 建一次后随提交增量延长。 */
     private readonly ConcurrentDictionary<SessionId, FrameOffsetIndex> _byteIndexes = new();
+    /** 索引构建的串行闸(按会话): 并发取块只建一次。 */
+    private readonly ConcurrentDictionary<SessionId, Lock> _byteIndexGates = new();
+    /** 正在按字节取这段日志的读者数: 后台换帧会改字节偏移, 有人在读时它不动手(见 `Compact`)。 */
+    private readonly ConcurrentDictionary<SessionId, int> _chunkReads = new();
     private EventStore? _store;
     private int _pendingCounter;
     private bool _disposed;
@@ -115,9 +119,14 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
 
     internal void Commit(CommitBatch batch)
     {
-        Store.Commit(batch);
-        if (batch.Frames.Count > 0 && _byteIndexes.TryGetValue(batch.SessionId, out var index))
-            index.Append(batch.StartByte, batch.Frames);
+        // 与后台换帧(碎帧合并)排在同一把会话闸上: 换帧只改帧边界、不动 durability_seq 与条数,
+        // 而提交是"帧字节加增量 + 条数前进", 两者一个事务一个事务地排队就不会互相切坏。
+        lock (_reframeGates.GetOrAdd(batch.SessionId, static _ => new Lock()))
+        {
+            Store.Commit(batch);
+            if (batch.Frames.Count > 0 && _byteIndexes.TryGetValue(batch.SessionId, out var index))
+                index.Append(batch.StartByte, batch.Frames);
+        }
         // 首次落库之后会话就不再是"内存待写"了: 不摘掉这一项, 之后再 Open(Write) 会一直判成"已被占用"。
         if (batch.Init is not null)
         {
@@ -154,17 +163,22 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     {
         if (access == SessionAccess.Write)
         {
-            lock (_gate)
+            // 后台收拾(碎帧合并)正在换帧时最多等它换完这一块(一个写盘预算的明文);
+            // 拿到写句柄之后它不再动这份日志 —— 打开会话因此不为整份重写买单。
+            lock (_reframeGates.GetOrAdd(id, static _ => new Lock()))
             {
-                if (_writers.ContainsKey(id))
-                    throw new SessionAlreadyOwnedException(id);
-                if (_pending.TryGetValue(id, out var pending))
-                    throw new SessionAlreadyOwnedException(id);
-                var row = ReadRow(id) ?? throw new SessionPersistenceNotFoundException(id);
-                var handle = Adopt(new DatabaseSessionHandle(this, id, row.Header, SessionAccess.Write,
-                    row.Generation, row.DurabilitySeq, materialized: true, inheritedEventCount: row.InheritedEventCount));
-                _writers[id] = handle;
-                return handle;
+                lock (_gate)
+                {
+                    if (_writers.ContainsKey(id))
+                        throw new SessionAlreadyOwnedException(id);
+                    if (_pending.TryGetValue(id, out var pending))
+                        throw new SessionAlreadyOwnedException(id);
+                    var row = ReadRow(id) ?? throw new SessionPersistenceNotFoundException(id);
+                    var handle = Adopt(new DatabaseSessionHandle(this, id, row.Header, SessionAccess.Write,
+                        row.Generation, row.DurabilitySeq, materialized: true, inheritedEventCount: row.InheritedEventCount));
+                    _writers[id] = handle;
+                    return handle;
+                }
             }
         }
         lock (_gate)
@@ -265,23 +279,8 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         if (length is null)
         {
             var payloadSource = new FramePayloadSource(this, id);
-            using var lease = Store.RentReader();
-            lease.Connection.Query(
-                "SELECT first_seq, event_count, bytes FROM frame WHERE session_id = ?1 AND first_seq >= " +
-                "(SELECT COALESCE(MAX(first_seq), 0) FROM frame WHERE session_id = ?1 AND first_seq <= ?3) " +
-                "AND first_seq < ?2 ORDER BY first_seq",
-                statement =>
-                {
-                    statement.BindText(1, id.Value);
-                    statement.BindInt(2, end);
-                    statement.BindInt(3, start);
-                },
-                statement =>
-                {
-                    var decoded = SessionLogFrameCodec.DecodeFrame(
-                        statement.BytesSpan(2), statement.Int(0), checked((int)statement.Int(1)), payloadSource);
-                    SessionRowCodec.AppendInRange(decoded, start, end, events);
-                });
+            var read = ParallelByPartition(id, start, end, (lo, hi, first) => ReadFrameRange(id, lo, hi, first, payloadSource));
+            SessionRowCodec.AppendInRange(read, start, end, events);
             return events;
         }
         var rows = new List<(long FirstSeq, int EventCount, byte[] Bytes)>();
@@ -328,7 +327,72 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     }
 
     /**
-     * 只扫正文事件(全文索引专用): 帧照常解压, 但只解正文记录 —— 打包的 chunk 行只看前缀就跳过,
+     * 按序号把 [start, end) 的帧分给若干条线程并行处理, 结果按片序合并回一份。
+     *
+     * 分片只按 `first_seq` 切, 每一帧恰好落在其中一片里(帧边界只落在行边界上):
+     * 于是按片序拼回去就是日志的原始顺序, 既不重也不漏。
+     * 首片起点按"覆盖 start 的那一帧"对齐(与按事件取页同一个查找), 其余片是精确的半开区间。
+     * 每片自己借读连接与扫描器, 片之间不共享任何可变状态。
+     */
+    private List<T> ParallelByPartition<T>(SessionId id, long start, long end, Func<long, long, bool, List<T>> scanPart)
+    {
+        var workers = Math.Max(1, Environment.ProcessorCount);
+        if (end - start < workers)
+            return scanPart(start, end, true);
+        var parts = new List<T>[workers];
+        var tasks = new Task[workers];
+        for (var worker = 0; worker < workers; worker += 1)
+        {
+            var index = worker;
+            var lo = worker == 0 ? start : start + (end - start) * worker / workers;
+            var hi = worker == workers - 1 ? end : start + (end - start) * (worker + 1) / workers;
+            tasks[index] = Task.Run(() => parts[index] = scanPart(lo, hi, index == 0));
+        }
+        Task.WaitAll(tasks);
+        var merged = new List<T>(parts.Sum(part => part.Count));
+        foreach (var part in parts)
+            merged.AddRange(part);
+        return merged;
+    }
+
+    /** 一片帧的查询: 首片要多带上"覆盖 lo 的那一帧"(它可能在 lo 之前)。绑定参数固定为 1=会话、2=hi、3=lo。 */
+    private static string FrameBytesSql(bool first) => first
+        ? "SELECT bytes FROM frame WHERE session_id = ?1 AND first_seq >= " +
+          "(SELECT COALESCE(MAX(first_seq), 0) FROM frame WHERE session_id = ?1 AND first_seq <= ?3) " +
+          "AND first_seq < ?2 ORDER BY first_seq"
+        : "SELECT bytes FROM frame WHERE session_id = ?1 AND first_seq >= ?3 AND first_seq < ?2 ORDER BY first_seq";
+
+    /**
+     * 读一片帧并解成事件: `first` 的那一片起点按"覆盖 lo 的那一帧"对齐, 其余片按 first_seq 区间精确切分。
+     */
+    private List<SessionEvent> ReadFrameRange(SessionId id, long lo, long hi, bool first,
+        ISessionEventSource payloadSource)
+    {
+        var events = new List<SessionEvent>();
+        if (hi <= lo)
+            return events;
+        var sql = first
+            ? "SELECT first_seq, event_count, bytes FROM frame WHERE session_id = ?1 AND first_seq >= " +
+              "(SELECT COALESCE(MAX(first_seq), 0) FROM frame WHERE session_id = ?1 AND first_seq <= ?3) " +
+              "AND first_seq < ?2 ORDER BY first_seq"
+            : "SELECT first_seq, event_count, bytes FROM frame WHERE session_id = ?1 AND first_seq >= ?3 " +
+              "AND first_seq < ?2 ORDER BY first_seq";
+        using var lease = Store.RentReader();
+        lease.Connection.Query(
+            sql,
+            statement =>
+            {
+                statement.BindText(1, id.Value);
+                statement.BindInt(2, hi);
+                statement.BindInt(3, lo);
+            },
+            statement => events.AddRange(SessionLogFrameCodec.DecodeFrame(
+                statement.BytesSpan(2), statement.Int(0), checked((int)statement.Int(1)), payloadSource)));
+        return events;
+    }
+
+    /**
+     * 只扫正文事件(全文索引专用): 帧照常解压, 但只解正文记录 —— 其余类型的记录只看前缀就跳过,
      * 正文当场解成待索引的行(不留下事件对象与明文切片)。解压缓冲由扫描器复用, 扫几 GB 也不出多少垃圾。
      */
     public SessionTextScan? ScanTextEvents(SessionId id, long fromSeq, long? toSeqExclusive = null,
@@ -347,24 +411,84 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         var total = row.DurabilitySeq;
         var from = Math.Clamp(fromSeq, 0, total);
         var to = Math.Clamp(toSeqExclusive ?? total, from, total);
-        var entries = new List<SessionTextEntry>();
-        if (to > from)
-        {
-            var scanner = new SessionTextScanner();
-            using var lease = Store.RentReader();
-            lease.Connection.Query(
-                "SELECT bytes FROM frame WHERE session_id = ?1 AND first_seq >= " +
-                "(SELECT COALESCE(MAX(first_seq), 0) FROM frame WHERE session_id = ?1 AND first_seq <= ?3) " +
-                "AND first_seq < ?2 ORDER BY first_seq",
-                statement =>
-                {
-                    statement.BindText(1, id.Value);
-                    statement.BindInt(2, to);
-                    statement.BindInt(3, from);
-                },
-                statement => scanner.Scan(statement.BytesSpan(0), from, to, entries, cancellationToken));
-        }
+        var entries = to > from
+            ? ParallelByPartition(id, from, to, (lo, hi, first) => ScanTextRange(id, from, to, lo, hi, first, cancellationToken))
+            : [];
         return new SessionTextScan(entries, total);
+    }
+
+    /** 一片帧的正文扫描: 一帧一帧喂给复用缓冲的扫描器, 命中的正文当场解成待索引的行。 */
+    private List<SessionTextEntry> ScanTextRange(SessionId id, long fromSeq, long toSeqExclusive, long lo, long hi,
+        bool first, CancellationToken cancellationToken)
+    {
+        var entries = new List<SessionTextEntry>();
+        if (hi <= lo)
+            return entries;
+        var scanner = new SessionRecordScanner(SessionEventTypes.SearchableTextTypes);
+        using var lease = Store.RentReader();
+        lease.Connection.Query(
+            FrameBytesSql(first),
+            statement =>
+            {
+                statement.BindText(1, id.Value);
+                statement.BindInt(2, hi);
+                statement.BindInt(3, lo);
+            },
+            statement => scanner.Scan(statement.BytesSpan(0), fromSeq, toSeqExclusive, sessionEvent =>
+            {
+                // 负载就在这块明文里按需解出来, 转成正文行之后事件对象与切片都可以扔掉(缓冲马上会被下一帧复用)。
+                var text = SessionEventText.Of(sessionEvent.Data);
+                if (text.Length > 0)
+                    entries.Add(new SessionTextEntry(sessionEvent.Seq, sessionEvent.Type, text));
+            }, cancellationToken));
+        return entries;
+    }
+
+    /**
+     * 只扫用户消息与回退记录(时间轴专用): 帧照常解压, 但只有这两类记录会解成事件 —— 其余类型的记录只看前缀就跳过。
+     *
+     * 事件自带一份记录字节(解压缓冲每帧复用), 于是宿主拿到的时间线素材可以直接留到扫描之后慢慢筛。
+     */
+    public SessionTimelineScan? ScanTimelineEvents(SessionId id, long toSeqExclusive,
+        CancellationToken cancellationToken = default)
+    {
+        var row = ReadRow(id);
+        if (row is null)
+        {
+            lock (_gate)
+            {
+                if (_pending.ContainsKey(id))
+                    return new SessionTimelineScan([], 0);
+            }
+            throw new SessionPersistenceNotFoundException(id);
+        }
+        var total = row.DurabilitySeq;
+        var to = Math.Clamp(toSeqExclusive, 0, total);
+        var events = to > 0
+            ? ParallelByPartition(id, 0, to, (lo, hi, first) => ScanTimelineRange(id, to, lo, hi, first, cancellationToken))
+            : [];
+        return new SessionTimelineScan(events, total);
+    }
+
+    /** 一片帧的时间线扫描: 只留下用户消息与回退, 每条各自复制一份记录字节。 */
+    private List<SessionEvent> ScanTimelineRange(SessionId id, long toSeqExclusive, long lo, long hi, bool first,
+        CancellationToken cancellationToken)
+    {
+        var events = new List<SessionEvent>();
+        if (hi <= lo)
+            return events;
+        var scanner = new SessionRecordScanner(SessionEventTypes.UserMessage, SessionEventTypes.SessionRevert);
+        using var lease = Store.RentReader();
+        lease.Connection.Query(
+            FrameBytesSql(first),
+            statement =>
+            {
+                statement.BindText(1, id.Value);
+                statement.BindInt(2, hi);
+                statement.BindInt(3, lo);
+            },
+            statement => scanner.ScanOwned(statement.BytesSpan(0), 0, toSeqExclusive, events, cancellationToken));
+        return events;
     }
 
     public void Rename(SessionId id, string title)
@@ -400,13 +524,14 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         }
         var header = transform(row.Header);
         var headerFrame = SessionRowCodec.EncodeHeaderFrame(header, row.InheritedEventCount);
-        Store.Admin(connection => connection.Execute(
-            "UPDATE log SET header_frame = ?1 WHERE session_id = ?2",
-            statement =>
-            {
-                statement.BindBlob(1, headerFrame);
-                statement.BindText(2, id.Value);
-            }));
+        lock (_reframeGates.GetOrAdd(id, static _ => new Lock()))
+            Store.Admin(connection => connection.Execute(
+                "UPDATE log SET header_frame = ?1 WHERE session_id = ?2",
+                statement =>
+                {
+                    statement.BindBlob(1, headerFrame);
+                    statement.BindText(2, id.Value);
+                }));
         lock (_gate)
         {
             if (_pending.TryGetValue(id, out var pending))
@@ -501,6 +626,22 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
 
     /** 按字节区间取一段日志(起点吸附到帧边界); 与切片同一条帧表、同一份字节。 */
     public SessionLogChunk? TryReadLogChunk(SessionId id, long fromByte, int maxBytes)
+    {
+        // 有人正在按字节读这段日志: 后台换帧(改字节偏移)看见它就收手(见 `Compact`)。
+        _chunkReads.AddOrUpdate(id, 1, static (_, count) => count + 1);
+        try
+        {
+            return TryReadLogChunkCore(id, fromByte, maxBytes);
+        }
+        finally
+        {
+            _chunkReads.AddOrUpdate(id, 0, static (_, count) => count - 1);
+        }
+    }
+
+    private int ActiveChunkReads(SessionId id) => _chunkReads.TryGetValue(id, out var count) ? count : 0;
+
+    private SessionLogChunk? TryReadLogChunkCore(SessionId id, long fromByte, int maxBytes)
     {
         var row = ReadRow(id);
         if (row is null || row.FrameBytes <= 0 || row.DurabilitySeq <= 0 || fromByte < 0 || fromByte >= row.FrameBytes)
@@ -610,31 +751,25 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     {
         if (_byteIndexes.TryGetValue(id, out var cached) && cached.TotalBytes == frameBytes)
             return cached;
-        var built = BuildByteIndex(id, frameBytes);
-        _byteIndexes[id] = built;
-        return built;
-    }
-
-    private FrameOffsetIndex BuildByteIndex(SessionId id, long frameBytes)
-    {
-        string? packed = null;
-        using (var lease = Store.RentReader())
+        // 同一个会话的几路并发取块(按核数切段)会同时发现索引缺失: 只让一路去建, 其余等它建完直接用。
+        // 建一次要扫该会话的全部帧行: 每路各建一遍就是帧数的几倍等待。
+        lock (_byteIndexGates.GetOrAdd(id, static _ => new Lock()))
         {
-            // 单行 group_concat 避开逐行 C ABI 回调: 十万帧的会话逐行扫要两秒, 单行返回只要几百毫秒。
-            lease.Connection.Query(
-                "SELECT group_concat(first_seq || ',' || event_count || ',' || size, ';') " +
-                "FROM (SELECT first_seq, event_count, length(bytes) AS size FROM frame " +
-                "WHERE session_id = ?1 ORDER BY first_seq)",
-                statement => statement.BindText(1, id.Value),
-                statement => packed = statement.Text(0));
+            if (_byteIndexes.TryGetValue(id, out cached) && cached.TotalBytes == frameBytes)
+                return cached;
+            var built = BuildByteIndex(id);
+            _byteIndexes[id] = built;
+            return built;
         }
-        var index = FrameOffsetIndex.Parse(packed);
-        if (index.TotalBytes == frameBytes)
-            return index;
-        return BuildByteIndexByRows(id);
     }
 
-    private FrameOffsetIndex BuildByteIndexByRows(SessionId id)
+    /**
+     * 帧字节偏移索引: 按主键顺序扫一遍该会话的帧行, 记下每条的首序号、条数与字节数。
+     *
+     * 逐行回调而不是 `group_concat` 拼成一行: 拼串要由引擎把每行结果接进一个不断变长的字符串,
+     * 帧多时比一次 C ABI 回调贵得多。
+     */
+    private FrameOffsetIndex BuildByteIndex(SessionId id)
     {
         var index = new FrameOffsetIndex();
         using var lease = Store.RentReader();
@@ -733,30 +868,6 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                 return (_frames[first].FirstSeq, _frames[last].FirstSeq, _frames[first].Start,
                     _frames[last].End, events);
             }
-        }
-
-        public static FrameOffsetIndex Parse(string? packed)
-        {
-            var index = new FrameOffsetIndex();
-            if (string.IsNullOrEmpty(packed))
-                return index;
-            var span = packed.AsSpan();
-            while (span.Length > 0)
-            {
-                var separator = span.IndexOf(';');
-                var item = separator < 0 ? span : span[..separator];
-                span = separator < 0 ? [] : span[(separator + 1)..];
-                if (item.IsEmpty)
-                    continue;
-                var firstComma = item.IndexOf(',');
-                var rest = item[(firstComma + 1)..];
-                var secondComma = rest.IndexOf(',');
-                var firstSeq = long.Parse(item[..firstComma], CultureInfo.InvariantCulture);
-                var eventCount = int.Parse(rest[..secondComma], CultureInfo.InvariantCulture);
-                var size = long.Parse(rest[(secondComma + 1)..], CultureInfo.InvariantCulture);
-                index.Add(firstSeq, eventCount, size);
-            }
-            return index;
         }
     }
 

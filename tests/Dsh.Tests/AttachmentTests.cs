@@ -16,7 +16,7 @@ public sealed class AttachmentTests : IDisposable
     private const string TextOnlyModel = "text-model";
 
     private readonly Context _ctx = new();
-    private readonly string _home = Path.Combine(Path.GetTempPath(), $"dsh-attachments-{Guid.NewGuid():N}");
+    private readonly string _home = TempTree.CreateDirectory("dsh-attachments");
     private readonly FileAttachmentStore _store;
 
     public AttachmentTests()
@@ -149,7 +149,7 @@ public sealed class AttachmentTests : IDisposable
     {
         var bytes = PngBytes();
         var reference = _store.Put(bytes, "image/png", 1, 1);
-        var handler = new DeepSeekCapture();
+        var handler = new SseHttpHandler(DeepSeekSse);
 
         await foreach (var _ in DeepSeekAdapterFor(handler).Stream(ToolResultImageOptions(VisionModel, reference, bytes), CancellationToken.None))
         {
@@ -163,7 +163,7 @@ public sealed class AttachmentTests : IDisposable
     {
         var bytes = PngBytes();
         var reference = _store.Put(bytes, "image/png", 1, 1);
-        var handler = new DeepSeekCapture();
+        var handler = new SseHttpHandler(DeepSeekSse);
 
         var error = await Assert.ThrowsAsync<LlmException>(async () =>
         {
@@ -181,7 +181,7 @@ public sealed class AttachmentTests : IDisposable
     {
         var bytes = PngBytes();
         var reference = _store.Put(bytes, "image/png", 1, 1, "shot.png");
-        var handler = new DeepSeekCapture();
+        var handler = new SseHttpHandler(DeepSeekSse);
         var llm = new LlmRuntime(_ctx);
         using var registration = llm.RegisterAdapter(["deepseek-official"], DeepSeekAdapterFor(handler));
         var options = new GenerateOptions
@@ -210,7 +210,7 @@ public sealed class AttachmentTests : IDisposable
     [Fact]
     public void ResolvedModalities_ComeFromTheCatalogSnapshot_WhenTheModelDoesNotDeclareThem()
     {
-        var adapter = DeepSeekAdapterFor(new DeepSeekCapture());
+        var adapter = DeepSeekAdapterFor(new SseHttpHandler(DeepSeekSse));
 
         Assert.Contains("image", adapter.ResolveModel("deepseek-v4-flash").InputModalities!);
 
@@ -224,7 +224,7 @@ public sealed class AttachmentTests : IDisposable
     {
         var bytes = PngBytes();
         var reference = _store.Put(bytes, "image/png", 1, 1, "shot.png");
-        var handler = new DeepSeekCapture();
+        var handler = new SseHttpHandler(DeepSeekSse);
         var llm = new LlmRuntime(_ctx);
         using var registration = llm.RegisterAdapter(["deepseek-official"], DeepSeekAdapterFor(handler));
         var options = new GenerateOptions
@@ -291,37 +291,24 @@ public sealed class AttachmentTests : IDisposable
         });
     }
 
-    private sealed class DeepSeekCapture : HttpMessageHandler
-    {
-        private const string Sse = """
-            event: message_start
-            data: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}
+    /** DeepSeek 的一次正常回复: 用例只看发出去的请求体里图片是怎么表达的。 */
+    private const string DeepSeekSse = """
+        event: message_start
+        data: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}
 
-            event: content_block_start
-            data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}
+        event: content_block_start
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}
 
-            event: content_block_stop
-            data: {"type":"content_block_stop","index":0}
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":0}
 
-            event: message_delta
-            data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
+        event: message_delta
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
 
-            event: message_stop
-            data: {"type":"message_stop"}
+        event: message_stop
+        data: {"type":"message_stop"}
 
-            """;
-
-        public string? Body { get; private set; }
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            Body = await request.Content!.ReadAsStringAsync(cancellationToken);
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent($"{Sse}\n", Encoding.UTF8, "text/event-stream"),
-            };
-        }
-    }
+        """;
 
     [Fact]
     public void AttachmentResolution_ThrowsWhenBytesMissing()

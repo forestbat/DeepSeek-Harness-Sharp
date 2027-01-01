@@ -10,6 +10,14 @@ namespace Dsh.Persistence;
  */
 public static class SessionLogFrameCodec
 {
+    /**
+     * 写入方切一帧的明文预算(与 `SessionFrameWriter` 同一个数)。
+     *
+     * 客户端按它攒批: 现代日志一帧就是这么大, 一批因此正好一帧; 老日志(一条事件一帧)则攒上千帧一堆,
+     * "一批"因此总是这个量级的明文, 不会因为帧细碎就变成一堆碎批。
+     */
+    public const int FramePlaintextBudget = SessionFrameWriter.DefaultMaxPlaintextBytes;
+
     /** 一条事件的**只读信封**: 序号/时刻/类型立刻可得, 负载要按位置去解那一条记录。 */
     public readonly record struct Envelope(long Seq, long Time, string Type, int Frame, int LineStart, int LineLength);
 
@@ -73,6 +81,31 @@ public static class SessionLogFrameCodec
         foreach (var sessionEvent in decoded)
         {
             if (sessionEvent.Seq >= fromSeq)
+                events.Add(sessionEvent);
+        }
+        return events;
+    }
+
+    /**
+     * 一次解出这一段切片里 `frames` 这些帧的事件(按帧序)。
+     *
+     * 帧之间互不依赖: 先把这几帧的明文一起解出来(按核数并行), 再逐帧切行 ——
+     * 一条事件一帧的老日志上逐帧调用解压的固定开销比解压本身还贵。
+     */
+    public static List<SessionEvent> DecodeFrames(byte[] sliceBytes, IReadOnlyList<ZstdFrames.FrameRange> frames)
+    {
+        ArgumentNullException.ThrowIfNull(sliceBytes);
+        var events = new List<SessionEvent>();
+        if (frames.Count == 0)
+            return events;
+        var sizes = ZstdFrames.PlaintextSizes(sliceBytes, frames)
+            ?? throw new FormatException("session log frames do not declare their plaintext length");
+        var plains = frames.Count == 1
+            ? [ZstdFrames.DecompressFrame(sliceBytes, frames[0].Start, frames[0].End - frames[0].Start, frames[0].Start)]
+            : ZstdFrames.DecompressFramesParallel(frames, sliceBytes, sizes);
+        foreach (var plain in plains)
+        {
+            foreach (var sessionEvent in DecodePlain(plain, 0))
                 events.Add(sessionEvent);
         }
         return events;

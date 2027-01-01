@@ -102,13 +102,10 @@ public class SessionStoreConcurrencyTests
         var childId = SessionId.Create(Guid.NewGuid().ToString());
         var childSession = store.Create(
             childId,
-            header: new SessionHeader
+            header: SessionLogFixture.HeaderFor(childId) with
             {
-                Version = SessionHeader.SessionFormatVersion,
-                Id = childId,
                 CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 ParentSession = parent.Id,
-                IsSeeded = false,
             });
 
         store.Release(parent.Id);

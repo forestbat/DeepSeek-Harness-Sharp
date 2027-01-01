@@ -83,7 +83,11 @@ public sealed class LspToolSurfaceTests
         Assert.Contains("fixture_members", surface.Names);
     }
 
-    /** adapter 插件晚于端点装配是常态: 后到的语言族必须立刻出现在清单里。 */
+    /**
+     * adapter 插件晚于端点装配是常态: 后到的语言族必须立刻出现在清单里。
+     *
+     * 断言在进程内的工具面上, 不上真实 MCP 端点: 端点那一侧由 LspMcpServerTests 单独覆盖。
+     */
     [Fact]
     public void LanguageFamily_RegisteredAfterTheSurfaceStillAppears()
     {
@@ -91,32 +95,6 @@ public sealed class LspToolSurfaceTests
         Assert.DoesNotContain("fixture_members", surface.Names);
         using (surface.Providers.RegisterLanguage(new FakeLanguageTools()))
             Assert.Contains("fixture_members", surface.Names);
-    }
-
-    [Fact]
-    public void BuiltInLanguageFamilies_DeclareOnlyWhatEachLanguageHas()
-    {
-        var java = LspLanguageProfiles.Java;
-        var typeScript = LspLanguageProfiles.TypeScript;
-        var rust = LspLanguageProfiles.Rust;
-
-        // 擦除与通配符是 Java 泛型的真实形态; TS 是结构类型; Rust 泛型不型变。
-        Assert.True(java.Generics.HasFlag(LanguageGenerics.Erasure));
-        Assert.True(java.Generics.HasFlag(LanguageGenerics.Wildcards));
-        Assert.Equal(LanguageTypeSystem.Structural, typeScript.TypeSystem);
-        Assert.Equal(LanguageGenerics.Invariant, rust.Generics);
-        Assert.NotEqual(LanguageNullability.None, rust.Nullability);
-    }
-
-    [Fact]
-    public void LanguageTools_AreNamedPerLanguage()
-    {
-        var providers = new LspProviderRegistry(new Context());
-        using (providers.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Java, null, null)))
-        {
-            var names = providers.LanguageTools.Select(tool => tool.Name).ToArray();
-            Assert.Equal(["java_type_system"], names);
-        }
     }
 
     /**

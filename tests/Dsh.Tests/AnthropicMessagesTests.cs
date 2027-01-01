@@ -41,7 +41,7 @@ public class AnthropicMessagesTests
     [Fact]
     public async Task System_Messages_Move_To_Top_Level_System_In_Order()
     {
-        var handler = new ScriptedHandler(ToolTurnSse);
+        var handler = Handler();
         var options = Options(
         [
             MessageFactory.CreateSystemMessage([new TextBlock("persona")], new PluginMessageSource("test")),
@@ -65,7 +65,7 @@ public class AnthropicMessagesTests
     [Fact]
     public async Task Tool_Turn_Finishes_And_Replays_Thinking_With_Signatures()
     {
-        var handler = new ScriptedHandler(ToolTurnSse);
+        var handler = Handler();
         var adapter = Adapter(handler);
         var user = MessageFactory.CreateUserText("echo a");
         var assembler = new BlockAssembler();
@@ -94,7 +94,7 @@ public class AnthropicMessagesTests
     [Fact]
     public async Task Tool_Result_Image_Maps_To_Native_Image_Block()
     {
-        var handler = new ScriptedHandler(ToolTurnSse);
+        var handler = Handler();
         byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
         var image = new ImageAttachmentRef("img-1", "image/png", png.Length, 1, 1, "shot.png");
         var callId = ToolCallId.Create("toolu_1");
@@ -127,7 +127,7 @@ public class AnthropicMessagesTests
     [Fact]
     public void ResolveModel_Reports_ModelsDev_Input_Modalities()
     {
-        var adapter = Adapter(new ScriptedHandler(ToolTurnSse));
+        var adapter = Adapter(Handler());
 
         Assert.Contains("image", adapter.ResolveModel("claude-haiku-4-5").InputModalities!);
         Assert.Null(adapter.ResolveModel("not-in-models-dev").InputModalities);
@@ -137,7 +137,7 @@ public class AnthropicMessagesTests
     [Fact]
     public void ResolveModel_Reports_ModelsDev_ContextWindow()
     {
-        var adapter = Adapter(new ScriptedHandler(ToolTurnSse));
+        var adapter = Adapter(Handler());
 
         Assert.Equal(200_000, adapter.ResolveModel("claude-haiku-4-5").ContextWindow);
         Assert.Null(adapter.ResolveModel("not-in-models-dev").ContextWindow);
@@ -147,7 +147,7 @@ public class AnthropicMessagesTests
     [Fact]
     public async Task CacheBreakpoints_MarkSystemAndLastMessageBlock()
     {
-        var handler = new ScriptedHandler(ToolTurnSse);
+        var handler = Handler();
         var options = Options(
         [
             MessageFactory.CreateSystemMessage([new TextBlock("persona")], new PluginMessageSource("test")),
@@ -182,17 +182,6 @@ public class AnthropicMessagesTests
         }
     }
 
-    private sealed class ScriptedHandler(IReadOnlyList<string> sseLines) : HttpMessageHandler
-    {
-        public List<string> Bodies { get; } = [];
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            Bodies.Add(await request.Content!.ReadAsStringAsync(cancellationToken));
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent($"{string.Join('\n', sseLines)}\n", Encoding.UTF8, "text/event-stream"),
-            };
-        }
-    }
+    /** 一段工具回合的 SSE: 每次请求都回同一份, 检查的是发出去的请求体。 */
+    private static SseHttpHandler Handler() => new(string.Join('\n', ToolTurnSse));
 }
