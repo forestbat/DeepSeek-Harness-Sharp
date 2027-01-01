@@ -7,7 +7,7 @@ public sealed class ToolResultSpillTests
     [Fact]
     public void Spill_WritesFileAndKeepsHeadAndTail()
     {
-        var home = Path.Combine(Path.GetTempPath(), $"dsh-spill-{Guid.NewGuid():N}");
+        var home = TempTree.CreateDirectory("dsh-spill");
         try
         {
             var ctx = new Context();
@@ -40,7 +40,7 @@ public sealed class ToolResultSpillTests
     public void Spill_SmallTextUnchanged()
     {
         var ctx = new Context();
-        ctx.SetOwn("dshHomePath", Path.Combine(Path.GetTempPath(), $"dsh-spill-{Guid.NewGuid():N}"));
+        ctx.SetOwn("dshHomePath", TempTree.CreateDirectory("dsh-spill"));
         var spill = new ToolResultSpill(ctx, new ToolResultSpillOptions(MaxBytes: 1024));
 
         Assert.False(spill.ShouldSpill("short"));
@@ -78,7 +78,7 @@ public sealed class ToolResultSpillTests
     [Fact]
     public void Spill_KeepsContextNearThresholdAtTwoKilobytes()
     {
-        var home = Path.Combine(Path.GetTempPath(), $"dsh-spill-{Guid.NewGuid():N}");
+        var home = TempTree.CreateDirectory("dsh-spill");
         try
         {
             var ctx = new Context();

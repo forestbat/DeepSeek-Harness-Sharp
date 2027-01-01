@@ -117,16 +117,7 @@ public class PtyHostTests
         await session.WriteAsync("\n"u8.ToArray(), TestContext.Current.CancellationToken);
 
         // 以子进程自己报告的窗口尺寸为准: Darwin arm64 上 ioctl 曾读到垃圾 winsize 而不报错。
-        var buffer = new byte[4096];
-        var output = new StringBuilder();
-        while (!output.ToString().Contains("30 120"))
-        {
-            var read = await session.ReadAsync(buffer, TestContext.Current.CancellationToken);
-            if (read == 0)
-                break;
-            output.Append(Encoding.UTF8.GetString(buffer, 0, read));
-        }
-        Assert.Contains("30 120", output.ToString());
+        Assert.Contains("30 120", await TestPtyReadUntil.ReadAsync(session, "30 120", TimeSpan.FromSeconds(5)));
 
         await host.StopAsync(session.Id.ToString());
     }
@@ -164,7 +155,7 @@ public class PtyHostTests
             Arguments = ["/c", "echo direct-conpty-ready"],
         });
         using var directCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var received = await ReadUntil(direct.Stream, "direct-conpty-ready", directCancellation.Token);
+        var received = await TestPtyReadUntil.ReadAsync(direct.Stream, "direct-conpty-ready", directCancellation.Token);
         Assert.Contains("direct-conpty-ready", received);
         await direct.StopAsync();
 
@@ -213,7 +204,7 @@ public class PtyHostTests
                 var expected = $"conpty-{index}-{42 + index}";
                 var command = $"set /a result=6*7+{index} & echo conpty-{index}-!result!\r";
                 await session.Input.WriteAsync(Encoding.UTF8.GetBytes(command), cancellation.Token);
-                var received = await ReadUntil(session.Stream, expected, cancellation.Token);
+                var received = await TestPtyReadUntil.ReadAsync(session.Stream, expected, cancellation.Token);
                 Assert.Contains(expected, received);
                 Assert.DoesNotContain($"conpty-{1 - index}-{43 - index}", received);
                 await session.Input.WriteAsync(Encoding.UTF8.GetBytes($"exit {index + 3}\r"), cancellation.Token);
@@ -224,19 +215,5 @@ public class PtyHostTests
                 await session.StopAsync();
             }
         }, cancellation.Token)));
-    }
-
-    private static async Task<string> ReadUntil(Stream stream, string expected, CancellationToken cancellationToken)
-    {
-        var buffer = new byte[4096];
-        var received = new List<byte>();
-        while (!Encoding.UTF8.GetString(received.ToArray()).Contains(expected))
-        {
-            var read = await stream.ReadAsync(buffer, cancellationToken);
-            if (read == 0)
-                break;
-            received.AddRange(buffer.AsSpan(0, read).ToArray());
-        }
-        return Encoding.UTF8.GetString(received.ToArray());
     }
 }

@@ -179,7 +179,17 @@ public sealed record SubagentTreeChangedNotification(SessionId ParentSession, Se
 }
 
 /** 子会话身份事件:由 subagent 插件写入并注册编解码,界面只读地据此识别子代理会话。 */
-public sealed record SubagentDescriptorPayload(int Version, string Mode, string Provider, string? Label = null)
+public sealed record SubagentDescriptorPayload(
+    int Version,
+    string Mode,
+    string Provider,
+    string? Label = null,
+    string? AgentProvider = null,
+    string? AgentModel = null,
+    string? AgentReasoningEffort = null,
+    string? Persona = null,
+    string[]? ToolFilterAllow = null,
+    string[]? ToolFilterDeny = null)
     : SessionEventPayload
 {
     public const string EventType = "subagent/descriptor";
@@ -189,8 +199,17 @@ public sealed record SubagentDescriptorPayload(int Version, string Mode, string 
 
     public override string Type => EventType;
 
-    public static SubagentDescriptorPayload OneShot(string provider, string? label)
-        => new(CurrentVersion, OneShotMode, provider, label);
+    public static SubagentDescriptorPayload OneShot(
+        string provider,
+        string? label,
+        string? agentProvider = null,
+        string? agentModel = null,
+        string? agentReasoningEffort = null,
+        string? persona = null,
+        string[]? toolFilterAllow = null,
+        string[]? toolFilterDeny = null)
+        => new(CurrentVersion, OneShotMode, provider, label,
+            agentProvider, agentModel, agentReasoningEffort, persona, toolFilterAllow, toolFilterDeny);
 
     // 提供者每次激活只向子会话 own 后缀追加一个 descriptor；own 后缀里首个即为身份（fork 种子里的祖先 descriptor 不参与）。
     public static SubagentDescriptorPayload? IdentityOf(Session session)

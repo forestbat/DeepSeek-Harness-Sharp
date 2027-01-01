@@ -167,13 +167,7 @@ public class TerminalCsiUnicodeInputTests
     [Fact]
     public void Lone_Escape_Is_Still_Held_Then_Flushed()
     {
-        var parser = new TerminalInputParser();
-        parser.Append([0x1b]);
-
-        Assert.True(parser.HasPendingEscape);
-        Assert.False(parser.TryParse(out _));
-        Assert.True(parser.TryFlushPendingEscape(out var input));
-        Assert.Equal(ConsoleKey.Escape, input.Key.Key);
+        TerminalInputAssert.LoneEscapeIsHeldThenFlushedAsEscapeKey(new TerminalInputParser());
     }
 
     /**

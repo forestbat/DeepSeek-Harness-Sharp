@@ -2,13 +2,17 @@ using System.Text.Json;
 using Dsh.Boot;
 using Dsh.Lsp;
 using Dsh.Lsp.Analysis;
+using Dsh.Lsp.Catalog;
 using Dsh.Lsp.Client;
+using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Tools;
+using Dsh.Lsp.Workspace;
 
 namespace Dsh.Tests;
 
 /** 加载期等待与语言族开关: 进度等待不靠轮询, 外部分析器的堆栈不会塞进 metadata.missing。 */
-public sealed class LspLoadAndLanguageContractTests
+[Collection(LspPluginSurfaceCollection.Name)]
+public sealed class LspLoadAndLanguageContractTests(LspPluginSurfaceFixture plugin)
 {
     /** 容量上限的键必须在 settings.yaml 模板里可配置, 改值后要经 LspLimits.From 生效。 */
     [Fact]
@@ -81,6 +85,59 @@ public sealed class LspLoadAndLanguageContractTests
         }
     }
 
+    /** 只有一个工作区时容量上限不会把它淘汰掉, 哪怕上限配成 1。 */
+    [Fact]
+    public void WorkspaceCache_KeepsTheOnlyWorkspaceEvenAtCapacityOne()
+    {
+        var root = TempTree.CreateDirectory("lsp-workspace-single");
+        try
+        {
+            using var session = new LspToolSession(null, new LspLimits(MaxLiveWorkspaces: 1, MaxLiveSessions: 1));
+            var only = session.WorkspaceFor(root);
+            Assert.Same(only, session.WorkspaceFor(root));
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
+
+    /** 服务器进程退出后连接已关闭: 下一次请求自动换一份新会话拉起新进程, 单会话也不被容量淘汰掉。 */
+    [Fact]
+    public async Task Workspace_RelaunchesAClosedSessionAndKeepsTheOnlyLiveOne()
+    {
+        var root = TempTree.CreateDirectory("lsp-workspace-relaunch");
+        try
+        {
+            var profile = LanguageCatalog.FindByLanguageId("csharp")
+                ?? throw new InvalidOperationException("the csharp profile is missing");
+            await using var workspace = new LspWorkspace(
+                root,
+                limits: new LspLimits(MaxLiveWorkspaces: 1, MaxLiveSessions: 1),
+                sessionStarter: (_, _) => Task.FromResult(FakeSession(root)));
+
+            var first = await workspace.GetSessionAsync(profile, TestContext.Current.CancellationToken);
+            Assert.Same(first, await workspace.GetSessionAsync(profile, TestContext.Current.CancellationToken));
+
+            // 模拟服务器进程被杀: 连接关闭, 缓存里的会话不再是活的。
+            await first.DisposeAsync();
+            Assert.False(first.IsAlive);
+
+            var second = await workspace.GetSessionAsync(profile, TestContext.Current.CancellationToken);
+            Assert.NotSame(first, second);
+            Assert.True(second.IsAlive);
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
+
+    private static LspClientSession FakeSession(string root)
+        => new(
+            new LspMessageConnection(new MemoryStream(), new MemoryStream(), ownsStreams: true),
+            new LspClientOptions(root));
+
     [Fact]
     public async Task ProgressTracker_WaitsUntilTheLastTokenEnds()
     {
@@ -120,6 +177,36 @@ public sealed class LspLoadAndLanguageContractTests
         await idle;
         Assert.False(tracker.IsWorking);
         Assert.Null(tracker.PendingProjects);
+    }
+
+    /** 按语言等待与按文件等待走同一条进度: search 以语言作锚点时也要能等到加载结束。 */
+    [Fact]
+    public async Task WaitForLanguagePending_WaitsUntilTheServerFinishesLoading()
+    {
+        var root = TempTree.CreateDirectory("lsp-wait-language");
+        try
+        {
+            var profile = LanguageCatalog.FindByLanguageId("csharp")
+                ?? throw new InvalidOperationException("the csharp profile is missing");
+            var session = new LspClientSession(
+                new LspMessageConnection(new MemoryStream(), new MemoryStream(), ownsStreams: true),
+                new LspClientOptions(root));
+            await using var workspace = new LspWorkspace(root, sessionStarter: (_, _) => Task.FromResult(session));
+            _ = await workspace.GetSessionAsync(profile, TestContext.Current.CancellationToken);
+            session.Progress.Apply(JsonSerializer.SerializeToElement(new { token = "1", value = new { kind = "begin", title = "正在加载 3 个项目..." } }));
+            Assert.Equal("正在加载 3 个项目...", workspace.PendingWorkFor("csharp"));
+
+            var wait = workspace.WaitForLanguagePendingAsync("csharp", TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Assert.False(wait.IsCompleted);
+            session.Progress.Apply(JsonSerializer.SerializeToElement(new { token = "1", value = new { kind = "end" } }));
+            await wait;
+
+            Assert.Null(workspace.PendingWorkFor("csharp"));
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
     }
 
     [Fact]
@@ -163,7 +250,7 @@ public sealed class LspLoadAndLanguageContractTests
     [Fact]
     public void LanguageFamilies_ExposeDepthDetailAndWaitSwitches()
     {
-        using var surface = LspTestSurface.ForPlugin();
+        var surface = plugin.Surface;
         var checkedTools = 0;
         foreach (var (tool, property) in new (string Tool, string Property)[]
         {

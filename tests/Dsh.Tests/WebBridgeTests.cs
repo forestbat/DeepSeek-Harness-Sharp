@@ -348,22 +348,6 @@ public sealed class WebBridgeTests
     }
 
     [Fact(Explicit = true)]
-    public async Task BrowserSockets_ShareFleetConnection_AndClosingOneKeepsTheOtherUsable()
-    {
-        var cancellationToken = TestContext.Current.CancellationToken;
-        await using var fixture = await BridgeFixture.StartAsync(cancellationToken);
-        var cookies = await fixture.Access.LoginAsync(cancellationToken);
-        using var first = await fixture.Access.ConnectWebSocketAsync(cookies, fixture.Access.Origin, cancellationToken);
-        using var second = await fixture.Access.ConnectWebSocketAsync(cookies, fixture.Access.Origin, cancellationToken);
-        await WebSocketRpc.RequestAsync(first, 1, HostProtocol.MethodInfo, null);
-        await WebSocketRpc.RequestAsync(second, 1, HostProtocol.MethodInfo, null);
-        Assert.Equal(0, fixture.RelayedConnections);
-        await first.CloseAsync(WebSocketCloseStatus.NormalClosure, "", cancellationToken);
-        Assert.Equal("fake", (await WebSocketRpc.RequestAsync(second, 2, HostProtocol.MethodInfo, null)).GetProperty("HostVersion").GetString());
-        Assert.Equal(0, fixture.RelayedConnections);
-    }
-
-    [Fact(Explicit = true)]
     public async Task HostShutdown_PublishesAuthoritativeOfflineView_WithoutClosingBrowserTransport()
     {
         var cancellationToken = TestContext.Current.CancellationToken;

@@ -16,7 +16,7 @@ public sealed class RemoteDsharpInstallerTests
     {
         if (!OperatingSystem.IsWindows())
             return;
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-win-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-win");
         try
         {
             var deployed = Path.Combine(root, ".dsharp", WindowsRid);

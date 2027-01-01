@@ -279,7 +279,8 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
     public async Task<HostChatSession> OpenChatAsync(AgentLoopAgent? selected = null)
         => await OpenChatAsync((selected ?? Agent).Id);
 
-    public async Task<HostChatSession> OpenChatAsync(SessionId sessionId, ProjectionCache? projections = null)
+    public async Task<HostChatSession> OpenChatAsync(SessionId sessionId, ProjectionCache? projections = null,
+        bool waitForHistory = true)
     {
         var store = App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
         foreach (var session in store.List())
@@ -325,6 +326,10 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
             await registered.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
         }
         finally { machine.SessionsChanged -= SessionsChanged; }
+        // 整份日志的字节是**按段流式**取回的: 默认等到全都到手(沿用"打开即整段在手"的旧断言),
+        // 要量流式打开本身(首屏只等第一段)的调用方把 waitForHistory 关掉。
+        if (waitForHistory)
+            await chat.HistoryReadyAsync();
         return chat;
     }
 

@@ -22,7 +22,7 @@ public sealed class ProjectionCacheTests
     [Fact]
     public async Task Store_AcceptsABusyPrefix_AndRejectsAGappedProjection()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-projection-prefix-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-projection-prefix");
         try
         {
             var cache = new ProjectionCache(root);
@@ -50,7 +50,7 @@ public sealed class ProjectionCacheTests
     [Fact]
     public async Task Store_KeepsAPrefixThatIsBehindTheLogTail()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-projection-prefix-short-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-projection-prefix-short");
         try
         {
             var cache = new ProjectionCache(root);
@@ -64,6 +64,101 @@ public sealed class ProjectionCacheTests
             if (Directory.Exists(root))
                 Directory.Delete(root, recursive: true);
         }
+    }
+
+    /**
+     * 已存的块与这一次投影对不上(同一段折成了别的消息条数)时: 新的整块要把旧块换掉, 而不是被丢掉。
+     *
+     * 旧行为: 新块盖住的是已经存过的区段, 于是被当成"没有新内容"丢掉, 只换掉尾部与界面状态 ——
+     * 清单里的消息条数从此与界面状态永远差一条, 以后每次打开都判为未命中整段重放(界面一直"落后 N 条")。
+     */
+    [Fact]
+    public async Task Store_ReplacesAStaleBlockWithTheFullReCapture_InsteadOfAnUnusableCache()
+    {
+        var root = TempTree.CreateDirectory("dsh-projection-stale-blocks");
+        try
+        {
+            var cache = new ProjectionCache(root);
+            await cache.SaveAsync("local", "stale", Blocked(nextSeq: 12, blockEnd: 10, messages: 1), TestContext.Current.CancellationToken);
+            Assert.Equal("m0", Assert.Single(cache.TryLoad("local", "stale", 4096, 12)!.Messages).Text);
+
+            // 这条会话被整段重新投影了一遍: 同一区间里现在有两条消息(一段思考被拆成两段)。
+            await cache.SaveAsync("local", "stale", Blocked(nextSeq: 12, blockEnd: 10, messages: 2), TestContext.Current.CancellationToken);
+            var loaded = cache.TryLoad("local", "stale", 4096, 12);
+            Assert.NotNull(loaded);
+            Assert.Equal(2, loaded.Messages.Count);
+            Assert.Equal(["m0", "m1"], loaded.Messages.Select(message => message.Text));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /** 一份对不上的快照(清单条数与界面状态不一致)不许写下去: 写下去就是一份永远命不中的缓存。 */
+    [Fact]
+    public async Task Store_RefusesASnapshotWhoseUiStatesDoNotMatchItsMessages()
+    {
+        var root = TempTree.CreateDirectory("dsh-projection-mismatch");
+        try
+        {
+            var cache = new ProjectionCache(root);
+            await cache.SaveAsync("local", "mismatch", Blocked(nextSeq: 12, blockEnd: 10, messages: 1), TestContext.Current.CancellationToken);
+            var refused = Blocked(nextSeq: 12, blockEnd: 10, messages: 1) with
+            {
+                UiState = new ProjectionUiState
+                {
+                    States = [new MessageUiState(0, false, false, 0), new MessageUiState(1, false, false, 0)],
+                },
+            };
+            await cache.SaveAsync("local", "mismatch", refused, TestContext.Current.CancellationToken);
+            var loaded = cache.TryLoad("local", "mismatch", 4096, 12);
+            Assert.NotNull(loaded);
+            Assert.Single(loaded.Messages);
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /** 一段已完成回合的块(覆盖 [0, blockEnd))加一份空尾部: 块里放 messages 条消息。 */
+    private static ProjectionSaveRequest Blocked(long nextSeq, long blockEnd, int messages)
+    {
+        var items = Enumerable.Range(0, messages)
+            .Select(index => new MessageSnapshot
+            {
+                Role = "你", Kind = (int)MessageKind.User, Text = $"m{index}", RenderSeq = index, Detail = "",
+                IsExpanded = true, IsStreaming = false, Feedback = 0, ToolName = "", ArgumentText = "",
+                ResultText = "", HasResult = false, IsToolError = false, IsDiffExpanded = false, IsSubagentTool = false,
+            })
+            .ToList();
+        return new ProjectionSaveRequest
+        {
+            NextSeq = nextSeq,
+            Contiguous = true,
+            TotalEvents = nextSeq,
+            LogLength = 4096,
+            LastEventTime = 1700000000000,
+            LastEventType = "user/message",
+            BlocksEndSeq = blockEnd,
+            NewBlock = new ProjectionBlock
+            {
+                FirstSeq = 0, EndSeq = blockEnd, Messages = items, Trace = [], Diffs = [], Deliverables = [],
+            },
+            Tail = new ProjectionTail
+            {
+                NextSeq = nextSeq, RenderedAny = true, IsBusy = false, CompactionBusy = false,
+                Messages = [], Trace = [], LastUserMessageSeqs = [], PendingToolCalls = [],
+                Tokens = new TokenStatsSnapshot(0, 0, 0, null, 0, ""), Deliverables = [], Diffs = [], Queued = [],
+            },
+            UiState = new ProjectionUiState
+            {
+                States = [.. items.Select((item, index) => new MessageUiState(index, item.IsExpanded, item.IsDiffExpanded, item.Feedback))],
+            },
+        };
     }
 
     /** 一份最小的合法投影: 一条用户消息, 覆盖到第 nextSeq 条, 日志修订 4096 字节。 */
@@ -132,7 +227,7 @@ public sealed class ProjectionCacheTests
     [Fact]
     public async Task Store_RejectsStaleRevisionsAndCorruptFiles()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-projection-cache-{Guid.NewGuid():N}");
+        var root = TempTree.CreateDirectory("dsh-projection-cache");
         var cache = new ProjectionCache(root);
         var snapshot = Snapshot(nextSeq: 8, totalEvents: 8);
         await cache.SaveAsync("local", "s-1", ToRequest(snapshot), TestContext.Current.CancellationToken);
@@ -320,6 +415,7 @@ public sealed class ProjectionCacheTests
         var first = await environment.OpenChatAsync(id, cache);
         Assert.Null(first.CachedProjection);
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         var expected = Dump(fresh);
         Assert.NotEmpty(fresh.Messages);
         await fresh.SaveProjectionAsync();
@@ -329,6 +425,7 @@ public sealed class ProjectionCacheTests
         // 命中缓存意味着整段历史没有取回来: 增量正好是空的。
         Assert.Empty(second.Events);
         await using var restored = new MainViewModel(environment.App, second);
+        await restored.ProjectionCompleted;
         Assert.Equal(expected, Dump(restored));
     });
 
@@ -344,6 +441,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         await fresh.SaveProjectionAsync();
         first.Dispose();
 
@@ -361,10 +459,12 @@ public sealed class ProjectionCacheTests
         Assert.NotEmpty(second.Events);
         Assert.All(second.Events, sessionEvent => Assert.True(sessionEvent.Seq >= second.CachedProjection.NextSeq));
         var delta = new MainViewModel(environment.App, second);
+        await delta.ProjectionCompleted;
 
         var whole = await environment.OpenChatAsync(id);
         Assert.Null(whole.CachedProjection);
         await using var reference = new MainViewModel(environment.App, whole);
+        await reference.ProjectionCompleted;
         Assert.Equal(Dump(reference), Dump(delta));
     });
 
@@ -379,7 +479,9 @@ public sealed class ProjectionCacheTests
         var id = environment.Agent.Id;
 
         var first = await environment.OpenChatAsync(id, cache);
-        await new MainViewModel(environment.App, first).SaveProjectionAsync();
+        var saveFirst = new MainViewModel(environment.App, first);
+        await saveFirst.ProjectionCompleted;
+        await saveFirst.SaveProjectionAsync();
         first.Dispose();
 
         var second = await environment.OpenChatAsync(id, cache);
@@ -425,6 +527,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         await fresh.SaveProjectionAsync();
         first.Dispose();
 
@@ -434,6 +537,7 @@ public sealed class ProjectionCacheTests
         var second = await environment.OpenChatAsync(id, cache);
         Assert.Null(second.CachedProjection);
         await using var replayed = new MainViewModel(environment.App, second);
+        await replayed.ProjectionCompleted;
         Assert.DoesNotContain(replayed.Messages, message => message.Text.Contains("看完了", StringComparison.Ordinal));
     });
 
@@ -463,6 +567,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         var expected = Dump(fresh);
         await fresh.SaveProjectionAsync();
         first.Dispose();
@@ -477,6 +582,7 @@ public sealed class ProjectionCacheTests
         var second = await environment.OpenChatAsync(id, cache);
         Assert.Null(second.CachedProjection);
         await using var replayed = new MainViewModel(environment.App, second);
+        await replayed.ProjectionCompleted;
         Assert.Equal(expected, Dump(replayed));
     });
 
@@ -491,6 +597,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var viewModel = new MainViewModel(environment.App, first);
+        await viewModel.ProjectionCompleted;
         {
             var assistant = viewModel.Messages.First(message => message.Kind == MessageKind.Assistant && message.Text.Length > 0);
             assistant.Feedback = MessageFeedback.Disliked;
@@ -505,6 +612,7 @@ public sealed class ProjectionCacheTests
         var second = await environment.OpenChatAsync(id, cache);
         Assert.NotNull(second.CachedProjection);
         await using var restored = new MainViewModel(environment.App, second);
+        await restored.ProjectionCompleted;
         var restoredAssistant = restored.Messages.First(message => message.Kind == MessageKind.Assistant && message.Text.Length > 0);
         Assert.Equal(MessageFeedback.Disliked, restoredAssistant.Feedback);
         var restoredTool = restored.Messages.First(message => message.Kind == MessageKind.Tool);
@@ -532,6 +640,7 @@ public sealed class ProjectionCacheTests
         var first = await environment.OpenChatAsync(id, cache);
         // 不 Dispose 这个视图模型: 它会连 Fleet 一起关掉, 而下面还要在同一个环境里重开会话。
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         await fresh.SaveProjectionAsync();
         first.Dispose();
         Assert.True(Directory.Exists(directory), $"cache directory missing: {directory}");
@@ -544,6 +653,7 @@ public sealed class ProjectionCacheTests
             var again = await environment.OpenChatAsync(id, cache);
             Assert.NotNull(again.CachedProjection);
             var reopened = new MainViewModel(environment.App, again);
+            await reopened.ProjectionCompleted;
             await reopened.SaveProjectionAsync();
             again.Dispose();
             // 视图模型构造时那次保存是"发了不管"的, 等文件写静下来再断言, 免得把迟到的写入算成通过。
@@ -618,14 +728,12 @@ public sealed class ProjectionCacheTests
     /** 等缓存覆盖到 total 条事件为止: 保存是后台任务, 不拿"什么时候写静"当被测行为。 */
     private static async Task<ProjectionSnapshot?> WaitForCacheAsync(ProjectionCache cache, SessionId id, long total)
     {
-        for (var attempt = 0; attempt < 200; attempt += 1)
-        {
-            if (cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, total) is { } saved
-                && saved.NextSeq >= total)
-                return saved;
-            await Task.Delay(25, TestContext.Current.CancellationToken);
-        }
-        return null;
+        var saved = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, total);
+        await TestWait.EventuallyAsync(
+            () => (saved = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, total)) is { } snapshot
+                && snapshot.NextSeq >= total,
+            TestContext.Current.CancellationToken, CacheWriteBudget, CachePollInterval);
+        return saved is { } last && last.NextSeq >= total ? last : null;
     }
 
     /**
@@ -651,6 +759,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var busy = new MainViewModel(environment.App, first);
+        await busy.ProjectionCompleted;
         Assert.True(busy.IsBusy, "precondition: 打开之后界面应当处于忙碌态");
         var expected = Dump(busy);
         await busy.SaveProjectionAsync();
@@ -662,6 +771,7 @@ public sealed class ProjectionCacheTests
         var second = await environment.OpenChatAsync(id, cache);
         Assert.NotNull(second.CachedProjection);
         await using var restored = new MainViewModel(environment.App, second);
+        await restored.ProjectionCompleted;
         Assert.Equal(expected, Dump(restored));
     });
 
@@ -669,14 +779,16 @@ public sealed class ProjectionCacheTests
     private static async Task<DateTime> SettledWriteTimeAsync(string path)
     {
         var seen = File.GetLastWriteTimeUtc(path);
-        for (var attempt = 0; attempt < 40; attempt += 1)
-        {
-            await Task.Delay(25, TestContext.Current.CancellationToken);
-            var current = File.GetLastWriteTimeUtc(path);
-            if (current == seen)
-                return current;
-            seen = current;
-        }
+        // 先等一个间隔: 后台保存可能还没落地, 立刻读到"没变"是假象。
+        await Task.Delay(CachePollInterval, TestContext.Current.CancellationToken);
+        await TestWait.EventuallyAsync(
+            () =>
+            {
+                var current = File.GetLastWriteTimeUtc(path);
+                if (current == seen) return true;
+                seen = current;
+                return false;
+            }, TestContext.Current.CancellationToken, CacheWriteBudget, CachePollInterval);
         return seen;
     }
 
@@ -692,6 +804,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         await fresh.SaveProjectionAsync();
         first.Dispose();
         var written = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, long.MaxValue);
@@ -709,6 +822,7 @@ public sealed class ProjectionCacheTests
         var second = await environment.OpenChatAsync(id, cache);
         Assert.NotNull(second.CachedProjection);
         var reopened = new MainViewModel(environment.App, second);
+        await reopened.ProjectionCompleted;
         await reopened.SaveProjectionAsync();
         second.Dispose();
 
@@ -731,6 +845,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var opened = new MainViewModel(environment.App, first);
+        await opened.ProjectionCompleted;
         await opened.SaveProjectionAsync();
         first.Dispose();
         await SettledWriteTimeAsync(manifest);
@@ -770,6 +885,7 @@ public sealed class ProjectionCacheTests
 
         var third = await environment.OpenChatAsync(id, cache);
         var restored = new MainViewModel(environment.App, third);
+        await restored.ProjectionCompleted;
         var assistant = restored.Messages.First(message => message.Kind == MessageKind.Assistant && message.Text.Length > 0);
         assistant.Feedback = MessageFeedback.Liked;
         await restored.SaveProjectionAsync();
@@ -870,6 +986,7 @@ public sealed class ProjectionCacheTests
 
         var first = await environment.OpenChatAsync(id, cache);
         var fresh = new MainViewModel(environment.App, first);
+        await fresh.ProjectionCompleted;
         Assert.Equal(DiffTranscriptLines, Assert.Single(fresh.Messages, message => message.HasDiff).Diff!.Lines.Count);
         await fresh.SaveProjectionAsync();
         first.Dispose();
@@ -885,6 +1002,7 @@ public sealed class ProjectionCacheTests
         var second = await environment.OpenChatAsync(id, cache);
         Assert.NotNull(second.CachedProjection);
         await using var restored = new MainViewModel(environment.App, second);
+        await restored.ProjectionCompleted;
         var tool = restored.Messages.First(message => message.HasDiff);
         var preview = Assert.IsType<DiffCard>(tool.Diff);
         Assert.Equal(DiffTranscriptLines, preview.TotalLines);
@@ -931,6 +1049,10 @@ public sealed class ProjectionCacheTests
     }
 
     private const int DiffTranscriptLines = 600;
+
+    /** 缓存保存是后台发起的, 轮询等它写静: 5 秒预算与 25 毫秒间隔。 */
+    private static readonly TimeSpan CacheWriteBudget = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan CachePollInterval = TimeSpan.FromMilliseconds(25);
 
     /** 写盘一次: 宿主报的修订(日志长度/事件条数)取自磁盘, 不落盘就等于"日志没变"。 */
     private static async Task FlushSessionsAsync(GuiTestEnvironment environment)

@@ -181,7 +181,7 @@ public sealed class GuiResyncTests
         => [.. viewModel.Messages.Where(message => message.Kind == MessageKind.User)];
 
     private static ProjectionCache NewCache()
-        => new(Path.Combine(Path.GetTempPath(), $"dsh-resync-cache-{Guid.NewGuid():N}"));
+        => new(TempTree.CreateDirectory("dsh-resync-cache"));
 
     private static FleetWorkspace Fleet(HarnessHostFixture host)
     {

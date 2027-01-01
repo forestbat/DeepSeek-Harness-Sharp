@@ -99,28 +99,34 @@ internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime ru
      * 会话整段的用户消息时间线: 活会话扫内存, 非活会话按帧扫日志。
      *
      * 客户端要用它在"还没渲染多少历史"的时候就把时间轴画满, 因此这里不能依赖客户端已拿到多少事件。
-     * 也不能整份物化: 百万条的会话物化一次就是几秒到几十秒, 而这里只要用户消息
+     * 也不能整份物化: 百万条的会话物化一次的代价随日志长度增长, 而这里只要用户消息
      * —— 逐帧解压、解完就放, 峰值内存只与一帧有关。按日志修订缓存, 同一份日志只扫一遍。
+     *
+     * 扫一份大日志是同步的磁盘+CPU 活: 留在 JSON-RPC 的读循环上, 客户端紧接着发出的
+     * 表头探针/取字节/订阅就全被排在它后面。交给线程池。
      */
     public Task<IReadOnlyList<RemoteTimelineEntry>> ListSessionTimelineAsync(string sessionId, CancellationToken cancellationToken)
+        => Task.Run(() => ReadTimeline(sessionId, cancellationToken), cancellationToken);
+
+    private IReadOnlyList<RemoteTimelineEntry> ReadTimeline(string sessionId, CancellationToken cancellationToken)
     {
         var id = SessionId.Create(sessionId);
         IReadOnlyList<SessionTimeline.Entry> entries;
         if (runtime.Store.Get(id) is { } live)
-            return Task.FromResult(Describe(LiveEntries(live, cancellationToken)));
+            return Describe(LiveEntries(live, cancellationToken));
         var persistence = runtime.Persistence
             ?? throw new InvalidOperationException("session persistence is unavailable");
         var revision = persistence.Stat(id)?.Revision ?? string.Empty;
         lock (_timelineGate)
         {
             if (_timelines.TryGetValue(id.Value, out var cached) && cached.Revision == revision)
-                return Task.FromResult(cached.Entries);
+                return cached.Entries;
         }
         entries = FromStoredLog(persistence, id, long.MaxValue, cancellationToken);
         var described = Describe(entries);
         lock (_timelineGate)
             _timelines[id.Value] = (revision, described);
-        return Task.FromResult(described);
+        return described;
     }
 
     /**
@@ -145,8 +151,8 @@ internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime ru
     /**
      * 日志里的用户消息, 只扫到 `toSeqExclusive`(活会话只扫常驻窗口之前的那半份)。
      *
-     * 走读句柄而不是按字节段自己解: 后端的读句柄拿着**按日志版本缓存的那份解析结果**,
-     * 同一份文件被打开/跳转/取时间线反复问到时不必每次都把几百 MB 重新解压一遍。
+     * 只解用户消息与回退这两类记录(见 `ISessionPersistence.ScanTimelineEvents`): 时间轴要的只是"我说过的话"
+     * 与回退区间, 而流式 chunk 占了日志里的绝大多数事件 —— 为它们把整份日志解成事件是不必要的。
      *
      * 回退只追加, 被收掉的用户消息仍在日志里但已经不是"我说过的话": 区间与内存会话的
      * `Session.RevertedRanges` 同一套算法(回退事件自己也算区间的上界), 扫完再统一滤掉。
@@ -154,10 +160,19 @@ internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime ru
     private static IReadOnlyList<SessionTimeline.Entry> FromStoredLog(
         ISessionPersistence persistence, SessionId id, long toSeqExclusive, CancellationToken cancellationToken)
     {
+        if (persistence.ScanTimelineEvents(id, toSeqExclusive, cancellationToken) is { } scanned)
+            return EntriesOf(scanned.Events, toSeqExclusive, cancellationToken);
+        // 后端没有快速路径: 退回整份读, 之后与快速路径同一套筛选。
         using var handle = persistence.Open(id, SessionAccess.Read);
+        return EntriesOf(handle.Read(), toSeqExclusive, cancellationToken);
+    }
+
+    private static IReadOnlyList<SessionTimeline.Entry> EntriesOf(
+        IReadOnlyList<SessionEvent> records, long toSeqExclusive, CancellationToken cancellationToken)
+    {
         var entries = new List<SessionTimeline.Entry>();
         var reverted = new List<(long From, long To)>();
-        foreach (var sessionEvent in handle.Read())
+        foreach (var sessionEvent in records)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (sessionEvent.Seq >= toSeqExclusive)

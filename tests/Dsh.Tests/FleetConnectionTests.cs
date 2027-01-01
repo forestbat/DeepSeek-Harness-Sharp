@@ -301,13 +301,7 @@ public sealed class FleetConnectionTests
             return [.. delivered];
     }
 
-    internal static async Task WaitForAsync(Func<bool> condition)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-        timeout.CancelAfter(Arrival);
-        while (!condition())
-            await Task.Delay(50, timeout.Token);
-    }
+    internal static Task WaitForAsync(Func<bool> condition) => TestWait.RequiredAsync(condition, Ct, Arrival, "condition was not reached in time");
 }
 
 

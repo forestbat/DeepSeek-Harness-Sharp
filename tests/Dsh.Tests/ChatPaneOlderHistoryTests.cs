@@ -25,8 +25,6 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
     {
         await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
         var session = environment.Agent.Session;
-        var sessionId = session.Id;
-        var options = new AgentOptions("test", "test-model");
         var turn = 1;
         while (session.Seq < EventCount)
         {
@@ -36,28 +34,23 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
             session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"q{turn}")), new SurfaceOp.Append());
             turn += 1;
         }
-        // 窗口化恢复靠折叠检查点: 先折到末尾, 关闭会话时持久化才会写下一份(否则 Resume 只能整份恢复)。
-        session.AssertFullyFolded();
-        await environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(session);
-
-        await using var restarted = await environment.RestartAsync();
-        var agents = restarted.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
-        var handle = await agents.Resume(new ResumeAgentOptions(sessionId, options), TestContext.Current.CancellationToken);
-        var agent = (AgentLoopAgent)handle.Agent;
+        // 窗口化恢复靠折叠检查点: 先折到末尾, 关闭会话时持久化才会写下一份(TestTuiHistorySession 同一处收口)。
+        await using var history = await TestTuiHistorySession.FoldAndReopenAsync(environment, TestContext.Current.CancellationToken);
+        var agent = history.Agent;
         Assert.True(agent.Session.ResidentFrom > 0,
             $"precondition: the session must resume windowed, residentFrom={agent.Session.ResidentFrom}");
 
-        using var chat = new ChatWindow(restarted.App.Ctx, agent, restarted.App.Home);
+        using var chat = new ChatWindow(history.Windowed.App.Ctx, agent, history.Windowed.App.Home);
         var pane = chat.InputPane;
         var total = SessionTimeline.UserMessages(agent.Session).Count;
         Assert.True(pane.HasOlderHistory, "the transcript must start on the resident tail");
         // 画一帧: 跳转依赖绘制时建好的视口缓存。最早那条用户消息还没渲染, 所以现在跳不过去。
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.False(pane.TryScrollToUserMessage(0, total));
 
         // 视口停在正文中间时补页: 顶行必须一动不动(T-1: 旧实现把字符差加到行号上, 补完被钳到末尾)。
         pane.ScrollOffset = 500;
-        Draw(chat);
+        TuiFrame.Draw(chat);
         var midTop = pane.ViewportTopText();
         var lengthBefore = pane.Renderer.CurrentLength;
         Assert.True(pane.LoadOlderHistory(), "there must be an earlier page to load");
@@ -68,7 +61,7 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
         Assert.True(pane.Renderer.CurrentLength > lengthBefore, "补页必须把更早的内容接上来");
         Assert.DoesNotContain(pane.SnapshotLines(), line => line.Contains("未载入内存", StringComparison.Ordinal));
         Assert.Null(pane.OlderHistoryStatusText);
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.False(pane.StickToBottom, "loading older history must not resume bottom following");
         Assert.Equal(midTop, pane.ViewportTopText());
 
@@ -81,7 +74,7 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
         // 窗口化之后仍然跳得到最早那条消息: 跳转先把窗口挪过去再落到那一行(与 /timestamp jump 同一条路径)。
         var oldest = pane.TimelineEntries[0].Seq;
         pane.ShowWindowAround(oldest);
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.True(pane.TryScrollToUserMessage(pane.MessageIndexWithinWindow(oldest), pane.WindowMessageCount),
             "the oldest user message must be jumpable once loaded");
     }
@@ -98,7 +91,6 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
     public async Task RevertedMessages_DoNotReappearWhenEarlierPagesAreLoaded()
     {
         await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
-        var options = new AgentOptions("test", "test-model");
         SeedEvents(environment.Agent.Session, EventCount);
         var session = environment.Agent.Session;
         // 找到前缀里的一条用户消息, 回退到它之前: 这份回退事件落在尾窗, 被收掉的消息落在前缀页。
@@ -119,19 +111,14 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
         // 末尾补一段助手输出: 最后一条用户消息后面必须还有内容, 否则它永远顶不到视口首行
         // (贴底时会停在倒数第 30 行), 那不是跳转不准。
         session.Append(new AssistantChunkPayload(0, 1, new StreamChunk.TextDelta(0, string.Concat(Enumerable.Repeat("尾行\n", 60)))));
-        session.AssertFullyFolded();
-        await environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(session);
-
-        await using var restarted = await environment.RestartAsync();
-        var agents = restarted.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
-        var handle = await agents.Resume(new ResumeAgentOptions(session.Id, options), TestContext.Current.CancellationToken);
-        var agent = (AgentLoopAgent)handle.Agent;
+        await using var history = await TestTuiHistorySession.FoldAndReopenAsync(environment, TestContext.Current.CancellationToken);
+        var agent = history.Agent;
         Assert.True(agent.Session.ResidentFrom > 0,
             $"precondition: the session must resume windowed, residentFrom={agent.Session.ResidentFrom}");
 
-        using var chat = new ChatWindow(restarted.App.Ctx, agent, restarted.App.Home);
+        using var chat = new ChatWindow(history.Windowed.App.Ctx, agent, history.Windowed.App.Home);
         var pane = chat.InputPane;
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.True(pane.HasOlderHistory, "precondition: 转录必须从常驻尾窗开始");
         var scan = TranscriptHistoryIndex.Scan(agent.Session, 0, pane.HistoryCoveredFrom, pane.KnownRevertedRanges);
         if (!pane.HistoryIndexComplete)
@@ -149,17 +136,9 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
         // 跳转先挪窗口再落到那一行(与 /timestamp jump 同一条路径), 落错就会落到相邻消息上。
         // 画一帧把常驻转录收窄成有界窗口: 收窄之后被回退的那几句仍然不许出现在任何一屏里。
         // (跨窗口跳转的准确性由 ScrollingToTop_LoadsEarlierHistory_AndOldMessagesBecomeJumpable 与时间线用例覆盖。)
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.DoesNotContain(pane.SnapshotLines(), line => line.Contains(revertedText, StringComparison.Ordinal));
         Assert.True(pane.Renderer.UserMessageCount <= pane.TimelineEntries.Count);
-    }
-
-    /** 跳转后应当出现在视口顶行的那段文字: 只取首行的前几个字(一行有列宽上限, 整段前缀必然不匹配)。 */
-    private static string AnchorTextOf(SessionTimeline.Entry entry)
-    {
-        var first = entry.Text.Split('\n')[0].Trim();
-        const int anchorCharacters = 12;
-        return first.Length <= anchorCharacters ? first : first[..anchorCharacters];
     }
 
     /**
@@ -173,22 +152,17 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
     public async Task PrependPageByPage_RendersExactlyLikeLoadingEverythingAtOnce()
     {
         await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
-        var options = new AgentOptions("test", "test-model");
         SeedEvents(environment.Agent.Session, EventCount);
-        var session = environment.Agent.Session;
-        session.AssertFullyFolded();
-        await environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(session);
-        await using var restarted = await environment.RestartAsync();
-        var agents = restarted.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
-        var handle = await agents.Resume(new ResumeAgentOptions(session.Id, options), TestContext.Current.CancellationToken);
-        var agent = (AgentLoopAgent)handle.Agent;
+        await using var history = await TestTuiHistorySession.FoldAndReopenAsync(environment, TestContext.Current.CancellationToken);
+        var agent = history.Agent;
+        var windowed = history.Windowed;
 
-        using var oneShot = new ChatWindow(restarted.App.Ctx, agent, restarted.App.Home);
+        using var oneShot = new ChatWindow(windowed.App.Ctx, agent, windowed.App.Home);
         _ = RenderText(oneShot);
         Assert.True(oneShot.InputPane.LoadOlderHistoryTo(0), "一次接完整段必须成功");
         await SettleGitPanelAsync(oneShot);
 
-        using var pageByPage = new ChatWindow(restarted.App.Ctx, agent, restarted.App.Home);
+        using var pageByPage = new ChatWindow(windowed.App.Ctx, agent, windowed.App.Home);
         _ = RenderText(pageByPage);
         var pane = pageByPage.InputPane;
         for (var attempt = 0; attempt < 60 && pane.HasOlderHistory; attempt += 1)
@@ -244,21 +218,16 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
         session.Append(new TurnStartPayload(turn));
         session.Append(new UserMessagePayload(MessageFactory.CreateUserText("最后一句用户消息")), new SurfaceOp.Append());
         session.Append(new TurnEndPayload(turn, new TurnEndReason.Completed()));
-        session.AssertFullyFolded();
-        await store.Flush(session);
-
-        await using var restarted = await environment.RestartAsync();
-        var agents = restarted.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
-        var handle = await agents.Resume(new ResumeAgentOptions(session.Id, options), TestContext.Current.CancellationToken);
-        var agent = (AgentLoopAgent)handle.Agent;
+        await using var history = await TestTuiHistorySession.FoldAndReopenAsync(environment, TestContext.Current.CancellationToken);
+        var agent = history.Agent;
         Assert.True(agent.Session.ResidentFrom > 0,
             $"precondition: the session must resume windowed, residentFrom={agent.Session.ResidentFrom}");
         Assert.True(agent.Session.ResidentEvents().Count < 10,
             $"precondition: 常驻窗口应当只有最后那一帧, 实际 {agent.Session.ResidentEvents().Count} 条");
 
-        using var chat = new ChatWindow(restarted.App.Ctx, agent, restarted.App.Home);
+        using var chat = new ChatWindow(history.Windowed.App.Ctx, agent, history.Windowed.App.Home);
         var pane = chat.InputPane;
-        Draw(chat);
+        TuiFrame.Draw(chat);
         Assert.True(
             pane.Renderer.LineCount >= pane.PageRows,
             $"打开后转录没有填满视口: 行数={pane.Renderer.LineCount}, 视口={pane.PageRows}, "
@@ -318,12 +287,6 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
         return text.ToString();
     }
 
-    private static void Draw(ChatWindow chat)
-    {
-        chat.DrainUi();
-        var grid = new CellGrid(100, 30);
-        chat.Draw(grid, LayoutEngine.Calculate(100, 30));
-    }
     public void Dispose()
     {
     }

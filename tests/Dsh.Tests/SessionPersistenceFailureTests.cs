@@ -15,18 +15,9 @@ namespace Dsh.Tests;
 public sealed class SessionPersistenceFailureTests : IDisposable
 {
     private const string TestCwd = "/tmp/dsh-persist-failure";
-    private readonly string _root = Path.Combine(Path.GetTempPath(), $"dsh-persist-failure-{Guid.NewGuid():N}");
+    private readonly string _root = TempTree.CreateDirectory("dsh-persist-failure");
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(_root, recursive: true);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-        }
-    }
+    public void Dispose() => TempTree.Delete(_root);
 
     /**
      * 尾巴被塞进无法归属的字节: 当场截掉并继续写, 不把这个会话判死。
@@ -222,15 +213,7 @@ public sealed class SessionPersistenceFailureTests : IDisposable
     private static Session CreateSession()
     {
         var id = SessionId.Create(Guid.NewGuid().ToString("N"));
-        return Session.Create(id,
-            header: new SessionHeader
-            {
-                Version = SessionHeader.SessionFormatVersion,
-                Id = id,
-                CreatedAt = 1700000000000,
-                Cwd = TestCwd,
-                IsSeeded = false
-            });
+        return Session.Create(id, header: SessionLogFixture.HeaderFor(id, TestCwd));
     }
 
     /** 追加一条事件并像 SessionStore 那样把它公告出去(持久化接线就是靠这条通知落盘的)。 */

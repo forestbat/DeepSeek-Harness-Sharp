@@ -19,55 +19,20 @@ public sealed class SessionPayloadReadBackTests : IDisposable
     private const int EventCount = 400;
     private readonly List<string> _roots = [];
 
-    private string NewRoot()
-    {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-readback-{Guid.NewGuid():N}");
-        _roots.Add(dir);
-        return dir;
-    }
+    private string NewRoot() => TempTree.CreateTracked(_roots, "dsh-readback");
 
     public void Dispose()
     {
-        foreach (var root in _roots)
-        {
-            try
-            {
-                Directory.Delete(root, recursive: true);
-            }
-            catch (IOException)
-            {
-            }
-        }
+        TempTree.DeleteAll(_roots);
     }
 
-    private static SessionHeader NewHeader()
-    {
-        var id = SessionId.Create(Guid.NewGuid().ToString("N"));
-        return new SessionHeader
-        {
-            Version = SessionHeader.SessionFormatVersion,
-            Id = id,
-            CreatedAt = 1700000000000,
-            Cwd = TestCwd,
-            IsSeeded = false,
-        };
-    }
+    private static SessionHeader NewHeader() => SessionLogFixture.Header(TestCwd);
 
     /**
      * 造一份"打开时基本用不到负载"的日志: 安全决策审计(占真实语料九成以上)与 chunk。
      * 这两类既不是 surface-eligible、也不参与折叠, 所以它们必然走回读 —— 用它才能钉住回读这条路。
      */
-    private static List<SessionEvent> BuildEvents(int count)
-        =>
-        [
-            .. Enumerable.Range(0, count).Select(index => new SessionEvent
-            {
-                Type = SessionEventTypes.AssistantChunk,
-                Seq = index,
-                Time = 1700000000000 + index,
-                Data = new AssistantChunkPayload(1, index % 3, new StreamChunk.TextDelta(0, $"tok{index}")),
-            }),
-        ];
+    private static List<SessionEvent> BuildEvents(int count) => SessionLogFixture.ChunkEvents(count);
 
     private static string WriteLog(string root, SessionHeader header, int count)
     {

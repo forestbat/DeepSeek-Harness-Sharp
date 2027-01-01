@@ -76,6 +76,9 @@ public sealed class LspClientSession : ILspRequestChannel, IAsyncDisposable
 
     public Task<string> StandardError => _standardError;
 
+    /** 底层连接仍开着(服务器进程还活着): 连接一旦关闭, 这个会话就不能再复用, 由工作区换一份新进程。 */
+    public bool IsAlive => !_connection.Closed.IsCompleted;
+
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
         if (_initialized)

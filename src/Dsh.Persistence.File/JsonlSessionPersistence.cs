@@ -626,13 +626,13 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         var sizes = new long[layout.Count - 1];
         for (var slot = 1; slot < layout.Count; slot += 1)
             sizes[slot - 1] = layout[slot].PlaintextBytes;
-        return sizes.Length > PackedFrameCount(sizes, budget);
+        return sizes.Length > SessionFrameWriter.PackedFrameCount(sizes, budget);
     }
 
     private static bool NeedsMerging(IReadOnlyList<FrameEntry> frames, ReadOnlySpan<long> sizes, long budget)
         => sizes.Length > 1
             && HasSingleEventMajority(frames, static frame => frame.EventCount)
-            && sizes.Length > PackedFrameCount(sizes, budget);
+            && sizes.Length > SessionFrameWriter.PackedFrameCount(sizes, budget);
 
     private static bool HasSingleEventMajority<T>(IReadOnlyList<T> frames, Func<T, int> eventCount)
     {
@@ -648,35 +648,6 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
                 single += 1;
         }
         return single > multi;
-    }
-
-    /**
-     * 按写入方的打包规则数一遍: 预算内的帧累加, 再加一帧就超预算时封帧; 单帧超预算的原样单独成帧。
-     */
-    private static long PackedFrameCount(ReadOnlySpan<long> sizes, long budget)
-    {
-        var frames = 0L;
-        var pending = 0L;
-        foreach (var size in sizes)
-        {
-            if (size > budget)
-            {
-                if (pending > 0)
-                {
-                    frames += 1;
-                    pending = 0;
-                }
-                frames += 1;
-                continue;
-            }
-            if (pending > 0 && pending + size > budget)
-            {
-                frames += 1;
-                pending = 0;
-            }
-            pending += size;
-        }
-        return pending > 0 ? frames + 1 : frames;
     }
 
     private void WarnReframeFailed(StoredLog stored, Exception error)
@@ -780,7 +751,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     }
 
     /**
-     * 只扫正文事件(全文索引专用): zstd 日志逐帧交给正文扫描器(复用解压缓冲), chunk 打包行只看前缀就跳过。
+     * 只扫正文事件(全文索引专用): zstd 日志逐帧交给记录扫描器(复用解压缓冲), 其余类型的记录只看前缀就跳过。
      * 明文(未压缩)日志没有帧视图, 退回整份解析再筛(只在测试与旧日志上走)。
      */
     public SessionTextScan? ScanTextEvents(SessionId id, long fromSeq, long? toSeqExclusive = null,
@@ -795,9 +766,14 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             var entries = new List<SessionTextEntry>();
             if (to > from)
             {
-                var scanner = new SessionTextScanner();
+                var scanner = new SessionRecordScanner(SessionEventTypes.SearchableTextTypes);
                 foreach (var frame in frames.ReadFrames(from, checked((int)(to - from))))
-                    scanner.Scan(frame.Bytes, from, to, entries, cancellationToken);
+                    scanner.Scan(frame.Bytes, from, to, sessionEvent =>
+                    {
+                        var text = SessionEventText.Of(sessionEvent.Data);
+                        if (text.Length > 0)
+                            entries.Add(new SessionTextEntry(sessionEvent.Seq, sessionEvent.Type, text));
+                    }, cancellationToken);
             }
             return new SessionTextScan(entries, total);
         }
@@ -808,6 +784,38 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         var end = Math.Clamp(toSeqExclusive ?? stored.Events.Count, 0, stored.Events.Count);
         return new SessionTextScan(
             SessionEventText.EntriesOf(stored.Events.Where(sessionEvent => sessionEvent.Seq >= fromSeq && sessionEvent.Seq < end)),
+            stored.Events.Count);
+    }
+
+    /**
+     * 只扫用户消息与回退记录(时间轴专用): zstd 日志逐帧交给记录扫描器, 其余类型的记录只看前缀就跳过。
+     * 明文(未压缩)日志没有帧视图, 退回整份解析再筛(只在测试与旧日志上走)。
+     */
+    public SessionTimelineScan? ScanTimelineEvents(SessionId id, long toSeqExclusive,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureRootEncoding();
+        if (TryReadLogFrames(id) is { } frames)
+        {
+            var total = frames.TotalEventCount;
+            var to = Math.Clamp(toSeqExclusive, 0, total);
+            var events = new List<SessionEvent>();
+            if (to > 0)
+            {
+                var scanner = new SessionRecordScanner(SessionEventTypes.UserMessage, SessionEventTypes.SessionRevert);
+                foreach (var frame in frames.ReadFrames(0, checked((int)to)))
+                    scanner.ScanOwned(frame.Bytes, 0, to, events, cancellationToken);
+            }
+            return new SessionTimelineScan(events, total);
+        }
+        var path = FindLog(id);
+        if (path is null)
+            return null;
+        var stored = ReadStoredLog(path, id);
+        var end = Math.Clamp(toSeqExclusive, 0, stored.Events.Count);
+        return new SessionTimelineScan(
+            [.. stored.Events.Where(sessionEvent => sessionEvent.Seq < end
+                && sessionEvent.Type is SessionEventTypes.UserMessage or SessionEventTypes.SessionRevert)],
             stored.Events.Count);
     }
 

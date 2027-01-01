@@ -50,7 +50,8 @@ public sealed class LspDataLanguageTests
     [Fact]
     public async Task HtmlDom_BuildsTheTreeTheBrowserWouldBuild()
     {
-        var (path, cleanup) = Fixture(
+        using var workspace = TestLspWorkspace.Create(
+            "lsp-data",
             "page.html",
             """
             <!doctype html>
@@ -58,55 +59,53 @@ public sealed class LspDataLanguageTests
             <body><button id="go" class="primary" aria-label="Start">Run</button><p hidden>x</p></body>
             </html>
             """);
-        using (cleanup)
-        {
-            var result = await RunAsync(
-                new HtmlLanguageTools(),
-                "html_dom",
-                $$"""{"path":{{JsonSerializer.Serialize(path)}}}""");
 
-            Assert.Equal("probe", result["title"]!.GetValue<string>());
-            Assert.Contains(result["ids"]!.AsArray(), id => id!.GetValue<string>() == "go");
-            var body = result["root"]!["children"]!.AsArray()
-                .First(child => child!["tag"]!.GetValue<string>() == "body")!;
-            var button = body["children"]!.AsArray()
-                .First(child => child!["tag"]!.GetValue<string>() == "button")!;
-            Assert.Equal("Start", button["accessibleName"]!.GetValue<string>());
-            Assert.Equal("primary", button["classes"]!.AsArray()[0]!.GetValue<string>());
-        }
+        var result = await RunAsync(
+            new HtmlLanguageTools(),
+            "html_dom",
+            $$"""{"path":{{JsonSerializer.Serialize(workspace.SourcePath)}}}""");
+
+        Assert.Equal("probe", result["title"]!.GetValue<string>());
+        Assert.Contains(result["ids"]!.AsArray(), id => id!.GetValue<string>() == "go");
+        var body = result["root"]!["children"]!.AsArray()
+            .First(child => child!["tag"]!.GetValue<string>() == "body")!;
+        var button = body["children"]!.AsArray()
+            .First(child => child!["tag"]!.GetValue<string>() == "button")!;
+        Assert.Equal("Start", button["accessibleName"]!.GetValue<string>());
+        Assert.Equal("primary", button["classes"]!.AsArray()[0]!.GetValue<string>());
     }
 
     [Fact]
     public async Task CssRules_ReportSelectorAndSpecificity()
     {
-        var (path, cleanup) = Fixture(
+        using var workspace = TestLspWorkspace.Create(
+            "lsp-data",
             "style.css",
             """
             #main .card { color: red; padding: 4px; }
             div { margin: 0; }
             @media (min-width: 40em) { .card { color: blue; } }
             """);
-        using (cleanup)
-        {
-            var result = await RunAsync(
-                new CssLanguageTools(),
-                "css_rules",
-                $$"""{"path":{{JsonSerializer.Serialize(path)}}}""");
 
-            var rules = result["rules"]!.AsArray();
-            Assert.Equal(3, rules.Count);
-            Assert.Equal("#main .card", rules[0]!["selector"]!.GetValue<string>());
-            Assert.Equal("1,1,0", rules[0]!["specificity"]!.GetValue<string>());
-            // AngleSharp 把颜色规范成 rgba 形式。
-            Assert.StartsWith("rgba(255, 0, 0", rules[0]!["declarations"]!["color"]!.GetValue<string>(), StringComparison.Ordinal);
-            Assert.StartsWith("rgba(0, 0, 255", rules[2]!["declarations"]!["color"]!.GetValue<string>(), StringComparison.Ordinal);
-        }
+        var result = await RunAsync(
+            new CssLanguageTools(),
+            "css_rules",
+            $$"""{"path":{{JsonSerializer.Serialize(workspace.SourcePath)}}}""");
+
+        var rules = result["rules"]!.AsArray();
+        Assert.Equal(3, rules.Count);
+        Assert.Equal("#main .card", rules[0]!["selector"]!.GetValue<string>());
+        Assert.Equal("1,1,0", rules[0]!["specificity"]!.GetValue<string>());
+        // AngleSharp 把颜色规范成 rgba 形式。
+        Assert.StartsWith("rgba(255, 0, 0", rules[0]!["declarations"]!["color"]!.GetValue<string>(), StringComparison.Ordinal);
+        Assert.StartsWith("rgba(0, 0, 255", rules[2]!["declarations"]!["color"]!.GetValue<string>(), StringComparison.Ordinal);
     }
 
     [Fact]
     public async Task MarkdownOutline_NestsHeadingsAndFlagsBrokenLinks()
     {
-        var (path, cleanup) = Fixture(
+        using var workspace = TestLspWorkspace.Create(
+            "lsp-data",
             "readme.md",
             """
             # Title
@@ -119,97 +118,92 @@ public sealed class LspDataLanguageTests
             var x = 1;
             ```
             """);
-        using (cleanup)
-        {
-            var result = await RunAsync(
-                new MarkdownLanguageTools(),
-                "markdown_outline",
-                $$"""{"path":{{JsonSerializer.Serialize(path)}}}""");
 
-            var headings = result["headings"]!.AsArray();
-            Assert.Equal(2, headings.Count);
-            Assert.Equal("Usage", headings[1]!["text"]!.GetValue<string>());
-            Assert.Equal("title", headings[1]!["parent"]!.GetValue<string>());
-            Assert.Equal("csharp", result["codeBlocks"]!.AsArray()[0]!["language"]!.GetValue<string>());
-            Assert.Equal("missing.md", result["brokenLinks"]!.AsArray()[0]!.GetValue<string>());
-        }
+        var result = await RunAsync(
+            new MarkdownLanguageTools(),
+            "markdown_outline",
+            $$"""{"path":{{JsonSerializer.Serialize(workspace.SourcePath)}}}""");
+
+        var headings = result["headings"]!.AsArray();
+        Assert.Equal(2, headings.Count);
+        Assert.Equal("Usage", headings[1]!["text"]!.GetValue<string>());
+        Assert.Equal("title", headings[1]!["parent"]!.GetValue<string>());
+        Assert.Equal("csharp", result["codeBlocks"]!.AsArray()[0]!["language"]!.GetValue<string>());
+        Assert.Equal("missing.md", result["brokenLinks"]!.AsArray()[0]!.GetValue<string>());
     }
 
     [Fact]
     public async Task JsonSchema_InfersAnObjectShapeWithRequiredKeys()
     {
-        var (path, cleanup) = Fixture(
+        using var workspace = TestLspWorkspace.Create(
+            "lsp-data",
             "config.json",
             """{"name":"dsh","version":2,"tags":["a","b"],"nested":{"on":true}}""");
-        using (cleanup)
-        {
-            var result = await RunAsync(
-                new JsonLanguageTools(),
-                "json_schema",
-                $$"""{"path":{{JsonSerializer.Serialize(path)}}}""");
 
-            var schema = result["schema"]!;
-            Assert.Equal("object", schema["type"]!.GetValue<string>());
-            Assert.Equal("string", schema["properties"]!["name"]!["type"]!.GetValue<string>());
-            Assert.Equal("integer", schema["properties"]!["version"]!["type"]!.GetValue<string>());
-            Assert.Equal("array", schema["properties"]!["tags"]!["type"]!.GetValue<string>());
-            Assert.Equal("boolean", schema["properties"]!["nested"]!["properties"]!["on"]!["type"]!.GetValue<string>());
-        }
+        var result = await RunAsync(
+            new JsonLanguageTools(),
+            "json_schema",
+            $$"""{"path":{{JsonSerializer.Serialize(workspace.SourcePath)}}}""");
+
+        var schema = result["schema"]!;
+        Assert.Equal("object", schema["type"]!.GetValue<string>());
+        Assert.Equal("string", schema["properties"]!["name"]!["type"]!.GetValue<string>());
+        Assert.Equal("integer", schema["properties"]!["version"]!["type"]!.GetValue<string>());
+        Assert.Equal("array", schema["properties"]!["tags"]!["type"]!.GetValue<string>());
+        Assert.Equal("boolean", schema["properties"]!["nested"]!["properties"]!["on"]!["type"]!.GetValue<string>());
     }
 
     [Fact]
     public async Task JsonSchema_ReportsEveryMismatchAgainstAGivenSchema()
     {
-        var (path, cleanup) = Fixture("payload.json", """{"name":1}""");
-        var (schemaPath, schemaCleanup) = Fixture(
-            "payload.schema.json",
-            """{"type":"object","required":["name","size"],"properties":{"name":{"type":"string"}}}""");
-        using (cleanup)
-        using (schemaCleanup)
-        {
-            var result = await RunAsync(
-                new JsonLanguageTools(),
-                "json_schema",
-                $$"""{"path":{{JsonSerializer.Serialize(path)}},"schema_path":{{JsonSerializer.Serialize(schemaPath)}}}""");
+        using var workspace = TestLspWorkspace.Create(
+            "lsp-data",
+            "payload.json",
+            """{"name":1}""",
+            ("payload.schema.json", """{"type":"object","required":["name","size"],"properties":{"name":{"type":"string"}}}"""));
 
-            Assert.False(result["valid"]!.GetValue<bool>());
-            var violations = result["violations"]!.AsArray().Select(node => node!.GetValue<string>()).ToArray();
-            Assert.Contains(violations, violation => violation.Contains("expected string", StringComparison.Ordinal));
-            Assert.Contains(violations, violation => violation.Contains("missing required property 'size'", StringComparison.Ordinal));
-        }
+        var result = await RunAsync(
+            new JsonLanguageTools(),
+            "json_schema",
+            $$"""{"path":{{JsonSerializer.Serialize(workspace.SourcePath)}},"schema_path":{{JsonSerializer.Serialize(workspace.PathOf("payload.schema.json"))}}}""");
+
+        Assert.False(result["valid"]!.GetValue<bool>());
+        var violations = result["violations"]!.AsArray().Select(node => node!.GetValue<string>()).ToArray();
+        Assert.Contains(violations, violation => violation.Contains("expected string", StringComparison.Ordinal));
+        Assert.Contains(violations, violation => violation.Contains("missing required property 'size'", StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task XmlTree_ResolvesNamespacesAndElementPaths()
     {
-        var (path, cleanup) = Fixture(
+        using var workspace = TestLspWorkspace.Create(
+            "lsp-data",
             "document.xml",
             """<root xmlns="urn:dsh" id="1"><item name="a"/><item name="b"/></root>""");
-        using (cleanup)
-        {
-            var result = await RunAsync(
-                new XmlLanguageTools(),
-                "xml_tree",
-                $$"""{"path":{{JsonSerializer.Serialize(path)}}}""");
 
-            var root = result["root"]!;
-            Assert.Equal("root", root["name"]!.GetValue<string>());
-            Assert.Equal("urn:dsh", root["namespace"]!.GetValue<string>());
-            Assert.Equal("1", root["attributes"]!["id"]!.GetValue<string>());
-            var items = root["children"]!.AsArray();
-            Assert.Equal(2, items.Count);
-            Assert.Equal("/root/item[0]", items[0]!["path"]!.GetValue<string>());
-            Assert.Equal("/root/item[1]", items[1]!["path"]!.GetValue<string>());
-        }
+        var result = await RunAsync(
+            new XmlLanguageTools(),
+            "xml_tree",
+            $$"""{"path":{{JsonSerializer.Serialize(workspace.SourcePath)}}}""");
+
+        var root = result["root"]!;
+        Assert.Equal("root", root["name"]!.GetValue<string>());
+        Assert.Equal("urn:dsh", root["namespace"]!.GetValue<string>());
+        Assert.Equal("1", root["attributes"]!["id"]!.GetValue<string>());
+        var items = root["children"]!.AsArray();
+        Assert.Equal(2, items.Count);
+        Assert.Equal("/root/item[0]", items[0]!["path"]!.GetValue<string>());
+        Assert.Equal("/root/item[1]", items[1]!["path"]!.GetValue<string>());
     }
 
     [Fact]
     public async Task XmlValidate_ListsSchemaErrors()
     {
-        var (path, cleanup) = Fixture("value.xml", "<root><count>many</count></root>");
-        var (schemaPath, schemaCleanup) = Fixture(
-            "value.xsd",
-            """
+        using var workspace = TestLspWorkspace.Create(
+            "lsp-data",
+            "value.xml",
+            "<root><count>many</count></root>",
+            ("value.xsd", """
             <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
               <xs:element name="root">
                 <xs:complexType><xs:sequence>
@@ -217,18 +211,15 @@ public sealed class LspDataLanguageTests
                 </xs:sequence></xs:complexType>
               </xs:element>
             </xs:schema>
-            """);
-        using (cleanup)
-        using (schemaCleanup)
-        {
-            var result = await RunAsync(
-                new XmlLanguageTools(),
-                "xml_validate",
-                $$"""{"path":{{JsonSerializer.Serialize(path)}},"schema_path":{{JsonSerializer.Serialize(schemaPath)}}}""");
+            """));
 
-            Assert.False(result["valid"]!.GetValue<bool>());
-            Assert.NotEmpty(result["errors"]!.AsArray());
-        }
+        var result = await RunAsync(
+            new XmlLanguageTools(),
+            "xml_validate",
+            $$"""{"path":{{JsonSerializer.Serialize(workspace.SourcePath)}},"schema_path":{{JsonSerializer.Serialize(workspace.PathOf("value.xsd"))}}}""");
+
+        Assert.False(result["valid"]!.GetValue<bool>());
+        Assert.NotEmpty(result["errors"]!.AsArray());
     }
 
     [Fact]

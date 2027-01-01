@@ -36,7 +36,7 @@ internal sealed class AccountTempHome : IDisposable
 {
     public AccountTempHome()
     {
-        Root = Path.Combine(Path.GetTempPath(), $"dsh-account-{Guid.NewGuid():N}");
+        Root = TempTree.CreateDirectory("dsh-account");
         Directory.CreateDirectory(Root);
         Home = HarnessHome.Resolve(Root);
     }

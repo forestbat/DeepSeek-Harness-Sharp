@@ -396,12 +396,7 @@ public sealed class ExecutionBackendsRegressionTests
     public async Task F10_RemoteSubagent_EnforcesMaxDepth_AndRejectsUnsupportedCapabilities()
     {
         var ctx = new Context();
-        var sessions = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        _ = new LlmRuntime(ctx);
-        _ = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (sessions, _, _, _) = TestAgentRuntime.Compose(ctx);
         var subagents = new SubagentRuntime(ctx);
         using var spawnReg = SubagentInProcessProviders.RegisterSpawn(ctx);
 
@@ -459,12 +454,7 @@ public sealed class ExecutionBackendsRegressionTests
     public async Task F19_RemoteSubagent_CancelAndSteerReachActiveRemoteHandle()
     {
         var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        _ = new LlmRuntime(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (_, _, _, agents) = TestAgentRuntime.Compose(ctx);
         var subagents = new SubagentRuntime(ctx);
         using var spawnReg = SubagentInProcessProviders.RegisterSpawn(ctx);
 
@@ -583,12 +573,7 @@ public sealed class ExecutionBackendsRegressionTests
     public async Task F20_WorkflowAndSubagent_PollUntilCompleted_AndDoNotTreatSummaryAsOutput()
     {
         var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        _ = new LlmRuntime(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (_, _, _, agents) = TestAgentRuntime.Compose(ctx);
         _ = ApprovalService.Register(ctx);
         var subagents = new SubagentRuntime(ctx);
         using var subprocess = new SubprocessService(ctx);
@@ -1264,12 +1249,7 @@ public sealed class ExecutionBackendsRegressionTests
 
         // 3. SubagentRuntime and WorkflowRunHost propagate DelegationDepth/EnforceDelegationDepth/AgentOptions.
         var ctx = new Context();
-        var sessions = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        _ = new LlmRuntime(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (sessions, _, _, agents) = TestAgentRuntime.Compose(ctx);
         var subagents = new SubagentRuntime(ctx);
         using var spawn = SubagentInProcessProviders.RegisterSpawn(ctx);
 
@@ -1391,12 +1371,7 @@ public sealed class ExecutionBackendsRegressionTests
 
         // 3. WorkflowRunHost cancels remote handle on abort and maps Cancelled/Failed outcomes.
         var wfCtx = new Context();
-        _ = new SessionStore(wfCtx);
-        _ = new SystemPrompt(wfCtx, new SystemPromptConfig());
-        _ = new ToolRuntime(wfCtx);
-        _ = new LlmRuntime(wfCtx);
-        var wfAgents = new AgentRegistry(wfCtx);
-        _ = new AgentLoop(wfCtx);
+        var (_, _, _, wfAgents) = TestAgentRuntime.Compose(wfCtx);
         var wfSubagents = new SubagentRuntime(wfCtx);
         using var wfSpawn = SubagentInProcessProviders.RegisterSpawn(wfCtx);
         var wfParent = (await wfAgents.Create(new CreateAgentOptions(
@@ -2331,12 +2306,7 @@ public sealed class ExecutionBackendsRegressionTests
 
         // 2. Workflow remote agent() rejects Schema fail-closed matching README ("结构化输出仅限本机执行").
         var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        _ = new LlmRuntime(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (_, _, _, agents) = TestAgentRuntime.Compose(ctx);
         _ = ApprovalService.Register(ctx);
         var subagents = new SubagentRuntime(ctx);
         using var subprocess = new SubprocessService(ctx);
@@ -2531,12 +2501,7 @@ public sealed class ExecutionBackendsRegressionTests
     public async Task R4_WorkflowExecution_PreservesUnsupportedOptionCode_WhenRemoteSchemaOrModelOverrideRejected()
     {
         var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        _ = new LlmRuntime(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (_, _, _, agents) = TestAgentRuntime.Compose(ctx);
         _ = ApprovalService.Register(ctx);
         _ = new SubagentRuntime(ctx);
         using var subprocess = new SubprocessService(ctx);
@@ -2753,12 +2718,7 @@ public sealed class ExecutionBackendsRegressionTests
     public async Task R4_RemoteSteer_StartupFailureOrTimeout_FailsInsteadOfReportingDelivered_AndLateHandleIsCleanedUp()
     {
         var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        _ = new LlmRuntime(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
+        var (_, _, _, agents) = TestAgentRuntime.Compose(ctx);
         _ = ApprovalService.Register(ctx);
         var subagents = new SubagentRuntime(ctx);
         using var spawn = SubagentInProcessProviders.RegisterSpawn(ctx);

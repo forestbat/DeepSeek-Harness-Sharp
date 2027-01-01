@@ -9,8 +9,7 @@ public sealed class PluginDiscoveryTests
     {
         var source = Path.Combine(AppContext.BaseDirectory, "Dsh.Goal.dll");
         Assert.True(File.Exists(source), $"missing build output: {source}");
-        var folder = Path.Combine(Path.GetTempPath(), $"dsh-plugin-folder-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(folder);
+        var folder = TempTree.CreateDirectory("dsh-plugin-folder");
         try
         {
             ScanAndUnload(source, folder);

@@ -105,6 +105,8 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
                 BindAllInterfaces: string.Equals(shareSettings.ListenScope, HostShareSettings.LanScope, StringComparison.OrdinalIgnoreCase),
                 ListenScope: shareSettings.ListenScope), cancellationToken).ConfigureAwait(false);
         }
+        // 后台把各会话的日志收拾一遍(碎帧合并成粗帧)不在这里做: 它会与"刚启动后的第一次打开"抢库与盘,
+        // 而那时用户正等着看内容。收拾由打开会话(空闲时)与会话关闭触发。
         return backend;
     }
 

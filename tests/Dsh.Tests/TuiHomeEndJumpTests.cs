@@ -71,30 +71,16 @@ public sealed class TuiHomeEndJumpTests
     /** 一份会话: 窗口化打开 → 翻到中段 → 反复 Home/End, 每一次都计时并核对落点。 */
     private static async Task<string?> JumpAsync(string root, TuiHistoryAcceptanceTests.Pick pick, List<string> failures)
     {
-        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
-        TuiHistoryAcceptanceTests.Seed(environment.App.Home, root, pick);
-        await using var restarted = await environment.RestartAsync();
-        var agents = restarted.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         using var budget = new CancellationTokenSource(PerSessionBudget);
-        var handle = await agents.Resume(
-            new ResumeAgentOptions(SessionId.Create(pick.Id), new AgentOptions("test", "test-model")),
-            budget.Token);
-        var agent = (AgentLoopAgent)handle.Agent;
-        // 与翻页验收同一条前置: 先折出检查点再重进, 让会话真的按窗口化恢复(前缀按页读)。
-        agent.Session.AssertFullyFolded();
-        await restarted.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(agent.Session);
-        await using var windowed = await restarted.RestartAsync();
-        agents = windowed.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
-        handle = await agents.Resume(
-            new ResumeAgentOptions(SessionId.Create(pick.Id), new AgentOptions("test", "test-model")),
-            budget.Token);
-        agent = (AgentLoopAgent)handle.Agent;
+        // 与翻页验收同一条前置(TestTuiHistorySession): 先折出检查点再重进, 让会话真的按窗口化恢复(前缀按页读)。
+        await using var history = await TestTuiHistorySession.OpenCorpusAsync(root, pick, budget.Token);
+        var agent = history.Agent;
         Assert.True(agent.Session.ResidentFrom > 0,
             $"{pick.Id}: 期望窗口化恢复(前缀按页读), 实际 residentFrom={agent.Session.ResidentFrom}");
 
-        using var chat = new ChatWindow(windowed.App.Ctx, agent, windowed.App.Home);
+        using var chat = new ChatWindow(history.Windowed.App.Ctx, agent, history.Windowed.App.Home);
         var pane = chat.InputPane;
-        Draw(chat);
+        TuiFrame.Draw(chat);
         if (agent.Session.Seq == 0)
             return null;
 
@@ -102,7 +88,7 @@ public sealed class TuiHomeEndJumpTests
         for (var press = 0; press < ScrollToMiddlePresses && pane.HasOlderHistory; press += 1)
         {
             pane.HandleKey(new ConsoleKeyInfo('\0', ConsoleKey.PageUp, false, false, false));
-            Draw(chat);
+            TuiFrame.Draw(chat);
         }
 
         var times = new List<long>();
@@ -136,7 +122,7 @@ public sealed class TuiHomeEndJumpTests
             for (var press = 0; press < ScrollToMiddlePresses / 4 && pane.HasOlderHistory; press += 1)
             {
                 pane.HandleKey(new ConsoleKeyInfo('\0', ConsoleKey.PageUp, false, false, false));
-                Draw(chat);
+                TuiFrame.Draw(chat);
             }
         }
 
@@ -158,14 +144,8 @@ public sealed class TuiHomeEndJumpTests
     {
         var clock = Stopwatch.StartNew();
         pane.HandleKey(new ConsoleKeyInfo('\0', key, false, false, false));
-        Draw(chat);
+        TuiFrame.Draw(chat);
         return clock.ElapsedMilliseconds;
     }
 
-    private static void Draw(ChatWindow chat)
-    {
-        chat.DrainUi();
-        var grid = new CellGrid(100, 30);
-        chat.Draw(grid, LayoutEngine.Calculate(100, 30));
-    }
 }

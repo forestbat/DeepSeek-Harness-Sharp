@@ -111,10 +111,9 @@ public sealed class EditorReviewTests
         => session.Append(new ToolResultPayload(1, 1,
             MessageFactory.CreateToolResultMessage(ToolCallId.Create(Guid.NewGuid().ToString("N")), [new TextBlock("ok")], false)), new SurfaceOp.Append());
 
-    private static async Task WaitForPointAsync(CheckpointService checkpoints, string workspace, string sessionId)
-    {
-        const int pollMilliseconds = 20;
-        while (!checkpoints.PointsFor(workspace).Any(point => point.Session == sessionId))
-            await Task.Delay(pollMilliseconds, TestContext.Current.CancellationToken);
-    }
+    private static Task WaitForPointAsync(CheckpointService checkpoints, string workspace, string sessionId)
+        => TestWait.RequiredAsync(
+            () => checkpoints.PointsFor(workspace).Any(point => point.Session == sessionId),
+            TestContext.Current.CancellationToken, TimeSpan.FromSeconds(5), "checkpoint point was not recorded",
+            TimeSpan.FromMilliseconds(20));
 }

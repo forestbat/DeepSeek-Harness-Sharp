@@ -263,12 +263,7 @@ public sealed class AccountServiceTests
     }
 
 
-    private static async Task WaitForAsync(Func<bool> condition)
-    {
-        for (var attempt = 0; attempt < 400 && !condition(); attempt++)
-            await Task.Delay(5, TestContext.Current.CancellationToken);
-        Assert.True(condition(), "condition not reached in time");
-    }
+    private static Task WaitForAsync(Func<bool> condition) => TestWait.RequiredAsync(condition, TestContext.Current.CancellationToken, TimeSpan.FromMilliseconds(2000), "condition not reached in time", interval: TimeSpan.FromMilliseconds(5));
 
     private static AccountConfig Config() => new()
     {

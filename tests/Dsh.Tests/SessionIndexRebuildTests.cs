@@ -134,27 +134,12 @@ public sealed class SessionIndexRebuildTests : IDisposable
         Data = new StepStartPayload(1, seq),
     };
 
-    private string NewRoot()
-    {
-        var dir = Path.Combine(Path.GetTempPath(), $"dsh-index-rebuild-{Guid.NewGuid():N}");
-        _roots.Add(dir);
-        return dir;
-    }
+    private string NewRoot() => TempTree.CreateTracked(_roots, "dsh-index-rebuild");
 
-    private static SessionHeader NewHeader(string root) => new()
-    {
-        Version = SessionHeader.SessionFormatVersion,
-        Id = SessionId.Create(Guid.NewGuid().ToString("N")),
-        CreatedAt = 1_700_000_000_000,
-        Cwd = Path.Combine(root, "workspace"),
-        IsSeeded = false,
-    };
+    private static SessionHeader NewHeader(string root) => SessionLogFixture.HeaderIn(root);
 
     public void Dispose()
     {
-        foreach (var root in _roots)
-        {
-            try { Directory.Delete(root, recursive: true); } catch (IOException) { }
-        }
+        TempTree.DeleteAll(_roots);
     }
 }

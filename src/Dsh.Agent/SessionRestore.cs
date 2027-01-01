@@ -41,7 +41,8 @@ public static class SessionRestore
         var fullClosers = SessionRepair.InterruptedTurnClosers(persisted, handle.InheritedEventCount);
         var events = fullClosers.Count > 0 ? [.. persisted, .. fullClosers] : persisted;
         var restored = Session.FromRestore(id, events, handle.Header, handle.InheritedEventCount);
-        SaveCheckpointAfterFullRestore(persistence, id, restored, handle.Count);
+    // 已落盘条数就是刚读出来的那一段的条数: 再问一次 handle.Count 会把整份日志读第二遍。
+        SaveCheckpointAfterFullRestore(persistence, id, restored, persisted.Count);
         return restored;
     }
 

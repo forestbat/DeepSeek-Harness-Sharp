@@ -871,7 +871,7 @@ public sealed class ChannelsAndAutomationTests
         await using var router = new ExternalChannelRouter(harness.Ctx);
 
         var posted = new ConcurrentQueue<(string ChannelKey, ChannelOutboundMessage Message)>();
-        HttpClient CreateHttpClient() => new(new StubHttpHandler(async req =>
+        HttpClient CreateHttpClient() => new(new DelegateHttpHandler(async req =>
         {
             var body = await req.Content!.ReadAsStringAsync(Ct);
             using var doc = JsonDocument.Parse(body);
@@ -1532,7 +1532,7 @@ public sealed class ChannelsAndAutomationTests
         var outboundGateEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseOutboundGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        HttpClient CreateSlackClient() => new(new StubHttpHandler(async req =>
+        HttpClient CreateSlackClient() => new(new DelegateHttpHandler(async req =>
         {
             var payload = await req.Content!.ReadAsStringAsync(Ct);
             using var doc = JsonDocument.Parse(payload);
@@ -1672,7 +1672,7 @@ public sealed class ChannelsAndAutomationTests
         var releaseOutbound = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var alwaysFail = false;
 
-        HttpClient CreateClient() => new(new StubHttpHandler(async _ =>
+        HttpClient CreateClient() => new(new DelegateHttpHandler(async _ =>
         {
             var attempt = Interlocked.Increment(ref attemptCount);
             if (blockNextOutbound)
@@ -2217,12 +2217,6 @@ public sealed class ChannelsAndAutomationTests
             posts.Enqueue(message);
             return Task.CompletedTask;
         }
-    }
-
-    private sealed class StubHttpHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-            => handler(request);
     }
 
     private sealed class LoopbackWebhookCapture : IAsyncDisposable

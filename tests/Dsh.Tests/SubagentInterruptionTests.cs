@@ -521,4 +521,320 @@ public class SubagentInterruptionTests
             control.Dispose();
         }
     }
+
+    private static Task WaitUntilAsync(Func<bool> condition, string because) => TestWait.ThrowOnTimeoutAsync(condition, TestContext.Current.CancellationToken, RunCompletionTimeout, because, interval: TimeSpan.FromMilliseconds(10));
+
+    private static string AssistantText(Session session)
+        => string.Concat(session.SnapshotEvents()
+            .Select(sessionEvent => sessionEvent.Data)
+            .OfType<AssistantMessagePayload>()
+            .SelectMany(payload => payload.Message.Content.OfType<TextBlock>())
+            .Select(block => block.Text));
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SendMessage_ToStoppedChild_ResumesFromItsSession(bool background)
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var call = 0;
+        using var fixture = Fixture.Create((_, ct) =>
+        {
+            var request = Interlocked.Increment(ref call);
+            return request == 1
+                ? StreamOf(
+                    [
+                        new StreamChunk.BlockStart(0, "text"),
+                        new StreamChunk.TextDelta(0, "working"),
+                    ],
+                    started, blockAfterPrefix: true, ct)
+                : StreamOf(
+                    [
+                        new StreamChunk.BlockStart(0, "text"),
+                        new StreamChunk.TextDelta(0, "resumed final"),
+                        new StreamChunk.BlockEnd(0, new TextBlock("resumed final")),
+                        new StreamChunk.Finish(new FinishReason.Stop()),
+                    ],
+                    null, blockAfterPrefix: false, ct);
+        });
+        var control = SubagentControlTools.Apply(fixture.Ctx);
+        try
+        {
+            var parent = await fixture.CreateParent($"session-parent-resume-{background}");
+            var run = await fixture.Subagents.StartAsync("spawn", new SubagentStartRequest
+            {
+                Label = "resumed run",
+                Prompt = [new TextBlock("initial work")],
+                Parent = parent,
+                Signal = default,
+                Background = background,
+            });
+            await started.Task.WaitAsync(RunCompletionTimeout, TestContext.Current.CancellationToken);
+
+            var interrupted = await fixture.Tools.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create("call-interrupt-resume"),
+                Name = SubagentControlTools.InterruptAgentToolName,
+                Arguments = JsonDocument.Parse($$"""{"childId":"{{run.Id.Value}}"}""").RootElement,
+                Agent = parent,
+                Signal = default,
+            });
+            Assert.IsType<ToolExecutionResult.Success>(interrupted);
+            var stopped = await run.Result.WaitAsync(RunCompletionTimeout, TestContext.Current.CancellationToken);
+            Assert.Equal(SubagentStopReason.Aborted, stopped.StopReason);
+            await run.DisposeAsync();
+
+            var sent = await fixture.Tools.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create("call-send-resume"),
+                Name = SubagentControlTools.SendMessageToolName,
+                Arguments = JsonDocument.Parse(
+                    $$"""{"content":"continue please","target":"child","childId":"{{run.Id.Value}}"}""").RootElement,
+                Agent = parent,
+                Signal = default,
+            });
+            var delivered = Assert.IsType<ToolExecutionResult.Success>(sent);
+            Assert.True(delivered.Value.GetProperty("delivered").GetBoolean());
+
+            await WaitUntilAsync(
+                () => fixture.Adapter.Requests.Count >= 2,
+                "resumed child never issued a second request");
+            var resumedRequest = fixture.Adapter.Requests[1];
+            Assert.Contains(resumedRequest.Messages, message =>
+                message.Role == MessageRole.User
+                && message.Content.OfType<TextBlock>().Any(block => block.Text == "initial work"));
+            Assert.Contains(resumedRequest.Messages, message =>
+                message.Role == MessageRole.User
+                && message.Content.OfType<TextBlock>().Any(block => block.Text == "continue please"));
+
+            await WaitUntilAsync(
+                () => fixture.Subagents.GetLive(run.Id) is null,
+                "resumed child never settled");
+            Assert.Equal(2, fixture.Adapter.Requests.Count);
+            var child = fixture.Sessions.Get(run.Id);
+            Assert.NotNull(child);
+            Assert.Contains("resumed final", AssistantText(child), StringComparison.Ordinal);
+        }
+        finally
+        {
+            control.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task SendMessage_ToCompletedChild_ResumesFromItsSession()
+    {
+        var call = 0;
+        using var fixture = Fixture.Create((_, ct) =>
+        {
+            var request = Interlocked.Increment(ref call);
+            var text = request == 1 ? "first answer" : "continued answer";
+            return StreamOf(
+                [
+                    new StreamChunk.BlockStart(0, "text"),
+                    new StreamChunk.TextDelta(0, text),
+                    new StreamChunk.BlockEnd(0, new TextBlock(text)),
+                    new StreamChunk.Finish(new FinishReason.Stop()),
+                ],
+                null, blockAfterPrefix: false, ct);
+        });
+        var control = SubagentControlTools.Apply(fixture.Ctx);
+        try
+        {
+            var parent = await fixture.CreateParent("session-parent-resume-completed");
+            var run = await fixture.Subagents.StartAsync("spawn", new SubagentStartRequest
+            {
+                Label = "completed run",
+                Prompt = [new TextBlock("first task")],
+                Parent = parent,
+                Signal = default,
+            });
+            var result = await run.Result.WaitAsync(RunCompletionTimeout, TestContext.Current.CancellationToken);
+            Assert.Equal(SubagentStopReason.Completed, result.StopReason);
+            await run.DisposeAsync();
+
+            var sent = await fixture.Tools.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create("call-send-completed"),
+                Name = SubagentControlTools.SendMessageToolName,
+                Arguments = JsonDocument.Parse(
+                    $$"""{"content":"one more thing","target":"child","childId":"{{run.Id.Value}}"}""").RootElement,
+                Agent = parent,
+                Signal = default,
+            });
+            var delivered = Assert.IsType<ToolExecutionResult.Success>(sent);
+            Assert.True(delivered.Value.GetProperty("delivered").GetBoolean());
+
+            await WaitUntilAsync(
+                () => fixture.Adapter.Requests.Count >= 2
+                    && fixture.Subagents.GetLive(run.Id) is null,
+                "completed child never resumed and settled");
+            var resumedRequest = fixture.Adapter.Requests[1];
+            Assert.Contains(resumedRequest.Messages, message =>
+                message.Role == MessageRole.Assistant
+                && message.Content.OfType<TextBlock>().Any(block => block.Text == "first answer"));
+            Assert.Contains(resumedRequest.Messages, message =>
+                message.Role == MessageRole.User
+                && message.Content.OfType<TextBlock>().Any(block => block.Text == "one more thing"));
+            Assert.Equal(2, fixture.Adapter.Requests.Count);
+            var child = fixture.Sessions.Get(run.Id);
+            Assert.NotNull(child);
+            Assert.Contains("continued answer", AssistantText(child), StringComparison.Ordinal);
+        }
+        finally
+        {
+            control.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task SendMessage_ToStoppedHeadlessChild_UpgradesAndResumes()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var call = 0;
+        using var fixture = Fixture.Create((_, ct) =>
+        {
+            var request = Interlocked.Increment(ref call);
+            return request == 1
+                ? StreamOf(
+                    [
+                        new StreamChunk.BlockStart(0, "text"),
+                        new StreamChunk.TextDelta(0, "working headless"),
+                    ],
+                    started, blockAfterPrefix: true, ct)
+                : StreamOf(
+                    [
+                        new StreamChunk.BlockStart(0, "text"),
+                        new StreamChunk.TextDelta(0, "headless resumed"),
+                        new StreamChunk.BlockEnd(0, new TextBlock("headless resumed")),
+                        new StreamChunk.Finish(new FinishReason.Stop()),
+                    ],
+                    null, blockAfterPrefix: false, ct);
+        });
+        var control = SubagentControlTools.Apply(fixture.Ctx);
+        try
+        {
+            var parent = await fixture.CreateParent("session-parent-headless-resume");
+            var storeSizeAfterParent = fixture.Sessions.List().Count;
+            var run = await fixture.Subagents.StartAsync("headless", new SubagentStartRequest
+            {
+                Label = "headless resume",
+                Prompt = [new TextBlock("work headless")],
+                Parent = parent,
+                Signal = default,
+            });
+            await started.Task.WaitAsync(RunCompletionTimeout, TestContext.Current.CancellationToken);
+
+            var interrupted = await fixture.Tools.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create("call-interrupt-headless-resume"),
+                Name = SubagentControlTools.InterruptAgentToolName,
+                Arguments = JsonDocument.Parse($$"""{"childId":"{{run.Id.Value}}"}""").RootElement,
+                Agent = parent,
+                Signal = default,
+            });
+            Assert.IsType<ToolExecutionResult.Success>(interrupted);
+            var stopped = await run.Result.WaitAsync(RunCompletionTimeout, TestContext.Current.CancellationToken);
+            Assert.Equal(SubagentStopReason.Aborted, stopped.StopReason);
+            await run.DisposeAsync();
+            Assert.Equal(storeSizeAfterParent, fixture.Sessions.List().Count);
+
+            var sent = await fixture.Tools.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create("call-send-headless-resume"),
+                Name = SubagentControlTools.SendMessageToolName,
+                Arguments = JsonDocument.Parse(
+                    $$"""{"content":"resume headless","target":"child","childId":"{{run.Id.Value}}"}""").RootElement,
+                Agent = parent,
+                Signal = default,
+            });
+            var delivered = Assert.IsType<ToolExecutionResult.Success>(sent);
+            Assert.True(delivered.Value.GetProperty("delivered").GetBoolean());
+            Assert.Equal(storeSizeAfterParent + 1, fixture.Sessions.List().Count);
+
+            await WaitUntilAsync(
+                () => fixture.Adapter.Requests.Count >= 2
+                    && fixture.Subagents.GetLive(run.Id) is null,
+                "resumed headless child never ran and settled");
+            Assert.Contains(fixture.Adapter.Requests[1].Messages, message =>
+                message.Role == MessageRole.User
+                && message.Content.OfType<TextBlock>().Any(block => block.Text == "resume headless"));
+            Assert.Equal(2, fixture.Adapter.Requests.Count);
+            var child = fixture.Sessions.Get(run.Id);
+            Assert.NotNull(child);
+            Assert.Contains("headless resumed", AssistantText(child), StringComparison.Ordinal);
+        }
+        finally
+        {
+            control.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task SendMessage_ToStoppedChild_ReappliesPersonaAndToolFilter()
+    {
+        var call = 0;
+        using var fixture = Fixture.Create((_, ct) =>
+        {
+            var request = Interlocked.Increment(ref call);
+            var text = request == 1 ? "first" : "second";
+            return StreamOf(
+                [
+                    new StreamChunk.BlockStart(0, "text"),
+                    new StreamChunk.TextDelta(0, text),
+                    new StreamChunk.BlockEnd(0, new TextBlock(text)),
+                    new StreamChunk.Finish(new FinishReason.Stop()),
+                ],
+                null, blockAfterPrefix: false, ct);
+        });
+        fixture.Tools.Register(new ToolDefinition
+        {
+            Name = "echo",
+            Description = "echo tool",
+            Parameters = new JsonObject(),
+            Output = new ToolOutputDefinition(new JsonObject(), (_, value) => [new TextBlock(value.ToString())]),
+            Execute = (_, _) => Task.FromResult<object?>(new { echo = true }),
+        });
+        var control = SubagentControlTools.Apply(fixture.Ctx);
+        try
+        {
+            var parent = await fixture.CreateParent("session-parent-resume-composition");
+            var run = await fixture.Subagents.StartAsync("spawn", new SubagentStartRequest
+            {
+                Label = "shaped child",
+                Prompt = [new TextBlock("work")],
+                Parent = parent,
+                Signal = default,
+                Persona = "You are the resumed research child.",
+                ToolFilter = new ToolRestriction(Deny: ["echo"]),
+            });
+            var result = await run.Result.WaitAsync(RunCompletionTimeout, TestContext.Current.CancellationToken);
+            Assert.Equal(SubagentStopReason.Completed, result.StopReason);
+            await run.DisposeAsync();
+
+            var sent = await fixture.Tools.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create("call-send-composition"),
+                Name = SubagentControlTools.SendMessageToolName,
+                Arguments = JsonDocument.Parse(
+                    $$"""{"content":"continue shaped","target":"child","childId":"{{run.Id.Value}}"}""").RootElement,
+                Agent = parent,
+                Signal = default,
+            });
+            Assert.IsType<ToolExecutionResult.Success>(sent);
+            await WaitUntilAsync(
+                () => fixture.Adapter.Requests.Count >= 2
+                    && fixture.Subagents.GetLive(run.Id) is null,
+                "shaped child never resumed and settled");
+            var resumedRequest = fixture.Adapter.Requests[1];
+            Assert.DoesNotContain(resumedRequest.Tools!, tool => tool.Name == "echo");
+            Assert.Contains(resumedRequest.Messages, message =>
+                message.Role == MessageRole.System
+                && message.Content.OfType<TextBlock>().Any(block => block.Text.Contains("You are the resumed research child.")));
+        }
+        finally
+        {
+            control.Dispose();
+        }
+    }
 }

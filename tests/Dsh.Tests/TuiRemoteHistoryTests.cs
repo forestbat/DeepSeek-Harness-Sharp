@@ -162,7 +162,7 @@ public sealed class TuiRemoteHistoryTests
             var paneMs = clock.ElapsedMilliseconds;
             var pane = chat.InputPane;
             clock.Restart();
-            Draw(chat);
+            TuiFrame.Draw(chat);
             var drawMs = clock.ElapsedMilliseconds;
             var openMs = sessionMs + paneMs + drawMs;
             // GC 暂停是进程级噪声(本用例刚重写过几百 MB 日志), 不属于"打开一份会话"的成本。
@@ -218,7 +218,7 @@ public sealed class TuiRemoteHistoryTests
                 await SettleAsync(chat, () => LineIndexesOf(pane, seq).Count > 0);
                 var settleMs = clock.ElapsedMilliseconds;
                 clock.Restart();
-                Draw(chat);
+                TuiFrame.Draw(chat);
                 var jumpDrawMs = clock.ElapsedMilliseconds;
                 var pauseMs = (long)(GC.GetTotalPauseDuration() - pauseBefore).TotalMilliseconds;
                 var elapsed = commandMs + settleMs + jumpDrawMs;
@@ -427,11 +427,6 @@ public sealed class TuiRemoteHistoryTests
     /** 转录全文: 只在需要打印诊断时拼一次, 不放进轮询判据里。 */
     private static string TranscriptOf(ChatPane pane) => string.Join("\n", pane.Renderer.SnapshotLines());
 
-    private static void Draw(ChatWindow chat)    {
-        chat.DrainUi();
-        var grid = new CellGrid(100, 30);
-        chat.Draw(grid, LayoutEngine.Calculate(100, 30));
-    }
 
     private static async Task SettleAsync(ChatWindow chat, Func<bool> ready)
     {

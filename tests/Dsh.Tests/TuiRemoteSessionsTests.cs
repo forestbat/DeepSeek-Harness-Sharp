@@ -69,15 +69,5 @@ public sealed class TuiRemoteSessionsTests
         Assert.Contains(listed, session => session.Id == forked);
     }
 
-    private static async Task WaitUntilAsync(Func<Task<bool>> condition, CancellationToken cancellationToken)
-    {
-        var deadline = DateTime.UtcNow + Timeout;
-        while (DateTime.UtcNow < deadline)
-        {
-            if (await condition())
-                return;
-            await Task.Delay(100, cancellationToken);
-        }
-        Assert.Fail("condition was not met before the deadline");
-    }
+    private static Task WaitUntilAsync(Func<Task<bool>> condition, CancellationToken cancellationToken) => TestWait.RequiredAsync(condition, cancellationToken, Timeout, "condition was not met before the deadline", interval: TimeSpan.FromMilliseconds(100));
 }

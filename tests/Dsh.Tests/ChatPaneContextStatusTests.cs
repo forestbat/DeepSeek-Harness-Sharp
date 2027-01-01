@@ -16,14 +16,12 @@ namespace Dsh.Tests;
 [Collection("TuiTheme")]
 public sealed class ChatPaneContextStatusTests : IDisposable
 {
-    private readonly string _homeDir = Path.Combine(
-        Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-homes"),
-        Guid.NewGuid().ToString("N"));
+    private readonly string _homeDir = TempTree.CreateDirectory("tui-context-status");
 
     [Fact]
     public async Task Status_ShowsContextOccupancy_AfterRequestAndUsage()
     {
-        var (ctx, agent, home) = await CreateAgent();
+        var (ctx, agent, home) = await TestTuiChatPane.OpenAsync(_homeDir, TestContext.Current.CancellationToken);
         using var chat = new ChatWindow(ctx, agent, home);
 
         agent.Session.Append(new RequestContextPayload("deepseek-official", "deepseek-v4-flash", 128_000));
@@ -37,7 +35,7 @@ public sealed class ChatPaneContextStatusTests : IDisposable
     [Fact]
     public async Task Status_KeepsReadyHint_AfterContextArrives()
     {
-        var (ctx, agent, home) = await CreateAgent();
+        var (ctx, agent, home) = await TestTuiChatPane.OpenAsync(_homeDir, TestContext.Current.CancellationToken);
         using var chat = new ChatWindow(ctx, agent, home);
 
         agent.Session.Append(new RequestContextPayload("deepseek-official", "deepseek-v4-flash", 128_000));
@@ -53,7 +51,7 @@ public sealed class ChatPaneContextStatusTests : IDisposable
     [Fact]
     public async Task Status_OmitsPercentage_WhenContextWindowMissing()
     {
-        var (ctx, agent, home) = await CreateAgent();
+        var (ctx, agent, home) = await TestTuiChatPane.OpenAsync(_homeDir, TestContext.Current.CancellationToken);
         using var chat = new ChatWindow(ctx, agent, home);
 
         agent.Session.Append(new RequestContextPayload("deepseek-official", "unknown-model", null));
@@ -70,7 +68,7 @@ public sealed class ChatPaneContextStatusTests : IDisposable
     [Fact]
     public async Task Status_Unchanged_WithoutUsage()
     {
-        var (ctx, agent, home) = await CreateAgent();
+        var (ctx, agent, home) = await TestTuiChatPane.OpenAsync(_homeDir, TestContext.Current.CancellationToken);
         using var chat = new ChatWindow(ctx, agent, home);
 
         Assert.DoesNotContain("上下文", chat.InputPane.StatusText, StringComparison.Ordinal);
@@ -80,7 +78,7 @@ public sealed class ChatPaneContextStatusTests : IDisposable
     [Fact]
     public async Task Status_AlsoUsesUsageFromAssistantMessage()
     {
-        var (ctx, agent, home) = await CreateAgent();
+        var (ctx, agent, home) = await TestTuiChatPane.OpenAsync(_homeDir, TestContext.Current.CancellationToken);
         using var chat = new ChatWindow(ctx, agent, home);
 
         agent.Session.Append(new RequestContextPayload("deepseek-official", "deepseek-v4-flash", 64_000));
@@ -94,22 +92,6 @@ public sealed class ChatPaneContextStatusTests : IDisposable
         chat.DrainUi();
 
         Assert.StartsWith("上下文 4.8k/64.0k", chat.InputPane.StatusText, StringComparison.Ordinal);
-    }
-
-    private async Task<(Context Ctx, AgentLoopAgent Agent, HarnessHome Home)> CreateAgent()
-    {
-        var ctx = new Context();
-        _ = new SessionStore(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
-        CommandsService.Register(ctx);
-        var handle = await agents.Create(new CreateAgentOptions(
-            SessionId.Create($"session-{Guid.NewGuid():N}"),
-            null,
-            new AgentOptions("deepseek-official", "deepseek-v4-flash")));
-        var agent = (AgentLoopAgent)handle.Agent;
-        await agent.WhenIdle();
-        return (ctx, agent, HarnessHome.Resolve(_homeDir));
     }
 
     public void Dispose() => TempTree.Delete(_homeDir);
