@@ -237,15 +237,62 @@ public sealed class LspCoordinateContractTests
         Assert.Equal("method_declaration", path[1]!["type"]!.GetValue<string>());
     }
 
-    /** diagnostics 与 types 用 wait_ms 等加载, capabilities 用 raw 显式要完整载荷。 */
+    /** 会报 pending 的工具都用同一组开关: wait_ms 等加载, capabilities 用 raw 显式要完整载荷。 */
     [Fact]
     public void WaitingAndRawPayload_AreExplicitOnTheSchema()
     {
         using var surface = LspTestSurface.ForLanguages();
-        foreach (var name in new[] { "diagnostics", "types" })
+        foreach (var name in new[] { "outline", "node", "symbol", "references", "hierarchy", "search", "refactor", "diagnostics", "types" })
         {
             Assert.True(surface.Tool(name).Parameters["properties"]!.AsObject().ContainsKey("wait_ms"), name);
         }
         Assert.True(surface.Tool("capabilities").Parameters["properties"]!.AsObject().ContainsKey("raw"));
+    }
+
+    /** 层级只展开一层: schema 不能留一个被忽略的 depth 开关。 */
+    [Fact]
+    public void Hierarchy_DoesNotAdvertiseAnUnusedDepthSwitch()
+    {
+        using var surface = LspTestSurface.ForLanguages();
+
+        Assert.False(surface.Tool("hierarchy").Parameters["properties"]!.AsObject().ContainsKey("depth"));
+    }
+
+    /** character 只在有 line 的点查询上有意义: 整文件工具不该挂一个没人读的列号。 */
+    [Fact]
+    public void LanguageTools_DoNotAdvertiseCharacterWithoutLine()
+    {
+        using var surface = LspTestSurface.ForPlugin();
+        var offenders = surface.Surface.Tools
+            .Where(tool => tool.Parameters["properties"] is { } properties
+                && properties.AsObject().ContainsKey("character")
+                && !properties.AsObject().ContainsKey("line"))
+            .Select(tool => tool.Name)
+            .ToArray();
+
+        Assert.Empty(offenders);
+    }
+
+    /** TypeScript / JavaScript 的 flow 只按起始位置定位函数: 不能再强制传被忽略的 end_*。 */
+    [Fact]
+    public void FlowTools_DoNotRequireUnusedRangeEnds()
+    {
+        using var surface = LspTestSurface.ForPlugin();
+        var flows = surface.Surface.Tools
+            .Where(tool => tool.Name.EndsWith("_flow", StringComparison.Ordinal))
+            .ToArray();
+        if (flows.Length == 0)
+            Assert.Skip("no language adapter exposes a flow tool");
+
+        foreach (var name in new[] { "typescript_flow", "javascript_flow" })
+        {
+            if (!surface.Names.Contains(name))
+                continue;
+            var required = surface.Tool(name).Parameters["required"]!.AsArray()
+                .Select(item => item!.GetValue<string>())
+                .ToArray();
+            Assert.DoesNotContain("end_line", required);
+            Assert.DoesNotContain("end_character", required);
+        }
     }
 }

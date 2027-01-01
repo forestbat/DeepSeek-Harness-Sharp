@@ -29,7 +29,7 @@ internal static class LspDiagnosticsTool
                     ["character"] = LspToolSupport.CharacterParameter(),
                     ["end_line"] = LspToolSupport.LineParameter("1-based last line of the range."),
                     ["end_character"] = LspToolSupport.CharacterParameter(),
-                    ["wait_ms"] = LspToolSupport.NumberParameter("Wait up to this many milliseconds for the server to finish loading before answering."),
+                    ["wait_ms"] = LspToolSupport.WaitParameter(),
                     ["min_severity"] = new JsonObject
                     {
                         ["type"] = "string",
@@ -112,15 +112,8 @@ internal static class LspDiagnosticsTool
         // 先起会话并拿到快照: 冷启动时还没有 progress 可等, 先等就会立刻返回 ready=false。
         var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var deadline = sharedDeadline ?? Environment.TickCount64 + waitMs;
-        while (waitMs > 0 && Environment.TickCount64 < deadline)
-        {
-            await workspace.WaitForPendingAsync(path, LspToolSupport.Remaining(deadline), call.Signal).ConfigureAwait(false);
-            // 等过之后再取一次快照: 服务器加载完成后诊断结果会变。
-            snapshot = await workspace.RefreshSnapshotAsync(path, call.Signal).ConfigureAwait(false);
-            // 刚打开文件时 progress 可能还没到; 刷新快照这一轮往返之后已能看到 pending, 继续等余下的预算。
-            if (workspace.PendingWork(path) is null)
-                break;
-        }
+        snapshot = await LspToolSupport.WaitForReadyAsync(workspace, path, snapshot, deadline, call.Signal)
+            .ConfigureAwait(false);
         var pending = workspace.PendingWork(path);
         var server = await workspace.GetDiagnosticsAsync(path, call.Signal).ConfigureAwait(false);
         var window = LspToolSupport.Window(args, snapshot.Document);

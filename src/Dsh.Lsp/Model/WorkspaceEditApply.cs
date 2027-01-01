@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 
 namespace Dsh.Lsp.Model;
 
@@ -23,7 +23,8 @@ public sealed record WorkspaceEditApplyResult(
     IReadOnlyList<DocumentEditResult> Documents,
     bool DryRun = false,
     bool Conflicted = false,
-    CommandExecutionResult? Command = null)
+    CommandExecutionResult? Command = null,
+    CommandFact? PendingCommand = null)
 {
     public bool IsValid => Documents.All(document => document.Issues.Count == 0)
         && Command?.Error is null;

@@ -423,7 +423,10 @@ public sealed class CollabRoomsTests
             return current switch
             {
                 1 => V050TestHelpers.TextSse("turn 1 reply"),
+                // Whitespace-only stop is an empty response: the agent loop retries it
+                // instead of completing the turn, so the retry produces turn 2's reply.
                 2 => V050TestHelpers.TextSse("   "),
+                3 => V050TestHelpers.TextSse("turn 2 reply"),
                 _ => V050TestHelpers.TextSse(longText),
             };
         }, ct);
@@ -454,22 +457,28 @@ public sealed class CollabRoomsTests
         await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
         Assert.Single(rooms.ReadMessagesFor(room.Id, owner.Id), m => m.SenderKind == PrincipalKind.Agent && m.Body == "turn 1 reply");
 
-        // Turn 2 produces whitespace-only assistant text -> must NOT reuse Turn 1 text or Summary fallback.
+        // Turn 2 first produces whitespace-only assistant text, which the agent loop
+        // retries as an empty response; the extracted reply must be the retry's own
+        // text, NOT Turn 1 text reused and NOT the Summary fallback.
         await rooms.PostMessageAsync(room.Id, owner, "@Scoped run turn 2", cancellationToken: ct);
-        await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 2, ct, timeoutMs: 5000);
+        await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 3, ct, timeoutMs: 5000);
         await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
-        Assert.Single(rooms.ReadMessagesFor(room.Id, owner.Id), m => m.SenderKind == PrincipalKind.Agent);
+        var turn2Replies = rooms.ReadMessagesFor(room.Id, owner.Id)
+            .Where(m => m.SenderKind == PrincipalKind.Agent)
+            .Select(m => m.Body)
+            .ToList();
+        Assert.Equal(["turn 1 reply", "turn 2 reply"], turn2Replies);
 
         // Turn 3 produces a multi-byte reply exceeding MaxMessageBytes -> truncated safely on UTF-8 boundary.
         var prompt3 = await rooms.PostMessageAsync(room.Id, owner, "@Scoped send long report", cancellationToken: ct);
-        await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 3, ct, timeoutMs: 5000);
+        await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 4, ct, timeoutMs: 5000);
         await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
 
         var replies = rooms.ReadMessagesFor(room.Id, owner.Id).Where(m => m.SenderKind == PrincipalKind.Agent).ToList();
-        Assert.Equal(2, replies.Count);
-        Assert.Equal(prompt3.Message.MessageId, replies[1].ReplyToMessageId);
-        Assert.EndsWith("... (truncated)", replies[1].Body, StringComparison.Ordinal);
-        Assert.True(Encoding.UTF8.GetByteCount(replies[1].Body) <= CollaborationRoomService.MaxMessageBytes);
+        Assert.Equal(3, replies.Count);
+        Assert.Equal(prompt3.Message.MessageId, replies[2].ReplyToMessageId);
+        Assert.EndsWith("... (truncated)", replies[2].Body, StringComparison.Ordinal);
+        Assert.True(Encoding.UTF8.GetByteCount(replies[2].Body) <= CollaborationRoomService.MaxMessageBytes);
     }
 
     [Fact]

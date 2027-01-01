@@ -24,6 +24,7 @@ internal static class LspSymbolTool
                     ["path"] = LspToolSupport.PathParameter(),
                     ["line"] = LspToolSupport.LineParameter(),
                     ["character"] = LspToolSupport.CharacterParameter(),
+                    ["wait_ms"] = LspToolSupport.WaitParameter(),
                 },
                 "path",
                 "line"),
@@ -38,7 +39,7 @@ internal static class LspSymbolTool
             .ConfigureAwait(false);
         var position = LspToolSupport.Anchor(args, document);
         var (workspace, _) = session.Resolve(args, call);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
+        var snapshot = await LspToolSupport.WaitForReadyAsync(workspace, path, args, call.Signal).ConfigureAwait(false);
         // 服务器还在加载时它对本文件答"没有符号", 与"这个符号不存在"无法区分: 那是状态, 不是结果。
         var pending = workspace.PendingWork(path);
         var symbols = await workspace.GetSymbolsAtAsync(path, position, null, call.Signal).ConfigureAwait(false);

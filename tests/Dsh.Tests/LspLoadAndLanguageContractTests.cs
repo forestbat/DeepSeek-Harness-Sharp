@@ -178,6 +178,36 @@ public sealed class LspLoadAndLanguageContractTests
         Assert.Null(tracker.PendingProjects);
     }
 
+    /** 按语言等待与按文件等待走同一条进度: search 以语言作锚点时也要能等到加载结束。 */
+    [Fact]
+    public async Task WaitForLanguagePending_WaitsUntilTheServerFinishesLoading()
+    {
+        var root = TempTree.CreateDirectory("lsp-wait-language");
+        try
+        {
+            var profile = LanguageCatalog.FindByLanguageId("csharp")
+                ?? throw new InvalidOperationException("the csharp profile is missing");
+            var session = new LspClientSession(
+                new LspMessageConnection(new MemoryStream(), new MemoryStream(), ownsStreams: true),
+                new LspClientOptions(root));
+            await using var workspace = new LspWorkspace(root, sessionStarter: (_, _) => Task.FromResult(session));
+            _ = await workspace.GetSessionAsync(profile, TestContext.Current.CancellationToken);
+            session.Progress.Apply(JsonSerializer.SerializeToElement(new { token = "1", value = new { kind = "begin", title = "正在加载 3 个项目..." } }));
+            Assert.Equal("正在加载 3 个项目...", workspace.PendingWorkFor("csharp"));
+
+            var wait = workspace.WaitForLanguagePendingAsync("csharp", TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Assert.False(wait.IsCompleted);
+            session.Progress.Apply(JsonSerializer.SerializeToElement(new { token = "1", value = new { kind = "end" } }));
+            await wait;
+
+            Assert.Null(workspace.PendingWorkFor("csharp"));
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
+
     [Fact]
     public void Diagnostics_AcceptsBatchAndPagingSwitches()
     {

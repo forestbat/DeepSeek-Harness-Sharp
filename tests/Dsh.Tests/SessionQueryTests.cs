@@ -291,6 +291,61 @@ public sealed class SessionQueryTests
         }
     }
 
+    /** 时间线扫描: 只交用户消息与回退, 流式 chunk 与助手消息不展开; 结果与整份读到再筛逐条一致, 并认序号上界。 */
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ScanTimelineEvents_SkipsEverythingElse_AndMatchesAFullRead(bool useDatabase)
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"dsh-session-timeline-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var database = useDatabase ? new DatabaseSessionPersistence(Path.Combine(root, "sessions.db")) : null;
+            using var jsonl = useDatabase ? null : new JsonlSessionPersistence(root, compression: JsonlCompression.Zstd);
+            ISessionPersistence persistence = (ISessionPersistence?)database ?? jsonl!;
+            var session = Session.Create(SessionId.Create("timeline-1"));
+            session.Append(new TurnStartPayload(1));
+            session.Append(new UserMessagePayload(MessageFactory.CreateUserText("first question")), new SurfaceOp.Append());
+            for (var index = 0; index < 5; index++)
+                session.Append(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, $"chunk {index}")));
+            session.Append(new AssistantMessagePayload(
+                1, 1, MessageFactory.CreateAssistantMessage([new TextBlock("answer")], "mock", "mock")), new SurfaceOp.Append());
+            session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+            session.Append(new TurnStartPayload(2));
+            var second = session.Append(new UserMessagePayload(MessageFactory.CreateUserText("second question")), new SurfaceOp.Append());
+            session.Append(new TurnEndPayload(2, new TurnEndReason.Completed()));
+            session.Append(new SessionRevertPayload(second.Seq, "改主意了"), new SurfaceOp.Replace(second.Seq, second.Seq));
+            using (var handle = persistence.Create(session.Header))
+            {
+                handle.Append(session.SnapshotEvents());
+                handle.Flush();
+            }
+
+            using var reader = persistence.Open(session.Id, SessionAccess.Read);
+            var expected = reader.Read()
+                .Where(sessionEvent => sessionEvent.Type is SessionEventTypes.UserMessage or SessionEventTypes.SessionRevert)
+                .Select(sessionEvent => (sessionEvent.Seq, sessionEvent.Type))
+                .ToList();
+            Assert.Contains(expected, item => item.Type == SessionEventTypes.SessionRevert);
+            Assert.Equal(2, expected.Count(item => item.Type == SessionEventTypes.UserMessage));
+
+            var scan = persistence.ScanTimelineEvents(session.Id, long.MaxValue);
+            Assert.NotNull(scan);
+            Assert.Equal(session.Seq, scan.TotalEvents);
+            Assert.Equal(expected, scan.Events.Select(sessionEvent => (sessionEvent.Seq, sessionEvent.Type)));
+
+            // 上界之后的事件一条都不进来(活会话只扫常驻窗口之前的那半份)。
+            var bounded = persistence.ScanTimelineEvents(session.Id, second.Seq);
+            Assert.NotNull(bounded);
+            Assert.Equal(expected.Where(item => item.Seq < second.Seq), bounded.Events.Select(item => (item.Seq, item.Type)));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
     [Fact]
     public async Task Tool_ExecutesSearch()
     {

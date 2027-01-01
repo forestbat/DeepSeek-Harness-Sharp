@@ -51,8 +51,10 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
             ["root"] = LspToolSupport.RootParameter(),
         };
         if (parameters.Contains("line"))
+        {
             properties["line"] = LspToolSupport.LineParameter();
-        properties["character"] = LspToolSupport.CharacterParameter();
+            properties["character"] = LspToolSupport.CharacterParameter();
+        }
         if (name == "type_members")
         {
             properties["depth"] = LspToolSupport.NumberParameter("How many member levels to expand (default 1): 1 lists this type's own members and renders member types by name only.");
