@@ -349,6 +349,25 @@ public sealed class OAuthUiTests : IDisposable
     });
 
     [Fact]
+    public void GuiSettingsLoad_WhenSettingsFileIsExclusivelyLocked_ReturnsDefaults()
+    {
+        var root = CreateTempHome();
+        var home = HarnessHome.Resolve(root);
+        var gui = new GuiSettings(home);
+        gui.Save(gui.Load() with { Theme = GuiSettings.ThemeLight, FontSize = 15 });
+        Assert.Equal(GuiSettings.ThemeLight, gui.Load().Theme);
+
+        using (new FileStream(home.SettingsFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var snapshot = gui.Load();
+            Assert.Equal(GuiSettings.ThemeDark, snapshot.Theme);
+            Assert.Equal(13.5, snapshot.FontSize);
+        }
+
+        Assert.Equal(GuiSettings.ThemeLight, gui.Load().Theme);
+    }
+
+    [Fact]
     public async Task SettingsViewModel_QueuedAuthFlowRefreshAfterLoggerDisposal_DoesNotThrowOnUiThread() => await HeadlessGui.RunAsync(async () =>
     {
         var ct = TestContext.Current.CancellationToken;

@@ -34,7 +34,18 @@ public sealed class GuiSettings(HarnessHome home)
     public event Action? Changed;
 
     public GuiSettingsSnapshot Load()
-        => GuiSettingsSnapshot.From(Parameters());
+    {
+        try
+        {
+            return GuiSettingsSnapshot.From(Parameters());
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            // settings.yaml 被独占、不可读或内容已损坏时退回默认值，界面刷新回调不能因此在 UI 线程抛错。
+            // 写回路径 Save 仍走 HarnessSettings.Load 真实读取，不会拿默认值覆盖用户参数。
+            return GuiSettingsSnapshot.From(new Dictionary<string, object?>());
+        }
+    }
 
     public void Save(GuiSettingsSnapshot snapshot)
     {
