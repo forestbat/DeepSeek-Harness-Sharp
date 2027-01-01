@@ -184,7 +184,7 @@ public sealed class OAuthCredentialStore : IDisposable
         {
             var nowMs = _clock.GetUtcNow().ToUnixTimeMilliseconds();
             var normalizedSlot = slot with { UpdatedAtUnixMs = nowMs };
-            var existing = ReadBucket(normalizedId);
+            var existing = ReadBucketCore(BucketPath(normalizedId), useCache: false);
             var accounts = existing is null ? new List<OAuthAccountSlot>() : new List<OAuthAccountSlot>(existing.Accounts);
             var index = accounts.FindIndex(entry => string.Equals(entry.AccountKey, normalizedSlot.AccountKey, StringComparison.Ordinal));
             if (index >= 0)
@@ -211,7 +211,7 @@ public sealed class OAuthCredentialStore : IDisposable
         OAuthProviderBucket? updated;
         await using (await AcquireLockAsync(normalizedId, cancellationToken).ConfigureAwait(false))
         {
-            var existing = ReadBucket(normalizedId);
+            var existing = ReadBucketCore(BucketPath(normalizedId), useCache: false);
             if (existing is null)
                 return null;
             if (!existing.Accounts.Any(entry => string.Equals(entry.AccountKey, accountKey, StringComparison.Ordinal)))
@@ -233,7 +233,7 @@ public sealed class OAuthCredentialStore : IDisposable
         var removed = false;
         await using (await AcquireLockAsync(normalizedId, cancellationToken).ConfigureAwait(false))
         {
-            var existing = ReadBucket(normalizedId);
+            var existing = ReadBucketCore(BucketPath(normalizedId), useCache: false);
             if (existing is null)
                 return false;
             var remaining = existing.Accounts
@@ -296,7 +296,7 @@ public sealed class OAuthCredentialStore : IDisposable
         var updatedDisk = false;
         await using (await AcquireLockAsync(normalizedId, cancellationToken).ConfigureAwait(false))
         {
-            var bucket = ReadBucket(normalizedId);
+            var bucket = ReadBucketCore(BucketPath(normalizedId), useCache: false);
             if (bucket is null)
                 return null;
             var nowMs = _clock.GetUtcNow().ToUnixTimeMilliseconds();
@@ -339,7 +339,7 @@ public sealed class OAuthCredentialStore : IDisposable
         OAuthAccountSlot? rotated;
         await using (await AcquireLockAsync(normalizedId, cancellationToken).ConfigureAwait(false))
         {
-            var bucket = ReadBucket(normalizedId);
+            var bucket = ReadBucketCore(BucketPath(normalizedId), useCache: false);
             if (bucket is null)
                 return null;
             var nowMs = _clock.GetUtcNow().ToUnixTimeMilliseconds();
@@ -390,6 +390,7 @@ public sealed class OAuthCredentialStore : IDisposable
         foreach (var gate in _gates.Values)
             gate.Dispose();
         _gates.Clear();
+        _cache.Clear();
     }
 
     private OAuthAccountSlot? TryResolveFreshWithoutLock(string providerId, string? accountKey, bool forceRefresh, long leadMs)
@@ -462,15 +463,19 @@ public sealed class OAuthCredentialStore : IDisposable
             UpdatedAtUnixMs = nowMs,
         };
 
-    private OAuthProviderBucket? ReadBucketCore(string path)
+    private OAuthProviderBucket? ReadBucketCore(string path, bool useCache = true)
     {
+        // 锁内二次核对/读-改-写必须绕过缓存: mtime 粒度粗的卷上, 另一进程同 tick 换等长令牌会命中旧缓存。
+        if (!useCache)
+            _cache.TryRemove(path, out _);
         var info = new FileInfo(path);
         if (!info.Exists)
         {
             _cache.TryRemove(path, out _);
             return null;
         }
-        if (_cache.TryGetValue(path, out var cached)
+        if (useCache
+            && _cache.TryGetValue(path, out var cached)
             && cached.MtimeUtc == info.LastWriteTimeUtc
             && cached.Length == info.Length)
             return cached.Bucket;
@@ -488,7 +493,8 @@ public sealed class OAuthCredentialStore : IDisposable
                 _cache.TryRemove(path, out _);
                 return null;
             }
-            _cache[path] = (info.LastWriteTimeUtc, info.Length, bucket);
+            if (useCache)
+                _cache[path] = (info.LastWriteTimeUtc, info.Length, bucket);
             return bucket;
         }
         catch (JsonException)
@@ -502,11 +508,12 @@ public sealed class OAuthCredentialStore : IDisposable
     {
         try
         {
+            var path = BucketPath(providerId);
             var bytes = JsonSerializer.SerializeToUtf8Bytes(bucket, DshLlmJsonContext.Default.OAuthProviderBucket);
-            OAuthProtectedFile.WriteBytes(BucketPath(providerId), bytes, _protector);
-            var info = new FileInfo(BucketPath(providerId));
-            if (info.Exists)
-                _cache[BucketPath(providerId)] = (info.LastWriteTimeUtc, info.Length, bucket);
+            OAuthProtectedFile.WriteBytes(path, bytes, _protector);
+            // 写后不 stat 回填缓存: rename 与 stat 之间另一进程写入会把旧内容记到对方 mtime 上。
+            // 写少读多, 直接失效, 下次读自然重填。
+            _cache.TryRemove(path, out _);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {

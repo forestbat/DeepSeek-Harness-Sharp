@@ -296,7 +296,11 @@ public sealed class AuthFlowService : Service, IAuthFlowService, IDisposable
         pendingPrompt?.TrySetCanceled();
         TryCancel(attempt);
         if (attemptTask is not null)
-            await Task.WhenAny(attemptTask, Task.Delay(CancelWaitTimeout)).ConfigureAwait(false);
+        {
+            using var waitCts = new CancellationTokenSource();
+            await Task.WhenAny(attemptTask, Task.Delay(CancelWaitTimeout, waitCts.Token)).ConfigureAwait(false);
+            waitCts.Cancel();
+        }
     }
 
     // LoginAsync 的 using 会在退出时释放 CTS, 而 state 里可能还留着引用:
