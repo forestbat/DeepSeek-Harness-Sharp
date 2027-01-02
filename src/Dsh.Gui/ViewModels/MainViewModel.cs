@@ -70,6 +70,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private bool _renderedAny;
     /** 投影缓存已完成块覆盖到的下一条序号; 新回合块从这里开始追加。 */
     private long _blocksEndSeq;
+    /** 缓存里已完成块覆盖的消息条数(命中缓存时由还原的投影点出来): 新块只补它之后的消息。 */
+    private long _blocksMessageCount;
     /** 最近一次已应用的 TurnEnd 事件序号; 未完成回合时为 -1。 */
     private long _lastTurnEndSeq = -1;
 
@@ -2225,6 +2227,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _renderedSeq = 0;
         _renderedAny = false;
         _blocksEndSeq = 0;
+        _blocksMessageCount = 0;
         _lastTurnEndSeq = -1;
         _openTurnStartSeq = null;
         _gaps.Clear();
@@ -2264,6 +2267,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             _blocksEndSeq = projection.BlocksEndSeq;
             RestoreProjection(projection);
+            _blocksMessageCount = projection.Messages.Count(
+                message => (message.Seq ?? message.RenderSeq) < projection.BlocksEndSeq);
         }
         await ApplyHistoryAsync(_chat.HistoryBatchesAsync(), show).ConfigureAwait(true);
         // 分帧期间用户可能已经切走: 这个会话的收尾不再有意义(切过去的那个已经在跑自己的一份)。
@@ -2933,6 +2938,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 AddRevertedRange(new SeqRange(revert.TargetSeq, sessionEvent.Seq));
                 _chat.ForgetProjection();
                 _blocksEndSeq = 0;
+                _blocksMessageCount = 0;
                 _lastTurnEndSeq = -1;
                 // 被收掉的正是"当前这一回合"时不会有 TurnEnd 再来: 不在这里收尾, 界面就一直停在
                 // "正在运行"、停止按钮按了也没反应(回退只在回合边界切, 所以判起点即可)。

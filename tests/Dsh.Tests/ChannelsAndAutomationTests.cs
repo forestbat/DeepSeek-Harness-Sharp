@@ -13,6 +13,7 @@ using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.Plugins;
 using Dsh.Runtime;
+using Dsh.Transport;
 using Microsoft.Extensions.Time.Testing;
 
 namespace Dsh.Tests;
@@ -1727,19 +1728,9 @@ public sealed class ChannelsAndAutomationTests
     }
 
     [Fact]
-    public async Task SharedInfrastructure_Ed25519PersisterAndAsyncDisposeBag_WorkAsExpected()
+    public async Task SharedInfrastructure_PersisterAndAsyncDisposeBag_WorkAsExpected()
     {
-        // 1. Dsh.Core.Ed25519 and Dsh.RemoteHost.Share.Ed25519 cross-verify.
-        var seed = Enumerable.Range(0, 32).Select(i => (byte)(255 - i)).ToArray();
-        var (corePub, corePriv) = Dsh.Core.Ed25519.KeyPairFromSeed(seed);
-        var (sharePub, sharePriv) = Dsh.RemoteHost.Share.Ed25519.KeyPairFromSeed(seed);
-        Assert.Equal(corePub, sharePub);
-        var msg = "cross-verify-ed25519"u8;
-        var sig = Dsh.Core.Ed25519.Sign(corePriv, msg);
-        Assert.True(Dsh.RemoteHost.Share.Ed25519.Verify(sharePub, msg, sig));
-        Assert.True(Dsh.Core.Ed25519.Verify(sharePub, msg, Dsh.RemoteHost.Share.Ed25519.Sign(sharePriv, msg)));
-
-        // 2. RevisionSnapshotPersister<T>.FlushAsync and DisposeAsync.
+        // 1. RevisionSnapshotPersister<T>.FlushAsync and DisposeAsync.
         using var home = new TempHome();
         var snapshotPath = Path.Combine(home.Root, "rev-test.txt");
         await using (var persister = new RevisionSnapshotPersister<string>())
@@ -1771,7 +1762,7 @@ public sealed class ChannelsAndAutomationTests
             Assert.Equal("v2", await File.ReadAllTextAsync(snapshotPath, Ct));
         }
 
-        // 3. DisposeBag.Add(IAsyncDisposable) and EffectScope async plugin disposal.
+        // 2. DisposeBag.Add(IAsyncDisposable) and EffectScope async plugin disposal.
         var events = new List<string>();
         var bag = new DisposeBag(new CallbackDisposable(() => events.Add("sync-1")));
         bag.Add(new AsyncCallbackDisposable(async () =>

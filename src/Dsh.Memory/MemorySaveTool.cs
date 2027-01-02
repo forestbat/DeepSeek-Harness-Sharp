@@ -22,12 +22,16 @@ public static class MemorySaveTool
 {
     public const string ToolName = "memory_save";
 
-    private const string SectionText =
+    private const string SectionPrefix =
         "Project memory holds stable project facts, decisions, constraints, environment commands and corrections. "
         + "Use memory_save with action remember (upsert a record under a `## section`), correct (record a correction), "
         + "forget (remove records by key(s), or by a text query, optionally scoped to a section; dry_run previews the match), "
         + "or skip (decline out-of-scope content). "
-        + "Records are timestamped automatically; the injected index is capped at 8192 bytes, so read the memory file directly when you need full content.";
+        + "Records are timestamped automatically; ";
+
+    private static string SectionText(int indexBudgetBytes)
+        => SectionPrefix
+            + $"the injected index is capped at {indexBudgetBytes} bytes, so use memory_read to fetch details it does not show.";
 
     public static IDisposable Register(Context ctx, Func<string?, ProjectMemory> resolve)
     {
@@ -35,7 +39,11 @@ public static class MemorySaveTool
         var systemPrompt = ctx.Get<SystemPrompt>(SystemPrompt.ServiceName)!;
         var section = systemPrompt.Section(new PromptSection(
             "tool:memory_save",
-            context => resolve(context.Agent?.Session.Header.Cwd).IsEnabled ? SectionText : "",
+            context =>
+            {
+                var memory = resolve(context.Agent?.Session.Header.Cwd);
+                return memory.IsEnabled ? SectionText(memory.Limits.IndexBudgetBytes) : "";
+            },
             Dynamic: true));
         var registration = tools.Register(new ToolDefinition
         {

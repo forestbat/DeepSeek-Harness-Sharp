@@ -13,15 +13,12 @@ namespace Dsh.Memory;
 public sealed class MemoryCapture : Service, IDisposable
 {
     public const string ServiceName = "memoryCapture";
-    public const int MaxOperationsPerRun = 16;
-    public const int MaxTranscriptChars = 24000;
-    public static readonly TimeSpan MinInterval = TimeSpan.FromMinutes(5);
-    public static readonly TimeSpan RunTimeout = TimeSpan.FromSeconds(30);
 
     private sealed record CaptureOp(string Op, string? Section, string? Key, string? Text);
 
     private readonly Func<Session, ProjectMemory> _resolveMemory;
     private readonly HarnessOptions _options;
+    private readonly MemoryLimits _limits;
     private readonly Dictionary<string, DateTimeOffset> _lastRun = new(StringComparer.Ordinal);
     private readonly Channel<Session> _queue = Channel.CreateBounded<Session>(
         new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest });
@@ -32,10 +29,12 @@ public sealed class MemoryCapture : Service, IDisposable
     public MemoryCapture(
         Context ctx,
         Func<Session, ProjectMemory> resolveMemory,
-        HarnessOptions options) : base(ctx, ServiceName)
+        HarnessOptions options,
+        MemoryLimits? limits = null) : base(ctx, ServiceName)
     {
         _resolveMemory = resolveMemory;
         _options = options;
+        _limits = limits ?? MemoryLimits.Default;
         _ = ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)
             ?? throw new InvalidOperationException("memory capture requires the llm service");
         _worker = Task.Run(ProcessAsync);
@@ -52,7 +51,7 @@ public sealed class MemoryCapture : Service, IDisposable
             return;
         lock (_sync)
         {
-            if (_lastRun.TryGetValue(session.Id.Value, out var last) && DateTimeOffset.UtcNow - last < MinInterval)
+            if (_lastRun.TryGetValue(session.Id.Value, out var last) && DateTimeOffset.UtcNow - last < _limits.CaptureMinInterval)
                 return;
             _lastRun[session.Id.Value] = DateTimeOffset.UtcNow;
         }
@@ -104,15 +103,15 @@ public sealed class MemoryCapture : Service, IDisposable
             Ctx.Logger.Info("%s", "memory capture skipped: no provider/model available");
             return;
         }
-        var transcript = ExtractTranscript(session, MaxTranscriptChars);
+        var transcript = ExtractTranscript(session, _limits.CaptureTranscriptChars);
         if (transcript.Length == 0)
             return;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(signal);
-        timeout.CancelAfter(RunTimeout);
+        timeout.CancelAfter(_limits.CaptureRunTimeout);
         var digestText = await CallAsync(llm, target, CapturePrompts.Digest(transcript), session.Id, timeout.Token);
         if (ParseDigest(digestText) is { } digest)
             await memory.WriteDigestAsync(session.Id, digest.Topic, digest.Summary, signal);
-        var index = await memory.BuildIndexAsync(ProjectMemory.DefaultIndexBudgetBytes, signal);
+        var index = await memory.BuildIndexAsync(cancellationToken: signal).ConfigureAwait(false);
         var consolidationText = await CallAsync(llm, target, CapturePrompts.Consolidation(index, transcript), session.Id, timeout.Token);
         var applied = await ApplyOpsAsync(memory, ParseOps(consolidationText), signal);
         Ctx.Logger.Info("%s", $"memory capture: session {session.Id.Value}, {applied} operation(s) applied");
@@ -159,31 +158,10 @@ public sealed class MemoryCapture : Service, IDisposable
     }
 
     private static async Task<int> ApplyOpsAsync(ProjectMemory memory, IReadOnlyList<CaptureOp> ops, CancellationToken signal)
-    {
-        var applied = 0;
-        foreach (var op in ops.Take(MaxOperationsPerRun))
-        {
-            try
-            {
-                switch (op)
-                {
-                    case { Op: "upsert", Key: { Length: > 0 } key, Text: { Length: > 0 } text }:
-                        await memory.RememberAsync(key, text, op.Section, "capture", signal);
-                        applied++;
-                        break;
-                    case { Op: "remove", Key: { Length: > 0 } key }:
-                        await memory.ForgetAsync(key, "capture", signal);
-                        applied++;
-                        break;
-                }
-            }
-            catch (InvalidOperationException)
-            {
-                // 单条失败不拖垮整批。
-            }
-        }
-        return applied;
-    }
+        => await memory.ApplyAsync(
+            [.. ops.Select(op => new MemoryOp(op.Op, op.Section, op.Key, op.Text))],
+            "capture",
+            signal).ConfigureAwait(false);
 
     private static string ExtractTranscript(Session session, int maxChars)
     {

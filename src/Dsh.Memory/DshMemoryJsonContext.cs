@@ -11,4 +11,5 @@ namespace Dsh.Memory;
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(MemoryAuditEntry))]
 [JsonSerializable(typeof(MemorySaveResult))]
+[JsonSerializable(typeof(MemoryReadResult))]
 internal sealed partial class DshMemoryJsonContext : JsonSerializerContext;

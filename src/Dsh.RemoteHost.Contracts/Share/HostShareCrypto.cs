@@ -4,23 +4,6 @@ using Dsh.Transport;
 
 namespace Dsh.RemoteHost.Share;
 
-/** Pure-managed RFC 8032 Ed25519 signing and verification delegated to Dsh.Core.Ed25519. */
-public static class Ed25519
-{
-    public const int SeedSize = Dsh.Core.Ed25519.SeedSize;
-    public const int PublicKeySize = Dsh.Core.Ed25519.PublicKeySize;
-    public const int SignatureSize = Dsh.Core.Ed25519.SignatureSize;
-
-    public static (byte[] PublicKey, byte[] PrivateKey) KeyPairFromSeed(ReadOnlySpan<byte> seed)
-        => Dsh.Core.Ed25519.KeyPairFromSeed(seed);
-
-    public static byte[] Sign(ReadOnlySpan<byte> privateKeyOrSeed, ReadOnlySpan<byte> message)
-        => Dsh.Core.Ed25519.Sign(privateKeyOrSeed, message);
-
-    public static bool Verify(ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature)
-        => Dsh.Core.Ed25519.Verify(publicKey, message, signature);
-}
-
 /** Node identity backed by a 32-byte Ed25519 seed persisted owner-only in identity.key, plus RPC hello proof signing. */
 public sealed class HostShareIdentity : IDisposable
 {

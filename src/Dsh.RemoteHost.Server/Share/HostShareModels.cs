@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Serialization;
+using Dsh.Transport;
 
 namespace Dsh.RemoteHost.Share;
 

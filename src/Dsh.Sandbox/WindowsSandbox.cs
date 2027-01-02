@@ -10,10 +10,14 @@ namespace Dsh.Sandbox;
 [SupportedOSPlatform("windows")]
 internal sealed class WindowsSandbox : IChildProcessLifetime
 {
+    // Console-host programs (notably PowerShell) need a hidden console; LPAC (no-child) workers keep detached startup.
+    private const uint CreateNoWindow = 0x08000000;
     private const uint DetachedProcess = 0x00000008;
     private readonly SafeFileHandle _process, _job;
     private readonly WindowsAclLease _acl;
+    private readonly WindowsProjFsWorkspace? _workspace;
     private readonly string _profile;
+    private readonly bool _ownsProfile;
     private readonly Lock _gate = new();
     private bool _nativeHandlesClosed;
     private Exception? _terminationFailure;
@@ -24,13 +28,16 @@ internal sealed class WindowsSandbox : IChildProcessLifetime
     public Task<int> Exit { get; }
 
     private WindowsSandbox(int id, SafeFileHandle process, SafeFileHandle job,
-        WindowsAclLease acl, string profile, Stream input, Stream output, Stream error)
+        WindowsAclLease acl, WindowsProjFsWorkspace? workspace, string profile, bool ownsProfile,
+        Stream input, Stream output, Stream error)
     {
         Id = id;
         _process = process;
         _job = job;
         _acl = acl;
+        _workspace = workspace;
         _profile = profile;
+        _ownsProfile = ownsProfile;
         StandardInput = input;
         StandardOutput = output;
         StandardError = error;
@@ -40,25 +47,36 @@ internal sealed class WindowsSandbox : IChildProcessLifetime
     public static WindowsSandbox Start(SandboxPolicy policy, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var profile = $"Dsh.Sandbox.{Guid.NewGuid():N}";
-        var result = WindowsNative.CreateAppContainerProfile(profile, "Dsh sandbox", "Ephemeral isolated process", 0, 0, out var sid);
-        if (result < 0)
-            Marshal.ThrowExceptionForHR(result);
+        var identity = policy.PersistentSandboxIdentity ? WindowsSandboxIdentity.Shared() : null;
+        var profile = identity?.ProfileName ?? $"Dsh.Sandbox.{Guid.NewGuid():N}";
+        nint sid = 0;
+        if (identity is null)
+        {
+            var result = WindowsNative.CreateAppContainerProfile(profile, "Dsh sandbox", "Ephemeral isolated process", 0, 0, out sid);
+            if (result < 0)
+                Marshal.ThrowExceptionForHR(result);
+        }
+        else
+            sid = identity.SidPointer;
         WindowsAclLease? acl = null;
+        WindowsProjFsWorkspace? workspace = null;
+        var effectivePolicy = policy;
         SafeFileHandle? job = null, process = null;
         WindowsPipe? input = null, output = null, error = null;
         Stream? inputStream = null, outputStream = null, errorStream = null;
         try
         {
-            acl = WindowsAclLease.CreateBootstrap(sid, policy, cancellationToken);
+            workspace = WindowsProjFsWorkspace.TryCreate(policy);
+            effectivePolicy = workspace is null ? policy : workspace.MapPolicy(policy);
+            acl = WindowsAclLease.CreateBootstrap(sid, effectivePolicy, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             job = WindowsNative.CreateJobObject(0, null);
             CheckHandle(job, "create the sandbox job");
-            ConfigureJob(job, policy);
+            ConfigureJob(job, effectivePolicy);
             input = WindowsPipe.Create(parentWrites: true);
             output = WindowsPipe.Create(parentWrites: false);
             error = WindowsPipe.Create(parentWrites: false);
-            using var attributes = new ProcessAttributes(sid, policy.AllowNetwork, policy.AllowChildProcesses, [input.Child, output.Child, error.Child]);
+            using var attributes = new ProcessAttributes(sid, effectivePolicy.AllowNetwork, effectivePolicy.AllowChildProcesses, [input.Child, output.Child, error.Child]);
             var startup = new WindowsNative.StartupInfoEx
             {
                 Startup = new WindowsNative.StartupInfo
@@ -68,17 +86,18 @@ internal sealed class WindowsSandbox : IChildProcessLifetime
                 },
                 Attributes = attributes.List
             };
-            var command = new StringBuilder(string.Join(' ', new[] { policy.Executable }.Concat(policy.Arguments).Select(QuoteArgument)));
+            var command = new StringBuilder(string.Join(' ', new[] { effectivePolicy.Executable }.Concat(effectivePolicy.Arguments).Select(QuoteArgument)));
             if (command.Length >= 32767)
                 throw new ArgumentException("The Windows sandbox command line exceeds the native 32766-character bound.");
-            var environment = Marshal.StringToHGlobalUni($"{string.Join('\0', policy.EnvironmentEntries)}\0\0");
+            var environment = Marshal.StringToHGlobalUni($"{string.Join('\0', effectivePolicy.EnvironmentEntries)}\0\0");
             WindowsNative.ProcessInformation information;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 // Keep the canonical DOS working directory: cmd treats a forced extended-length prefix as UNC and changes directories.
-                Check(WindowsNative.CreateProcess(WindowsNative.PathForNative(policy.Executable), command, 0, 0, true,
-                    0x00000004 | 0x00000400 | 0x00080000 | DetachedProcess, environment, policy.WorkingDirectory, ref startup, out information), "create the suspended AppContainer process");
+                Check(WindowsNative.CreateProcess(WindowsNative.PathForNative(effectivePolicy.Executable), command, 0, 0, true,
+                    0x00000004 | 0x00000400 | 0x00080000 | (effectivePolicy.AllowChildProcesses ? CreateNoWindow : DetachedProcess),
+                    environment, effectivePolicy.WorkingDirectory, ref startup, out information), "create the suspended AppContainer process");
             }
             finally { Marshal.FreeHGlobal(environment); }
             process = new SafeFileHandle(information.Process, ownsHandle: true);
@@ -87,7 +106,7 @@ internal sealed class WindowsSandbox : IChildProcessLifetime
             {
                 Check(WindowsNative.AssignProcessToJobObject(job, process), "assign the suspended process to its non-breakaway job");
                 // Apply root filesystem grants before any application code runs.
-                acl.Apply(policy, cancellationToken);
+                acl.Apply(effectivePolicy, cancellationToken);
                 input.Child.Dispose();
                 output.Child.Dispose();
                 error.Child.Dispose();
@@ -97,7 +116,7 @@ internal sealed class WindowsSandbox : IChildProcessLifetime
                 cancellationToken.ThrowIfCancellationRequested();
                 if (WindowsNative.ResumeThread(thread) == uint.MaxValue)
                     throw NativeError("resume the AppContainer process");
-                return new WindowsSandbox((int)information.ProcessId, process, job, acl, profile,
+                return new WindowsSandbox((int)information.ProcessId, process, job, acl, workspace, profile, ownsProfile: identity is null,
                     inputStream, outputStream, errorStream);
             }
             catch
@@ -118,8 +137,15 @@ internal sealed class WindowsSandbox : IChildProcessLifetime
             DisposeResource(errorStream, ref failures);
             DisposeResource(process, ref failures);
             DisposeResource(job, ref failures);
-            DisposeResource(acl, ref failures);
-            DeleteProfile(profile, ref failures);
+            if (workspace is not null)
+                workspace.Dispose();
+            if (acl is not null)
+            {
+                try { acl.Abort(); }
+                catch (Exception exception) { (failures ??= []).Add(exception); }
+            }
+            if (identity is null)
+                DeleteProfile(profile, ref failures);
             if (failures is not null)
             {
                 failures.Insert(0, launchFailure);
@@ -132,7 +158,8 @@ internal sealed class WindowsSandbox : IChildProcessLifetime
             input?.Dispose();
             output?.Dispose();
             error?.Dispose();
-            WindowsNative.FreeSid(sid);
+            if (identity is null)
+                WindowsNative.FreeSid(sid);
         }
     }
 
@@ -222,7 +249,9 @@ internal sealed class WindowsSandbox : IChildProcessLifetime
             DisposeResource(_job, ref failures);
         }
         DisposeResource(_acl, ref cleanupFailures);
-        DeleteProfile(_profile, ref cleanupFailures);
+        DisposeResource(_workspace, ref cleanupFailures);
+        if (_ownsProfile)
+            DeleteProfile(_profile, ref cleanupFailures);
         if (cleanupFailures is not null)
             (failures ??= []).AddRange(cleanupFailures);
         if (failures is not null)
@@ -308,9 +337,10 @@ internal sealed class WindowsSandbox : IChildProcessLifetime
             try
             {
                 nuint size = 0;
-                WindowsNative.InitializeProcThreadAttributeList(0, 4, 0, ref size);
+                var attributeCount = children ? 3 : 4;
+                WindowsNative.InitializeProcThreadAttributeList(0, attributeCount, 0, ref size);
                 List = Allocate(checked((int)size));
-                Check(WindowsNative.InitializeProcThreadAttributeList(List, 4, 0, ref size), "initialize the explicit sandbox attribute list");
+                Check(WindowsNative.InitializeProcThreadAttributeList(List, attributeCount, 0, ref size), "initialize the explicit sandbox attribute list");
                 _initialized = true;
                 var capabilities = new WindowsNative.SecurityCapabilities { Sid = sid };
                 if (network)
@@ -330,10 +360,14 @@ internal sealed class WindowsSandbox : IChildProcessLifetime
                 for (var index = 0; index < handles.Length; index++)
                     Marshal.WriteIntPtr(list, index * nint.Size, handles[index].DangerousGetHandle());
                 Check(WindowsNative.UpdateProcThreadAttribute(List, 0, 0x20002, list, (nuint)(handles.Length * nint.Size), 0, 0), "restrict inherited handles to sandbox stdio");
-                uint lpac = 1;
+                // LPAC (ALL APPLICATION PACKAGES opt-out) forbids child CreateProcess on Windows 11.
+                uint lpac = children ? 0u : 1u;
                 Set(0x2000f, &lpac, sizeof(uint));
-                uint childPolicy = children ? 0u : 1u;
-                Set(0x2000e, &childPolicy, sizeof(uint));
+                if (!children)
+                {
+                    uint childPolicy = 1u;
+                    Set(0x2000e, &childPolicy, sizeof(uint));
+                }
             }
             catch { Dispose(); throw; }
         }

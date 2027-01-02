@@ -2,14 +2,8 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Org.BouncyCastle.Crypto.Agreement;
-using Org.BouncyCastle.Crypto.Generators;
-using Org.BouncyCastle.Crypto.Kems;
-using Org.BouncyCastle.Crypto.Parameters;
-using Org.BouncyCastle.Crypto.Signers;
-using Org.BouncyCastle.Security;
 
-namespace Dsh.Transport.Pqc;
+namespace Dsh.Transport;
 
 public sealed record HybridEncryptionPublicKey(byte[] X25519PublicKey, byte[] MlKemPublicKey);
 
@@ -141,9 +135,8 @@ public static class HybridPqCrypto
     private static readonly byte[] AadDomainPrefix = Encoding.UTF8.GetBytes("dsh-hybrid-aes256gcm-v1:");
     private static readonly byte[] DefaultEffectiveAadPrefix = BuildEffectiveAadPrefix(EnvelopeVersion, HybridEncryptionAlgorithmBytes);
     private static readonly byte[] SignatureDomainPrefix = Encoding.UTF8.GetBytes("dsh-hybrid-sig-v1:");
-    private static readonly ThreadLocal<SecureRandom> BcRandom = new(() => new SecureRandom());
 
-    public static HybridEncryptionKeyPair GenerateEncryptionKeyPair(bool forceBouncyCastleFallback = false)
+    public static HybridEncryptionKeyPair GenerateEncryptionKeyPair()
     {
         var xPriv = new byte[X25519KeyBytes];
         var xPub = new byte[X25519KeyBytes];
@@ -151,7 +144,7 @@ public static class HybridPqCrypto
         try
         {
             GenerateX25519KeyPair(xPriv, xPub);
-            var (kemPriv, kemPub) = GenerateMlKem768KeyPair(forceBouncyCastleFallback);
+            var (kemPriv, kemPub) = GenerateMlKem768KeyPair();
             var keyPair = new HybridEncryptionKeyPair(xPriv, xPub, kemPriv, kemPub);
             uncommittedXPriv = null;
             return keyPair;
@@ -162,32 +155,29 @@ public static class HybridPqCrypto
         }
     }
 
-    public static HybridSigningKeyPair GenerateSigningKeyPair(bool forceBouncyCastleFallback = false)
+    public static HybridSigningKeyPair GenerateSigningKeyPair()
     {
-        byte[]? edPriv = null;
+        byte[]? edSeed = null;
         try
         {
-            var edGen = new Ed25519KeyPairGenerator();
-            edGen.Init(new Ed25519KeyGenerationParameters(BcRandom.Value!));
-            var edPair = edGen.GenerateKeyPair();
-            edPriv = ((Ed25519PrivateKeyParameters)edPair.Private).GetEncoded();
-            var edPub = ((Ed25519PublicKeyParameters)edPair.Public).GetEncoded();
-            var (dsaPriv, dsaPub) = GenerateMlDsa65KeyPair(forceBouncyCastleFallback);
-            var keyPair = new HybridSigningKeyPair(edPriv, edPub, dsaPriv, dsaPub);
-            edPriv = null;
+            edSeed = RandomNumberGenerator.GetBytes(Ed25519.SeedSize);
+            var (edPub, edPrivateKey) = Ed25519.KeyPairFromSeed(edSeed);
+            CryptographicOperations.ZeroMemory(edPrivateKey);
+            var (dsaPriv, dsaPub) = GenerateMlDsa65KeyPair();
+            var keyPair = new HybridSigningKeyPair(edSeed, edPub, dsaPriv, dsaPub);
+            edSeed = null;
             return keyPair;
         }
         finally
         {
-            ZeroIfAllocated(edPriv);
+            ZeroIfAllocated(edSeed);
         }
     }
 
     public static HybridEncryptedEnvelope Encrypt(
         HybridEncryptionPublicKey recipient,
         ReadOnlySpan<byte> plaintext,
-        ReadOnlySpan<byte> associatedData = default,
-        bool forceBouncyCastleFallback = false)
+        ReadOnlySpan<byte> associatedData = default)
     {
         ArgumentNullException.ThrowIfNull(recipient);
         ValidateEncryptionPublicKey(recipient);
@@ -201,7 +191,6 @@ public static class HybridPqCrypto
             recipient,
             plaintext,
             associatedData,
-            forceBouncyCastleFallback,
             ephemeralPub,
             kemCiphertext,
             nonce,
@@ -220,8 +209,7 @@ public static class HybridPqCrypto
     public static byte[] Decrypt(
         HybridEncryptionKeyPair recipient,
         HybridEncryptedEnvelope envelope,
-        ReadOnlySpan<byte> associatedData = default,
-        bool forceBouncyCastleFallback = false)
+        ReadOnlySpan<byte> associatedData = default)
     {
         ArgumentNullException.ThrowIfNull(recipient);
         ArgumentNullException.ThrowIfNull(envelope);
@@ -239,16 +227,14 @@ public static class HybridPqCrypto
             envelope.Nonce,
             envelope.Tag,
             envelope.Ciphertext,
-            associatedData,
-            forceBouncyCastleFallback);
+            associatedData);
     }
 
     // Encrypts directly into a compact binary wire frame (1B version + LE16 alg len + UTF-8 alg + fixed keys/nonce/tag + ciphertext).
     public static byte[] EncryptToBytes(
         HybridEncryptionPublicKey recipient,
         ReadOnlySpan<byte> plaintext,
-        ReadOnlySpan<byte> associatedData = default,
-        bool forceBouncyCastleFallback = false)
+        ReadOnlySpan<byte> associatedData = default)
     {
         ArgumentNullException.ThrowIfNull(recipient);
         ValidateEncryptionPublicKey(recipient);
@@ -271,7 +257,6 @@ public static class HybridPqCrypto
             recipient,
             plaintext,
             associatedData,
-            forceBouncyCastleFallback,
             ephemeralPub,
             kemCiphertext,
             nonce,
@@ -284,8 +269,7 @@ public static class HybridPqCrypto
     public static byte[] DecryptFromBytes(
         HybridEncryptionKeyPair recipient,
         ReadOnlySpan<byte> wireBytes,
-        ReadOnlySpan<byte> associatedData = default,
-        bool forceBouncyCastleFallback = false)
+        ReadOnlySpan<byte> associatedData = default)
     {
         ArgumentNullException.ThrowIfNull(recipient);
         var (version, algorithm, offset) = ReadWireHeader(
@@ -312,8 +296,7 @@ public static class HybridPqCrypto
             nonce,
             tag,
             ciphertext,
-            associatedData,
-            forceBouncyCastleFallback);
+            associatedData);
     }
 
     public static byte[] SerializeEnvelope(HybridEncryptedEnvelope envelope)
@@ -396,10 +379,9 @@ public static class HybridPqCrypto
     public static string EncryptToCompactJson(
         HybridEncryptionPublicKey recipient,
         ReadOnlySpan<byte> plaintext,
-        ReadOnlySpan<byte> associatedData = default,
-        bool forceBouncyCastleFallback = false)
+        ReadOnlySpan<byte> associatedData = default)
     {
-        var envelope = Encrypt(recipient, plaintext, associatedData, forceBouncyCastleFallback);
+        var envelope = Encrypt(recipient, plaintext, associatedData);
         var dto = HybridEncryptedEnvelopeDto.FromEnvelope(envelope);
         return JsonSerializer.Serialize(dto, HybridPqJsonContext.Compact.HybridEncryptedEnvelopeDto);
     }
@@ -408,10 +390,9 @@ public static class HybridPqCrypto
     public static byte[] EncryptToCompactUtf8(
         HybridEncryptionPublicKey recipient,
         ReadOnlySpan<byte> plaintext,
-        ReadOnlySpan<byte> associatedData = default,
-        bool forceBouncyCastleFallback = false)
+        ReadOnlySpan<byte> associatedData = default)
     {
-        var envelope = Encrypt(recipient, plaintext, associatedData, forceBouncyCastleFallback);
+        var envelope = Encrypt(recipient, plaintext, associatedData);
         var dto = HybridEncryptedEnvelopeDto.FromEnvelope(envelope);
         return JsonSerializer.SerializeToUtf8Bytes(dto, HybridPqJsonContext.Compact.HybridEncryptedEnvelopeDto);
     }
@@ -420,8 +401,7 @@ public static class HybridPqCrypto
     public static byte[] DecryptFromCompactJson(
         HybridEncryptionKeyPair recipient,
         string compactJson,
-        ReadOnlySpan<byte> associatedData = default,
-        bool forceBouncyCastleFallback = false)
+        ReadOnlySpan<byte> associatedData = default)
     {
         ArgumentNullException.ThrowIfNull(recipient);
         ArgumentException.ThrowIfNullOrWhiteSpace(compactJson);
@@ -437,15 +417,14 @@ public static class HybridPqCrypto
             throw new CryptographicException("Malformed hybrid encrypted envelope JSON.", error);
         }
 
-        return Decrypt(recipient, envelope, associatedData, forceBouncyCastleFallback);
+        return Decrypt(recipient, envelope, associatedData);
     }
 
     // Decrypts a compact UTF-8 JSON envelope directly from UTF-8 bytes without allocating a UTF-16 string.
     public static byte[] DecryptFromCompactJson(
         HybridEncryptionKeyPair recipient,
         ReadOnlySpan<byte> compactUtf8Json,
-        ReadOnlySpan<byte> associatedData = default,
-        bool forceBouncyCastleFallback = false)
+        ReadOnlySpan<byte> associatedData = default)
     {
         ArgumentNullException.ThrowIfNull(recipient);
         if (compactUtf8Json.IsEmpty)
@@ -464,13 +443,12 @@ public static class HybridPqCrypto
             throw new CryptographicException("Malformed hybrid encrypted envelope JSON.", error);
         }
 
-        return Decrypt(recipient, envelope, associatedData, forceBouncyCastleFallback);
+        return Decrypt(recipient, envelope, associatedData);
     }
 
     public static HybridSignature Sign(
         HybridSigningKeyPair signer,
-        ReadOnlySpan<byte> message,
-        bool forceBouncyCastleFallback = false)
+        ReadOnlySpan<byte> message)
     {
         ArgumentNullException.ThrowIfNull(signer);
         if (signer.Ed25519PrivateKey is not { Length: Ed25519KeyBytes })
@@ -482,20 +460,16 @@ public static class HybridPqCrypto
             throw new CryptographicException("Invalid ML-DSA-65 private key length.");
         }
 
-        var edSigner = new Ed25519Signer();
-        edSigner.Init(forSigning: true, new Ed25519PrivateKeyParameters(signer.Ed25519PrivateKey));
-        edSigner.BlockUpdate(SignatureDomainPrefix);
-        edSigner.BlockUpdate(message);
-        var edSig = edSigner.GenerateSignature();
-        var dsaSig = SignMlDsa65(signer.MlDsaPrivateKey, message, forceBouncyCastleFallback);
+        var signatureInput = BuildSignatureInput(message);
+        var edSig = Ed25519.Sign(signer.Ed25519PrivateKey, signatureInput);
+        var dsaSig = SignMlDsa65(signer.MlDsaPrivateKey, signatureInput);
         return new HybridSignature(SignatureVersion, HybridSignatureAlgorithm, edSig, dsaSig);
     }
 
     public static bool Verify(
         HybridSigningPublicKey signer,
         ReadOnlySpan<byte> message,
-        HybridSignature signature,
-        bool forceBouncyCastleFallback = false)
+        HybridSignature signature)
     {
         if (signer is null || signature is null)
         {
@@ -518,8 +492,9 @@ public static class HybridPqCrypto
             return false;
         }
 
-        var edVerified = VerifyEd25519(signer.Ed25519PublicKey, message, signature.Ed25519Signature);
-        var dsaVerified = VerifyMlDsa65(signer.MlDsaPublicKey, message, signature.MlDsaSignature, forceBouncyCastleFallback);
+        var signatureInput = BuildSignatureInput(message);
+        var edVerified = Ed25519.Verify(signer.Ed25519PublicKey, signatureInput, signature.Ed25519Signature);
+        var dsaVerified = VerifyMlDsa65(signer.MlDsaPublicKey, signatureInput, signature.MlDsaSignature);
         return edVerified & dsaVerified;
     }
 
@@ -527,7 +502,6 @@ public static class HybridPqCrypto
         HybridEncryptionPublicKey recipient,
         ReadOnlySpan<byte> plaintext,
         ReadOnlySpan<byte> associatedData,
-        bool forceBouncyCastleFallback,
         Span<byte> ephemeralPublicOut,
         Span<byte> kemCiphertextOut,
         Span<byte> nonceOut,
@@ -544,7 +518,7 @@ public static class HybridPqCrypto
         {
             GenerateX25519KeyPair(ephemeralPriv, ephemeralPublicOut);
             CalculateX25519Agreement(ephemeralPriv, recipient.X25519PublicKey, x25519Secret);
-            EncapsulateMlKem768(recipient.MlKemPublicKey, forceBouncyCastleFallback, kemCiphertextOut, kemSecret);
+            EncapsulateMlKem768(recipient.MlKemPublicKey, kemCiphertextOut, kemSecret);
             DeriveHybridAesKey(x25519Secret, kemSecret, ephemeralPublicOut, recipient.X25519PublicKey, kemCiphertextOut, aesKey);
 
             RandomNumberGenerator.Fill(nonce);
@@ -572,8 +546,7 @@ public static class HybridPqCrypto
         ReadOnlySpan<byte> nonce,
         ReadOnlySpan<byte> tag,
         ReadOnlySpan<byte> ciphertext,
-        ReadOnlySpan<byte> associatedData,
-        bool forceBouncyCastleFallback)
+        ReadOnlySpan<byte> associatedData)
     {
         ValidateDecryptInputs(recipient, version, algorithm, ephemeralX25519PublicKey, mlKemCiphertext, nonce, tag);
 
@@ -585,7 +558,7 @@ public static class HybridPqCrypto
         try
         {
             CalculateX25519Agreement(recipient.X25519PrivateKey, ephemeralX25519PublicKey, x25519Secret);
-            DecapsulateMlKem768(recipient.MlKemPrivateKey, mlKemCiphertext, forceBouncyCastleFallback, kemSecret);
+            DecapsulateMlKem768(recipient.MlKemPrivateKey, mlKemCiphertext, kemSecret);
             DeriveHybridAesKey(x25519Secret, kemSecret, ephemeralX25519PublicKey, recipient.X25519PublicKey, mlKemCiphertext, aesKey);
             var effectiveAad = BuildEffectiveAad(version, algorithm!, associatedData);
             var plaintext = new byte[ciphertext.Length];
@@ -607,22 +580,6 @@ public static class HybridPqCrypto
 
     private static HybridEncryptedEnvelope DecodeEnvelopeDto(HybridEncryptedEnvelopeDto? dto)
         => (dto ?? throw new CryptographicException("Malformed hybrid encrypted envelope JSON.")).ToEnvelope();
-
-    private static bool VerifyEd25519(byte[] publicKey, ReadOnlySpan<byte> message, byte[] signature)
-    {
-        try
-        {
-            var edVerifier = new Ed25519Signer();
-            edVerifier.Init(forSigning: false, new Ed25519PublicKeyParameters(publicKey));
-            edVerifier.BlockUpdate(SignatureDomainPrefix);
-            edVerifier.BlockUpdate(message);
-            return edVerifier.VerifySignature(signature);
-        }
-        catch (Exception error) when (error is ArgumentException or CryptographicException or Org.BouncyCastle.Crypto.CryptoException)
-        {
-            return false;
-        }
-    }
 
     private static byte[] BuildSignatureInput(ReadOnlySpan<byte> message)
     {
@@ -664,9 +621,9 @@ public static class HybridPqCrypto
 
     private static void GenerateX25519KeyPair(Span<byte> privateKeyOut, Span<byte> publicKeyOut)
     {
-        var privateKey = new X25519PrivateKeyParameters(BcRandom.Value!);
-        privateKey.Encode(privateKeyOut);
-        privateKey.GeneratePublicKey().Encode(publicKeyOut);
+        using var key = X25519DiffieHellman.GenerateKey();
+        key.ExportPrivateKey(privateKeyOut);
+        key.ExportPublicKey(publicKeyOut);
     }
 
     private static void CalculateX25519Agreement(
@@ -681,169 +638,81 @@ public static class HybridPqCrypto
             throw new CryptographicException("Invalid X25519 key length.");
         }
 
-        var agreement = new X25519Agreement();
-        agreement.Init(new X25519PrivateKeyParameters(privateKeyBytes));
+        using var privateKey = X25519DiffieHellman.ImportPrivateKey(privateKeyBytes);
+        using var peerPublicKey = X25519DiffieHellman.ImportPublicKey(peerPublicKeyBytes);
         try
         {
-            agreement.CalculateAgreement(new X25519PublicKeyParameters(peerPublicKeyBytes), secretOut);
-            Span<byte> zero = stackalloc byte[X25519KeyBytes];
-            if (CryptographicOperations.FixedTimeEquals(secretOut, zero))
-            {
-                CryptographicOperations.ZeroMemory(secretOut);
-                throw new CryptographicException("X25519 agreement produced an all-zero shared secret.");
-            }
+            privateKey.DeriveRawSecretAgreement(peerPublicKey, secretOut);
         }
-        catch (InvalidOperationException error)
+        catch (CryptographicException error)
         {
             CryptographicOperations.ZeroMemory(secretOut);
-            throw new CryptographicException("X25519 agreement rejected an invalid or low-order public key.", error);
+            throw new CryptographicException("X25519 agreement failed.", error);
+        }
+        Span<byte> zero = stackalloc byte[X25519KeyBytes];
+        if (CryptographicOperations.FixedTimeEquals(secretOut, zero))
+        {
+            CryptographicOperations.ZeroMemory(secretOut);
+            throw new CryptographicException("X25519 agreement produced an all-zero shared secret.");
         }
     }
 
-    private static (byte[] PrivateKey, byte[] PublicKey) GenerateMlKem768KeyPair(bool forceBouncyCastleFallback)
+    private static (byte[] PrivateKey, byte[] PublicKey) GenerateMlKem768KeyPair()
     {
-        if (!forceBouncyCastleFallback && MLKem.IsSupported)
-        {
-            using var kem = MLKem.GenerateKey(MLKemAlgorithm.MLKem768);
-            return (kem.ExportDecapsulationKey(), kem.ExportEncapsulationKey());
-        }
-
-        var gen = new MLKemKeyPairGenerator();
-        gen.Init(new MLKemKeyGenerationParameters(BcRandom.Value!, MLKemParameters.ml_kem_768));
-        var pair = gen.GenerateKeyPair();
-        var priv = ((MLKemPrivateKeyParameters)pair.Private).WithPreferredFormat(MLKemPrivateKeyParameters.Format.EncodingOnly);
-        var pub = (MLKemPublicKeyParameters)pair.Public;
-        return (priv.GetEncoded(), pub.GetEncoded());
+        using var kem = MLKem.GenerateKey(MLKemAlgorithm.MLKem768);
+        return (kem.ExportDecapsulationKey(), kem.ExportEncapsulationKey());
     }
 
     private static void EncapsulateMlKem768(
         byte[] publicKey,
-        bool forceBouncyCastleFallback,
         Span<byte> ciphertextOut,
         Span<byte> sharedSecretOut)
     {
-        if (!forceBouncyCastleFallback && MLKem.IsSupported)
-        {
-            using var kem = MLKem.ImportEncapsulationKey(MLKemAlgorithm.MLKem768, publicKey.AsSpan());
-            kem.Encapsulate(ciphertextOut, sharedSecretOut);
-            return;
-        }
-
-        var encapsulator = new MLKemEncapsulator(MLKemParameters.ml_kem_768);
-        encapsulator.Init(new ParametersWithRandom(
-            MLKemPublicKeyParameters.FromEncoding(MLKemParameters.ml_kem_768, publicKey),
-            BcRandom.Value!));
-        var bcCiphertext = new byte[encapsulator.EncapsulationLength];
-        var bcSecret = new byte[encapsulator.SecretLength];
-        try
-        {
-            encapsulator.Encapsulate(bcCiphertext, bcSecret);
-            bcCiphertext.CopyTo(ciphertextOut);
-            bcSecret.CopyTo(sharedSecretOut);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(bcSecret);
-        }
+        using var kem = MLKem.ImportEncapsulationKey(MLKemAlgorithm.MLKem768, publicKey.AsSpan());
+        kem.Encapsulate(ciphertextOut, sharedSecretOut);
     }
 
     private static void DecapsulateMlKem768(
         byte[] privateKey,
         ReadOnlySpan<byte> ciphertext,
-        bool forceBouncyCastleFallback,
         Span<byte> sharedSecretOut)
     {
-        if (!forceBouncyCastleFallback && MLKem.IsSupported)
-        {
-            using var kem = privateKey.Length == MlKem768PrivateSeedBytes
-                ? MLKem.ImportPrivateSeed(MLKemAlgorithm.MLKem768, privateKey.AsSpan())
-                : MLKem.ImportDecapsulationKey(MLKemAlgorithm.MLKem768, privateKey.AsSpan());
-            kem.Decapsulate(ciphertext, sharedSecretOut);
-            return;
-        }
-
-        var bcPriv = privateKey.Length == MlKem768PrivateSeedBytes
-            ? MLKemPrivateKeyParameters.FromSeed(MLKemParameters.ml_kem_768, privateKey)
-            : MLKemPrivateKeyParameters.FromEncoding(MLKemParameters.ml_kem_768, privateKey);
-        var decapsulator = new MLKemDecapsulator(MLKemParameters.ml_kem_768);
-        decapsulator.Init(bcPriv);
-        var bcSecret = new byte[decapsulator.SecretLength];
-        try
-        {
-            decapsulator.Decapsulate(ciphertext.ToArray(), bcSecret);
-            bcSecret.CopyTo(sharedSecretOut);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(bcSecret);
-        }
+        using var kem = privateKey.Length == MlKem768PrivateSeedBytes
+            ? MLKem.ImportPrivateSeed(MLKemAlgorithm.MLKem768, privateKey.AsSpan())
+            : MLKem.ImportDecapsulationKey(MLKemAlgorithm.MLKem768, privateKey.AsSpan());
+        kem.Decapsulate(ciphertext, sharedSecretOut);
     }
 
-    private static (byte[] PrivateKey, byte[] PublicKey) GenerateMlDsa65KeyPair(bool forceBouncyCastleFallback)
+    private static (byte[] PrivateKey, byte[] PublicKey) GenerateMlDsa65KeyPair()
     {
-        if (!forceBouncyCastleFallback && MLDsa.IsSupported)
-        {
-            using var dsa = MLDsa.GenerateKey(MLDsaAlgorithm.MLDsa65);
-            return (dsa.ExportMLDsaPrivateKey(), dsa.ExportMLDsaPublicKey());
-        }
-
-        var gen = new MLDsaKeyPairGenerator();
-        gen.Init(new MLDsaKeyGenerationParameters(BcRandom.Value!, MLDsaParameters.ml_dsa_65));
-        var pair = gen.GenerateKeyPair();
-        var priv = ((MLDsaPrivateKeyParameters)pair.Private).WithPreferredFormat(MLDsaPrivateKeyParameters.Format.EncodingOnly);
-        var pub = (MLDsaPublicKeyParameters)pair.Public;
-        return (priv.GetEncoded(), pub.GetEncoded());
+        using var dsa = MLDsa.GenerateKey(MLDsaAlgorithm.MLDsa65);
+        return (dsa.ExportMLDsaPrivateKey(), dsa.ExportMLDsaPublicKey());
     }
 
-    private static byte[] SignMlDsa65(byte[] privateKey, ReadOnlySpan<byte> message, bool forceBouncyCastleFallback)
+    // The signature input already carries the domain prefix; MLDsa.SignData takes an empty context, matching FIPS 204 defaults.
+    private static byte[] SignMlDsa65(byte[] privateKey, ReadOnlySpan<byte> signatureInput)
     {
-        if (!forceBouncyCastleFallback && MLDsa.IsSupported)
+        using var dsa = privateKey.Length == MlDsa65PrivateSeedBytes
+            ? MLDsa.ImportMLDsaPrivateSeed(MLDsaAlgorithm.MLDsa65, privateKey.AsSpan())
+            : MLDsa.ImportMLDsaPrivateKey(MLDsaAlgorithm.MLDsa65, privateKey.AsSpan());
+        var sig = new byte[MLDsaAlgorithm.MLDsa65.SignatureSizeInBytes];
+        // Pass explicit Span views so SignData never binds to the byte[] context overload.
+        dsa.SignData(signatureInput, sig.AsSpan());
+        if (sig.Length != MlDsa65SignatureBytes)
         {
-            // Native MLDsa.SignData requires a contiguous data span, matching BC BlockUpdate without FIPS 204 context divergence.
-            var prefixed = BuildSignatureInput(message);
-            using var dsa = privateKey.Length == MlDsa65PrivateSeedBytes
-                ? MLDsa.ImportMLDsaPrivateSeed(MLDsaAlgorithm.MLDsa65, privateKey.AsSpan())
-                : MLDsa.ImportMLDsaPrivateKey(MLDsaAlgorithm.MLDsa65, privateKey.AsSpan());
-            var sig = new byte[MLDsaAlgorithm.MLDsa65.SignatureSizeInBytes];
-            // Pass explicit Span views so SignData never binds to the byte[] context overload.
-            dsa.SignData(prefixed.AsSpan(), sig.AsSpan());
-            if (sig.Length != MlDsa65SignatureBytes)
-            {
-                throw new CryptographicException($"Unexpected ML-DSA-65 signature length: {sig.Length}.");
-            }
-            return sig;
+            throw new CryptographicException($"Unexpected ML-DSA-65 signature length: {sig.Length}.");
         }
-
-        var bcPriv = privateKey.Length == MlDsa65PrivateSeedBytes
-            ? MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, privateKey)
-            : MLDsaPrivateKeyParameters.FromEncoding(MLDsaParameters.ml_dsa_65, privateKey);
-        var signer = new MLDsaSigner(MLDsaParameters.ml_dsa_65, deterministic: true);
-        signer.Init(forSigning: true, bcPriv);
-        signer.BlockUpdate(SignatureDomainPrefix);
-        signer.BlockUpdate(message);
-        return signer.GenerateSignature();
+        return sig;
     }
 
-    private static bool VerifyMlDsa65(byte[] publicKey, ReadOnlySpan<byte> message, byte[] signature, bool forceBouncyCastleFallback)
+    private static bool VerifyMlDsa65(byte[] publicKey, ReadOnlySpan<byte> signatureInput, byte[] signature)
     {
         try
         {
-            if (!forceBouncyCastleFallback && MLDsa.IsSupported)
-            {
-                // Native MLDsa.VerifyData requires a contiguous data span, matching BC BlockUpdate without FIPS 204 context divergence.
-                var prefixed = BuildSignatureInput(message);
-                using var dsa = MLDsa.ImportMLDsaPublicKey(MLDsaAlgorithm.MLDsa65, publicKey.AsSpan());
-                return dsa.VerifyData(prefixed.AsSpan(), signature.AsSpan());
-            }
-
-            var bcPub = MLDsaPublicKeyParameters.FromEncoding(MLDsaParameters.ml_dsa_65, publicKey);
-            var verifier = new MLDsaSigner(MLDsaParameters.ml_dsa_65, deterministic: true);
-            verifier.Init(forSigning: false, bcPub);
-            verifier.BlockUpdate(SignatureDomainPrefix);
-            verifier.BlockUpdate(message);
-            return verifier.VerifySignature(signature);
+            using var dsa = MLDsa.ImportMLDsaPublicKey(MLDsaAlgorithm.MLDsa65, publicKey.AsSpan());
+            return dsa.VerifyData(signatureInput, signature.AsSpan());
         }
-        catch (Exception error) when (error is ArgumentException or CryptographicException or Org.BouncyCastle.Crypto.CryptoException)
+        catch (Exception error) when (error is ArgumentException or CryptographicException)
         {
             return false;
         }

@@ -55,7 +55,7 @@ public sealed class ProjectionCacheTests
         {
             var cache = new ProjectionCache(root);
             await cache.SaveAsync("local", "p-1", ToRequest(Snapshot(nextSeq: 5, totalEvents: 5)), TestContext.Current.CancellationToken);
-            var loaded = cache.TryLoad("local", "p-1", logLength: 4096, totalEvents: 500);
+            var loaded = cache.TryLoad("local", "p-1", totalEvents: 500);
             Assert.NotNull(loaded);
             Assert.Equal(5, loaded.NextSeq);
         }
@@ -64,6 +64,101 @@ public sealed class ProjectionCacheTests
             if (Directory.Exists(root))
                 Directory.Delete(root, recursive: true);
         }
+    }
+
+    /**
+     * 已存的块与这一次投影对不上(同一段折成了别的消息条数)时: 新的整块要把旧块换掉, 而不是被丢掉。
+     *
+     * 旧行为: 新块盖住的是已经存过的区段, 于是被当成"没有新内容"丢掉, 只换掉尾部与界面状态 ——
+     * 清单里的消息条数从此与界面状态永远差一条, 以后每次打开都判为未命中整段重放(界面一直"落后 N 条")。
+     */
+    [Fact]
+    public async Task Store_ReplacesAStaleBlockWithTheFullReCapture_InsteadOfAnUnusableCache()
+    {
+        var root = TempTree.CreateDirectory("dsh-projection-stale-blocks");
+        try
+        {
+            var cache = new ProjectionCache(root);
+            await cache.SaveAsync("local", "stale", Blocked(nextSeq: 12, blockEnd: 10, messages: 1), TestContext.Current.CancellationToken);
+            Assert.Equal("m0", Assert.Single(cache.TryLoad("local", "stale", 12)!.Messages).Text);
+
+            // 这条会话被整段重新投影了一遍: 同一区间里现在有两条消息(一段思考被拆成两段)。
+            await cache.SaveAsync("local", "stale", Blocked(nextSeq: 12, blockEnd: 10, messages: 2), TestContext.Current.CancellationToken);
+            var loaded = cache.TryLoad("local", "stale", 12);
+            Assert.NotNull(loaded);
+            Assert.Equal(2, loaded.Messages.Count);
+            Assert.Equal(["m0", "m1"], loaded.Messages.Select(message => message.Text));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /** 一份对不上的快照(清单条数与界面状态不一致)不许写下去: 写下去就是一份永远命不中的缓存。 */
+    [Fact]
+    public async Task Store_RefusesASnapshotWhoseUiStatesDoNotMatchItsMessages()
+    {
+        var root = TempTree.CreateDirectory("dsh-projection-mismatch");
+        try
+        {
+            var cache = new ProjectionCache(root);
+            await cache.SaveAsync("local", "mismatch", Blocked(nextSeq: 12, blockEnd: 10, messages: 1), TestContext.Current.CancellationToken);
+            var refused = Blocked(nextSeq: 12, blockEnd: 10, messages: 1) with
+            {
+                UiState = new ProjectionUiState
+                {
+                    States = [new MessageUiState(0, false, false, 0), new MessageUiState(1, false, false, 0)],
+                },
+            };
+            await cache.SaveAsync("local", "mismatch", refused, TestContext.Current.CancellationToken);
+            var loaded = cache.TryLoad("local", "mismatch", 12);
+            Assert.NotNull(loaded);
+            Assert.Single(loaded.Messages);
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /** 一段已完成回合的块(覆盖 [0, blockEnd))加一份空尾部: 块里放 messages 条消息。 */
+    private static ProjectionSaveRequest Blocked(long nextSeq, long blockEnd, int messages)
+    {
+        var items = Enumerable.Range(0, messages)
+            .Select(index => new MessageSnapshot
+            {
+                Role = "你", Kind = (int)MessageKind.User, Text = $"m{index}", RenderSeq = index, Detail = "",
+                IsExpanded = true, IsStreaming = false, Feedback = 0, ToolName = "", ArgumentText = "",
+                ResultText = "", HasResult = false, IsToolError = false, IsDiffExpanded = false, IsSubagentTool = false,
+            })
+            .ToList();
+        return new ProjectionSaveRequest
+        {
+            NextSeq = nextSeq,
+            Contiguous = true,
+            TotalEvents = nextSeq,
+            LogLength = 4096,
+            LastEventTime = 1700000000000,
+            LastEventType = "user/message",
+            BlocksEndSeq = blockEnd,
+            NewBlock = new ProjectionBlock
+            {
+                FirstSeq = 0, EndSeq = blockEnd, Messages = items, Trace = [], Diffs = [], Deliverables = [],
+            },
+            Tail = new ProjectionTail
+            {
+                NextSeq = nextSeq, RenderedAny = true, IsBusy = false, CompactionBusy = false,
+                Messages = [], Trace = [], LastUserMessageSeqs = [], PendingToolCalls = [],
+                Tokens = new TokenStatsSnapshot(0, 0, 0, null, 0, ""), Deliverables = [], Diffs = [], Queued = [],
+            },
+            UiState = new ProjectionUiState
+            {
+                States = [.. items.Select((item, index) => new MessageUiState(index, item.IsExpanded, item.IsDiffExpanded, item.Feedback))],
+            },
+        };
     }
 
     /** 一份最小的合法投影: 一条用户消息, 覆盖到第 nextSeq 条, 日志修订 4096 字节。 */
@@ -141,13 +236,12 @@ public sealed class ProjectionCacheTests
         Assert.True(File.Exists(Path.Combine(directory, "manifest.json")), $"cache manifest missing: {directory}");
         Assert.True(File.Exists(Path.Combine(directory, "tail.bin")));
         Assert.True(File.Exists(Path.Combine(directory, "ui.bin")));
-        var loaded = cache.TryLoad("local", "s-1", 4096, 8);
+        var loaded = cache.TryLoad("local", "s-1", 8);
         Assert.NotNull(loaded);
         Assert.Equal(8, loaded.NextSeq);
         Assert.Equal("hi", Assert.Single(loaded.Messages).Text);
-        // 日志变短(回退)或条数变少: 前缀不再可信。
-        Assert.Null(cache.TryLoad("local", "s-1", 2048, 8));
-        Assert.Null(cache.TryLoad("local", "s-1", 4096, 4));
+        // 日志的条数变少(回退): 缓存记的比它多, 前缀不再可信。
+        Assert.Null(cache.TryLoad("local", "s-1", 4));
         // 锚点: 同位置的那条事件换了(回退后又追加到同样长度)就不认。
         Assert.True(ProjectionCache.AnchorMatches(loaded, Anchor(7, 1700000000000, "user/message")));
         Assert.False(ProjectionCache.AnchorMatches(loaded, Anchor(7, 1700000000001, "user/message")));
@@ -156,7 +250,7 @@ public sealed class ProjectionCacheTests
 
         await File.WriteAllBytesAsync(
             Path.Combine(directory, "manifest.json"), [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9], TestContext.Current.CancellationToken);
-        Assert.Null(cache.TryLoad("local", "s-1", 4096, 8));
+        Assert.Null(cache.TryLoad("local", "s-1", 8));
         Directory.Delete(root, recursive: true);
     }
 
@@ -189,14 +283,14 @@ public sealed class ProjectionCacheTests
             var secondSave = cache.SaveAsync("local", "race", ToRequest(newer), TestContext.Current.CancellationToken);
             await Task.WhenAll(firstSave, secondSave);
 
-            var loaded = cache.TryLoad("local", "race", 4096, 8);
+            var loaded = cache.TryLoad("local", "race", 8);
             Assert.NotNull(loaded);
             Assert.Equal((int)MessageFeedback.Disliked, Assert.Single(loaded.Messages).Feedback);
 
             var droppedSave = cache.SaveAsync("local", "drop-race", ToRequest(stale), TestContext.Current.CancellationToken);
             cache.Drop("local", "drop-race");
             await droppedSave;
-            Assert.Null(cache.TryLoad("local", "drop-race", 4096, 8));
+            Assert.Null(cache.TryLoad("local", "drop-race", 8));
         }
         finally
         {
@@ -259,7 +353,7 @@ public sealed class ProjectionCacheTests
                 UiState = ui,
             };
             await cache.SaveAsync("local", "chunked", first, TestContext.Current.CancellationToken);
-            var loaded = cache.TryLoad("local", "chunked", logLength: 8192, totalEvents: 8);
+            var loaded = cache.TryLoad("local", "chunked", totalEvents: 8);
             Assert.NotNull(loaded);
             Assert.Equal(4, loaded.BlocksEndSeq);
             Assert.Equal(["first", "bash"], loaded.Messages.Select(message => message.Text));
@@ -292,7 +386,7 @@ public sealed class ProjectionCacheTests
                 Tail = first.Tail with { NextSeq = 8, IsBusy = false, Messages = [], Trace = [], Diffs = [] },
             };
             await cache.SaveAsync("local", "chunked", second, TestContext.Current.CancellationToken);
-            var merged = cache.TryLoad("local", "chunked", logLength: 8192, totalEvents: 8);
+            var merged = cache.TryLoad("local", "chunked", totalEvents: 8);
             Assert.NotNull(merged);
             Assert.Equal(8, merged.BlocksEndSeq);
             Assert.Equal(["first", "bash"], merged.Messages.Select(message => message.Text));
@@ -633,9 +727,9 @@ public sealed class ProjectionCacheTests
     /** 等缓存覆盖到 total 条事件为止: 保存是后台任务, 不拿"什么时候写静"当被测行为。 */
     private static async Task<ProjectionSnapshot?> WaitForCacheAsync(ProjectionCache cache, SessionId id, long total)
     {
-        var saved = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, total);
+        var saved = cache.TryLoad(MachineSpec.LocalName, id.Value, total);
         await TestWait.EventuallyAsync(
-            () => (saved = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, total)) is { } snapshot
+            () => (saved = cache.TryLoad(MachineSpec.LocalName, id.Value, total)) is { } snapshot
                 && snapshot.NextSeq >= total,
             TestContext.Current.CancellationToken, CacheWriteBudget, CachePollInterval);
         return saved is { } last && last.NextSeq >= total ? last : null;
@@ -670,7 +764,7 @@ public sealed class ProjectionCacheTests
         await busy.SaveProjectionAsync();
         first.Dispose();
         Assert.True(Directory.Exists(directory), $"正在跑的会话也必须写缓存: {directory}");
-        Assert.True(cache.TryLoad(MachineSpec.LocalName, id.Value, logLength: 1 << 20, totalEvents: session.Seq)?.IsBusy,
+        Assert.True(cache.TryLoad(MachineSpec.LocalName, id.Value, totalEvents: session.Seq)?.IsBusy,
             "忙碌标记要原样存下来(恢复后由尾部重放校正)");
 
         var second = await environment.OpenChatAsync(id, cache);
@@ -712,7 +806,7 @@ public sealed class ProjectionCacheTests
         await fresh.ProjectionCompleted;
         await fresh.SaveProjectionAsync();
         first.Dispose();
-        var written = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, long.MaxValue);
+        var written = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue);
         Assert.NotNull(written);
 
         Append(session, new TurnStartPayload(2));
@@ -731,7 +825,7 @@ public sealed class ProjectionCacheTests
         await reopened.SaveProjectionAsync();
         second.Dispose();
 
-        var rewritten = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, long.MaxValue);
+        var rewritten = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue);
         Assert.NotNull(rewritten);
         Assert.True(rewritten.NextSeq > written.NextSeq, $"cache was not rewritten: {written.NextSeq} -> {rewritten.NextSeq}");
     });
@@ -784,7 +878,7 @@ public sealed class ProjectionCacheTests
         Assert.True(secondBlocks.Count > firstBlocks.Count, "new turn should append a block");
         foreach (var (name, hash) in firstBlocks)
             Assert.Equal(hash, secondBlocks[name]);
-        var loaded = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, long.MaxValue);
+        var loaded = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue);
         Assert.NotNull(loaded);
         Assert.Contains(loaded.Messages, message => message.Text == "第二回合");
 
@@ -896,7 +990,7 @@ public sealed class ProjectionCacheTests
         await fresh.SaveProjectionAsync();
         first.Dispose();
 
-        var stored = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, long.MaxValue);
+        var stored = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue);
         Assert.NotNull(stored);
         var storedCard = Assert.Single(stored.Diffs);
         Assert.Equal(DiffTranscriptLines, storedCard.LineCount);

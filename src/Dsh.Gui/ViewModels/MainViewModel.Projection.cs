@@ -18,6 +18,15 @@ public sealed partial class MainViewModel
             return;
         var show = _showGeneration;
         var anchor = _chat.AnchorFor(_renderedSeq);
+        // 每条消息都得落在已投影的区间里: 落在外面的那一条无处可存, 存下来就是一份与界面状态对不上的缓存。
+        foreach (var message in Messages)
+        {
+            if (message.IsQueued)
+                continue;
+            var seq = message.Seq ?? message.RenderSeq;
+            if (seq < 0 || seq >= anchor.NextSeq)
+                return;
+        }
         var latestBoundary = _lastTurnEndSeq >= 0 ? _lastTurnEndSeq + 1 : 0;
         var blocksEnd = Math.Clamp(Math.Max(_blocksEndSeq, latestBoundary), _blocksEndSeq, anchor.NextSeq);
         var request = CaptureSaveRequest(blocksEnd, anchor);
@@ -25,6 +34,8 @@ public sealed partial class MainViewModel
         if (_disposed || show != _showGeneration)
             return;
         _blocksEndSeq = Math.Max(_blocksEndSeq, result.BlocksEndSeq);
+        _blocksMessageCount = Messages.Count(message =>
+            !message.IsQueued && (message.Seq ?? message.RenderSeq) < _blocksEndSeq);
     }
 
     private ProjectionSaveRequest CaptureSaveRequest(long blocksEnd, ProjectionAnchor anchor)
@@ -40,6 +51,13 @@ public sealed partial class MainViewModel
         }
         var block = blocksEnd > _blocksEndSeq ? CaptureBlock(_blocksEndSeq, blocksEnd, positions) : null;
         var tail = CaptureTail(blocksEnd, anchor, positions);
+        if (_blocksMessageCount + (block?.Messages.Count ?? 0) + tail.Messages.Count != globalMessages.Count && blocksEnd > 0)
+        {
+            // 已存块里的消息与现在这一份对不上(补洞回来的更早事件, 或者上一次投影把同一段折成了别的条数):
+            // 从 0 重铺一份整块交给缓存层, 让它把旧块整段换掉 —— 否则清单与界面状态会一直对不上, 缓存永远命不中。
+            block = CaptureBlock(0, blocksEnd, positions);
+            tail = CaptureTail(blocksEnd, anchor, positions);
+        }
         return new ProjectionSaveRequest
         {
             NextSeq = anchor.NextSeq,
