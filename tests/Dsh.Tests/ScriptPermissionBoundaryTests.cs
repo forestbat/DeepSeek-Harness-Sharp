@@ -372,6 +372,29 @@ public sealed class ScriptPermissionBoundaryTests
 
     [Fact(Timeout = 120000)]
     [Trait("Category", "SandboxNative")]
+    public async Task WindowsPwshTool_RunsSandboxedCommandsWithOutputAndWriteAccess()
+    {
+        if (!OperatingSystem.IsWindows())
+            Assert.Skip("These script sandbox settings require Windows AppContainer.");
+        using var fixture = new Fixture(true, true, true, false, TestContext.Current.CancellationToken);
+        using var registration = PwshTool.Register(fixture.Context);
+        var outputPath = Path.Combine(fixture.Workspace, "pwsh-sandbox.txt");
+        var result = await fixture.Execute("pwsh", new
+        {
+            command = "Write-Output 'pwsh-sandbox-ok'; [IO.File]::WriteAllText('pwsh-sandbox.txt', 'written'); [IO.File]::ReadAllText('pwsh-sandbox.txt')",
+            description = "Verify sandboxed pwsh output and write access",
+            workdir = fixture.Workspace,
+        });
+        Assert.False(result.IsError, TextOf(result));
+        var stdout = StdoutOf(result);
+        Assert.True(stdout.Contains("pwsh-sandbox-ok", StringComparison.Ordinal), TextOf(result));
+        Assert.True(stdout.Contains("written", StringComparison.Ordinal), TextOf(result));
+        Assert.Equal("written", await File.ReadAllTextAsync(outputPath,
+            TestContext.Current.CancellationToken));
+    }
+
+    [Fact(Timeout = 120000)]
+    [Trait("Category", "SandboxNative")]
     public async Task WindowsReadOnlyWorkdir_UsesProjFsWithoutWriteAccess()
     {
         if (!OperatingSystem.IsWindows())
