@@ -197,7 +197,7 @@ public sealed class PiAiOAuthProviderTests
                     PiAiCatalog.AnthropicId,
                     promptHandler: (_, _, _, _) =>
                     {
-                        var state = PiAiOAuthHttp.ExtractSingleQuery(new Uri(capturedAuthorizeUrl!).Query, "state");
+                        var state = OAuthPkce.TryGetSingleQueryParameter(new Uri(capturedAuthorizeUrl!).Query, "state");
                         return Task.FromResult<string?>($"auth-code-ant#{state}");
                     },
                     cancellationToken: cancellationToken);
@@ -261,21 +261,24 @@ public sealed class PiAiOAuthProviderTests
     {
         using var home = new AccountTempHome();
         var dir = Path.Combine(home.Root, "credentials", "oauth");
-        var clock = new TestClock(DateTimeOffset.FromUnixTimeSeconds(1760000000));
+        var clock = new ManualClock(DateTimeOffset.FromUnixTimeSeconds(1760000000));
         using var store = new OAuthCredentialStore(dir, timeProvider: clock);
         var ct = TestContext.Current.CancellationToken;
 
         // 1. OpenRouter PKCE ephemeral loopback (no state)
         var openRouter = new OpenRouterOAuthProvider(() => new PassThroughHandler(new StubHttpHandler(req =>
             StubHttpHandler.Json(HttpStatusCode.OK, new JsonObject { ["key"] = "or-sample-key" }.ToJsonString()))));
+        var openRouterUi = new FakeUi(async url =>
+        {
+            var callback = OAuthPkce.TryGetSingleQueryParameter(new Uri(url).Query, "callback_url")!;
+            using var http = new HttpClient();
+            using var response = await http.GetAsync($"{callback}?code=or-code-1", ct);
+        });
         var orSlot = await openRouter.LoginAsync(
-            new FakeUi(onUrl: url =>
-            {
-                var callback = PiAiOAuthHttp.ExtractSingleQuery(new Uri(url).Query, "callback_url")!;
-                _ = new HttpClient().GetAsync($"{callback}?code=or-code-1", ct);
-            }),
+            openRouterUi,
             new OAuthFlowLoginRequest(AllowManualFallback: false),
             ct);
+        await openRouterUi.CallbackTask;
         Assert.Equal("or-sample-key", orSlot.AccessToken);
         Assert.Null(orSlot.RefreshToken);
 
@@ -292,7 +295,7 @@ public sealed class PiAiOAuthProviderTests
         });
         var meta = new MetaOAuthProvider(() => new PassThroughHandler(metaHandler), clock);
         var metaLoginTask = meta.LoginAsync(new FakeUi(), new OAuthFlowLoginRequest(), ct);
-        await clock.AdvanceNextAsync(TimeSpan.FromSeconds(5), ct);
+        await clock.AdvanceWhenWaitingAsync(TimeSpan.FromSeconds(5), ct);
         var metaSlot = await metaLoginTask;
         Assert.Equal("meta-key-1", metaSlot.AccessToken);
         Assert.Equal("meta-id-token", metaSlot.RefreshToken);
@@ -313,7 +316,7 @@ public sealed class PiAiOAuthProviderTests
         });
         var kimi = Dsh.Llm.PiAi.Plugin.CreateKimiCodingProvider(() => new PassThroughHandler(kimiHandler), clock);
         var kimiLoginTask = kimi.LoginAsync(new FakeUi(), new OAuthFlowLoginRequest(), ct);
-        await clock.AdvanceNextAsync(TimeSpan.FromSeconds(5), ct);
+        await clock.AdvanceWhenWaitingAsync(TimeSpan.FromSeconds(5), ct);
         var kimiSlot = await kimiLoginTask;
         Assert.Equal("kimi-access", kimiSlot.AccessToken);
         Assert.Equal("kimi-refresh", kimiSlot.RefreshToken);
@@ -331,7 +334,7 @@ public sealed class PiAiOAuthProviderTests
         });
         var xai = Dsh.Llm.PiAi.Plugin.CreateXaiProvider(() => new PassThroughHandler(xaiHandler), clock);
         var xaiTask = xai.LoginAsync(new FakeUi(), new OAuthFlowLoginRequest(), ct);
-        await clock.AdvanceNextAsync(TimeSpan.FromSeconds(5), ct);
+        await clock.AdvanceWhenWaitingAsync(TimeSpan.FromSeconds(5), ct);
         var xaiSlot = await xaiTask;
         var xaiRefreshed = await xai.RefreshAsync(xaiSlot, ct);
         Assert.Equal("xai-at-2", xaiRefreshed.AccessToken);
@@ -344,7 +347,7 @@ public sealed class PiAiOAuthProviderTests
         var baseUrl = GitHubCopilotOAuthProvider.ResolveBaseUrlFromToken("tid=1;proxy-ep=proxy.business.githubcopilot.com;exp=999");
         Assert.Equal("https://api.business.githubcopilot.com", baseUrl);
 
-        var clock = new TestClock(DateTimeOffset.FromUnixTimeSeconds(1760000000));
+        var clock = new ManualClock(DateTimeOffset.FromUnixTimeSeconds(1760000000));
         var policyPosted = new List<string>();
         var handler = new StubHttpHandler(req =>
         {
@@ -371,7 +374,7 @@ public sealed class PiAiOAuthProviderTests
         var copilot = new GitHubCopilotOAuthProvider(() => new PassThroughHandler(handler), clock);
         var ct = TestContext.Current.CancellationToken;
         var task = copilot.LoginAsync(new FakeUi(), new OAuthFlowLoginRequest(), ct);
-        await clock.AdvanceNextAsync(TimeSpan.FromSeconds(5), ct);
+        await clock.AdvanceWhenWaitingAsync(TimeSpan.FromSeconds(5), ct);
         var slot = await task;
 
         Assert.Equal("https://api.individual.githubcopilot.com", slot.BaseUrl);
@@ -528,19 +531,23 @@ public sealed class PiAiOAuthProviderTests
         OAuthBrowserLauncher.Override = _ => true;
         try
         {
+            var directUi = new FakeUi(async url =>
+            {
+                var state = OAuthPkce.TryGetSingleQueryParameter(new Uri(url).Query, "state")!;
+                var redirect = OAuthPkce.TryGetSingleQueryParameter(new Uri(url).Query, "redirect_uri")!;
+                using var http = new HttpClient();
+                using var response = await http.GetAsync($"{redirect}?code=oa-code&state={state}&client_id=issued_client_42", ct);
+            });
             var slot = await openAiDirect.LoginAsync(
-                new FakeUi(url =>
-                {
-                    var state = PiAiOAuthHttp.ExtractSingleQuery(new Uri(url).Query, "state")!;
-                    var redirect = PiAiOAuthHttp.ExtractSingleQuery(new Uri(url).Query, "redirect_uri")!;
-                    _ = new HttpClient().GetAsync($"{redirect}?code=oa-code&state={state}&client_id=issued_client_42", ct);
-                }),
+                directUi,
                 new OAuthFlowLoginRequest(AllowManualFallback: false),
                 ct);
-            Assert.Equal("issued_client_42", slot.AccountId);
+            await directUi.CallbackTask;
+            Assert.Equal("issued_client_42", slot.ClientId);
+            Assert.Null(slot.AccountId);
             Assert.Equal("direct@example.com", slot.Email);
             var refreshed = await openAiDirect.RefreshAsync(slot, ct);
-            Assert.Equal("issued_client_42", refreshed.AccountId);
+            Assert.Equal("issued_client_42", refreshed.ClientId);
         }
         finally
         {
@@ -659,9 +666,16 @@ public sealed class PiAiOAuthProviderTests
         }
     }
 
-    private sealed class FakeUi(Action<string>? onUrl = null) : IOAuthFlowUi
+    private sealed class FakeUi(Func<string, Task>? onUrl = null) : IOAuthFlowUi
     {
-        public void ShowAuthorizationUrl(string authorizeUrl, string? redirectUri = null) => onUrl?.Invoke(authorizeUrl);
+        /** 回环回调请求的任务: 测试在 LoginAsync 后 await 它, 确保请求真正完成、HttpClient 已释放。 */
+        public Task CallbackTask { get; private set; } = Task.CompletedTask;
+
+        public void ShowAuthorizationUrl(string authorizeUrl, string? redirectUri = null)
+        {
+            if (onUrl is not null)
+                CallbackTask = onUrl(authorizeUrl);
+        }
 
         public void ShowDeviceCode(string userCode, string verificationUri, DateTimeOffset? expiresAt = null, string? verificationUriComplete = null) { }
 
@@ -684,61 +698,4 @@ public sealed class PiAiOAuthProviderTests
             => refresher(slot);
     }
 
-    private sealed class TestClock(DateTimeOffset initial) : TimeProvider
-    {
-        private readonly Lock _gate = new();
-        private readonly List<(DateTimeOffset Target, TaskCompletionSource Tcs)> _waiters = [];
-        private DateTimeOffset _now = initial;
-
-        public override DateTimeOffset GetUtcNow()
-        {
-            lock (_gate)
-                return _now;
-        }
-
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-        {
-            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            tcs.Task.ContinueWith(_ => callback(state), TaskScheduler.Default);
-            lock (_gate)
-                _waiters.Add((_now + dueTime, tcs));
-            return new NoopTimer();
-        }
-
-        public async Task AdvanceNextAsync(TimeSpan delta, CancellationToken ct)
-        {
-            while (true)
-            {
-                ct.ThrowIfCancellationRequested();
-                lock (_gate)
-                {
-                    if (_waiters.Count > 0)
-                        break;
-                }
-                await Task.Yield();
-            }
-            List<TaskCompletionSource> ready = [];
-            lock (_gate)
-            {
-                _now += delta;
-                for (var i = _waiters.Count - 1; i >= 0; i--)
-                {
-                    if (_waiters[i].Target <= _now)
-                    {
-                        ready.Add(_waiters[i].Tcs);
-                        _waiters.RemoveAt(i);
-                    }
-                }
-            }
-            foreach (var tcs in ready)
-                tcs.TrySetResult();
-        }
-
-        private sealed class NoopTimer : ITimer
-        {
-            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
-            public void Dispose() { }
-            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-        }
-    }
 }

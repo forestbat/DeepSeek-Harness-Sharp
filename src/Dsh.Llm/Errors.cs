@@ -150,3 +150,79 @@ public sealed class AggregateErrorException : Exception
 
     public IReadOnlyList<Exception> InnerExceptions { get; }
 }
+
+/**
+ * HTTP 失败 → LlmFailure 的共享分类: 解析 `{error:{message,code}}` / `{detail}` 形状,
+ * 按状态码与错误文本归到凭据/配额/限流/上下文超限/服务端。PiAi 各适配器共用这一份,
+ * 不再每个适配器各写一份映射。
+ */
+public static class LlmHttpFailure
+{
+    public static LlmFailure FromResponse(HttpResponseMessage response, string rawBody, string label)
+    {
+        var status = (int)response.StatusCode;
+        var message = $"{label} API error (HTTP {status})";
+        string? code = null;
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(rawBody);
+            var root = document.RootElement;
+            if (root.TryGetProperty("error", out var error) && error.ValueKind == System.Text.Json.JsonValueKind.Object)
+            {
+                message = OAuthDeviceFlow.ReadString(error, "message") ?? message;
+                code = OAuthDeviceFlow.ReadString(error, "code");
+            }
+            else if (OAuthDeviceFlow.ReadString(root, "detail") is { Length: > 0 } detail)
+            {
+                message = detail;
+            }
+        }
+        catch (System.Text.Json.JsonException)
+        {
+        }
+        var delay = RetryAfterHeader.ParseMs(
+            response.Headers.TryGetValues("retry-after", out var values) ? values.FirstOrDefault() : null,
+            DateTimeOffset.UtcNow);
+        return new LlmFailure(message, MapErrorCode(status, code, message), status, delay);
+    }
+
+    /** 流内 error 事件没有 HTTP 状态码时用同一套分类(status 传 0)。 */
+    public static string MapErrorCode(int status, string? code, string message)
+    {
+        if (status is 401 or 403)
+            return LlmFailureCodes.InvalidCredential;
+        if (LlmFailureClassifiers.IsQuotaExceededError($"{code} {message}"))
+            return LlmFailureCodes.Quota;
+        if (status == 429)
+            return LlmFailureCodes.RateLimit;
+        if (LlmFailureClassifiers.IsContextWindowExceededError($"{code} {message}"))
+            return LlmFailureCodes.ContextWindowExceeded;
+        if (status >= 500)
+            return LlmFailureCodes.Server;
+        return status > 0 ? $"HTTP_{status}" : LlmFailureCodes.Server;
+    }
+}
+
+/** Responses 风格 usage 对象 → TokenUsage 的共享解析(input/output/total + cached/reasoning 明细)。 */
+public static class LlmUsageJson
+{
+    public static TokenUsage? TryParseResponsesUsage(System.Text.Json.JsonElement response)
+    {
+        if (!response.TryGetProperty("usage", out var usage) || usage.ValueKind != System.Text.Json.JsonValueKind.Object)
+            return null;
+        static double? Num(System.Text.Json.JsonElement element, string key)
+            => element.TryGetProperty(key, out var prop) && prop.ValueKind == System.Text.Json.JsonValueKind.Number
+                ? prop.GetDouble()
+                : null;
+        var input = Num(usage, "input_tokens") ?? 0;
+        var output = Num(usage, "output_tokens") ?? 0;
+        var total = Num(usage, "total_tokens") ?? input + output;
+        double? cached = null;
+        if (usage.TryGetProperty("input_tokens_details", out var inputDetails))
+            cached = Num(inputDetails, "cached_tokens");
+        double? reasoning = null;
+        if (usage.TryGetProperty("output_tokens_details", out var outputDetails))
+            reasoning = Num(outputDetails, "reasoning_tokens");
+        return new TokenUsage(input, output, total, cached, null, reasoning);
+    }
+}

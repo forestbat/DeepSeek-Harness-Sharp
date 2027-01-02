@@ -14,7 +14,8 @@ public sealed class OAuthHttpDelegatingHandler(
     string? defaultBaseUrl = null,
     Action<HttpRequestMessage, OAuthAccountSlot>? configureRequest = null,
     TimeProvider? timeProvider = null,
-    Func<byte[], OAuthAccountSlot, byte[]?>? rewriteBody = null) : DelegatingHandler(innerHandler)
+    Func<byte[], OAuthAccountSlot, byte[]?>? rewriteBody = null,
+    Action<string>? logWarn = null) : DelegatingHandler(innerHandler)
 {
     private const int MaxAccountRotations = 8;
 
@@ -25,6 +26,7 @@ public sealed class OAuthHttpDelegatingHandler(
     private readonly Uri? _defaultBaseUri = TryParseUri(defaultBaseUrl);
     private readonly Action<HttpRequestMessage, OAuthAccountSlot>? _configureRequest = configureRequest;
     private readonly TimeProvider _clock = timeProvider ?? TimeProvider.System;
+    private readonly Action<string>? _logWarn = logWarn;
 
     protected override async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request,
@@ -44,6 +46,7 @@ public sealed class OAuthHttpDelegatingHandler(
                 && slot.RefreshToken is { Length: > 0 }
                 && refreshAttempted.Add(slot.AccountKey))
             {
+                _logWarn?.Invoke($"OAuth provider '{_providerId}' got HTTP 401; refreshing the token and retrying once.");
                 response.Dispose();
                 slot = await RefreshAfterUnauthorizedAsync(slot, cancellationToken).ConfigureAwait(false);
                 continue;
@@ -57,6 +60,7 @@ public sealed class OAuthHttpDelegatingHandler(
                     .ConfigureAwait(false);
                 if (rotated is null || triedAccounts.Contains(rotated.AccountKey))
                     return response;
+                _logWarn?.Invoke($"OAuth provider '{_providerId}' got HTTP 429; cooling down the account and rotating to another signed-in account.");
                 response.Dispose();
                 slot = rotated;
                 continue;
@@ -146,6 +150,17 @@ public sealed class OAuthHttpDelegatingHandler(
     {
         if (requestUri is null || string.IsNullOrWhiteSpace(slotBaseUrl) || !Uri.TryCreate(slotBaseUrl, UriKind.Absolute, out var targetBase))
             return requestUri;
+        // 重写目标来自凭据槽位里持久化的 BaseUrl: 只许 https(本地回环除外),
+        // 否则 bearer token 与用户内容会明文发往 http 端点。scheme 不合规时不重写,
+        // 请求仍发往适配器配置的默认端点。
+        var isHttps = string.Equals(targetBase.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        var isLoopbackHttp = string.Equals(targetBase.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && targetBase.IsLoopback;
+        if (!isHttps && !isLoopbackHttp)
+        {
+            _logWarn?.Invoke($"OAuth provider '{_providerId}' stored base URL is not https; ignoring it for request routing.");
+            return requestUri;
+        }
         if (_defaultBaseUri is not null
             && string.Equals(requestUri.Scheme, _defaultBaseUri.Scheme, StringComparison.OrdinalIgnoreCase)
             && string.Equals(requestUri.Host, _defaultBaseUri.Host, StringComparison.OrdinalIgnoreCase)
@@ -153,9 +168,12 @@ public sealed class OAuthHttpDelegatingHandler(
         {
             var defaultPath = _defaultBaseUri.AbsolutePath.TrimEnd('/');
             var requestPath = requestUri.AbsolutePath;
-            var relativePath = defaultPath.Length > 0 && requestPath.StartsWith(defaultPath, StringComparison.Ordinal)
-                ? requestPath[defaultPath.Length..]
-                : requestPath;
+            // 按路径段比对: /v1 只能切 /v1/... 的前缀, 不能把 /v10/xxx 当同前缀切掉。
+            var relativePath = defaultPath.Length > 0
+                && (string.Equals(requestPath, defaultPath, StringComparison.Ordinal)
+                    || requestPath.StartsWith($"{defaultPath}/", StringComparison.Ordinal))
+                    ? requestPath[defaultPath.Length..]
+                    : requestPath;
             var targetBasePath = targetBase.AbsolutePath.TrimEnd('/');
             var builder = new UriBuilder(requestUri)
             {

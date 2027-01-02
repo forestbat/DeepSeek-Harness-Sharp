@@ -30,7 +30,8 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
 
     private readonly string _providerId;
     private readonly string _baseUrl;
-    private readonly string _apiKey;
+    private readonly string? _apiKey;
+    private readonly Func<CancellationToken, Task<LlmCredential>>? _resolveCredential;
     private readonly System.Text.Json.Nodes.JsonObject? _requestBody;
     private readonly IReadOnlyList<ProviderModelSpec> _models;
     private readonly ModelsDevReasoningSource _modelsDev;
@@ -54,15 +55,20 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
         ReasoningEffortsCache? reasoningEfforts = null,
         System.Text.Json.Nodes.JsonObject? requestBody = null,
         HttpMessageHandler? httpMessageHandler = null,
-        bool modelsOnly = false)
+        bool modelsOnly = false,
+        Func<CancellationToken, Task<LlmCredential>>? resolveCredential = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(providerId);
         ArgumentException.ThrowIfNullOrWhiteSpace(baseUrl);
-        ArgumentException.ThrowIfNullOrWhiteSpace(apiKey);
+        // 有按需解析器(OAuth 订阅)时静态 apiKey 可以为空: 真实令牌由解析器/传输层注入,
+        // 绝不拿占位符冒充凭据对外暴露(Connection 必须返回解析出的真实凭据)。
+        if (resolveCredential is null)
+            ArgumentException.ThrowIfNullOrWhiteSpace(apiKey);
 
         _providerId = providerId;
         _baseUrl = baseUrl.TrimEnd('/');
         _apiKey = apiKey;
+        _resolveCredential = resolveCredential;
         _requestBody = requestBody;
         _effortsCache = reasoningEfforts ?? new ReasoningEffortsCache(null);
         ProviderInfo = new LlmProviderInfo(providerId, "OpenAI-Compatible");
@@ -79,14 +85,17 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
         var routing = openRouter ? OpenRouterProviderRouting.FromRequestBody(requestBody) : null;
         var transportClient = httpClient ?? CreateClient(httpMessageHandler, requestBody, useResponses, openRouter);
         options.Transport = new HttpClientPipelineTransport(transportClient);
-        _openAi = new OpenAIClient(new ApiKeyCredential(apiKey), options);
+        // OpenAI SDK 要求构造时给一个非空 key; OAuth 路径的真实令牌由传输层
+        // (OAuthHttpDelegatingHandler)逐请求注入并剥掉这里的 Authorization 头,
+        // 这个占位值不会出现在 Connection 返回值里, 也不会发到线上。
+        _openAi = new OpenAIClient(new ApiKeyCredential(string.IsNullOrWhiteSpace(apiKey) ? "oauth" : apiKey), options);
         if (metadataSource is not null)
         {
             _metadata = metadataSource;
         }
         else
         {
-            var source = new ModelMetadataReasoningSource(baseUrl, apiKey, transportClient, routing);
+            var source = new ModelMetadataReasoningSource(baseUrl, apiKey, transportClient, routing, resolveCredential);
             _metadata = source;
             _discoveredModels = source;
             source.RequestRefresh();
@@ -116,9 +125,15 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
     public override LlmProviderConnection? Connection => new(
         ProviderTypes.OpenAiCompatible,
         _baseUrl,
-        _ => Task.FromResult(new LlmCredential(_apiKey, LlmCredentialScheme.Bearer)),
+        ConnectionCredentialAsync,
         _useResponses ? ProviderApiStyles.Responses : ProviderApiStyles.ChatCompletions,
         _requestBody);
+
+    /** 连接凭据与模型请求同源: OAuth 路径走解析器拿真实令牌, 静态 key 路径返回配置的 key。 */
+    private async Task<LlmCredential> ConnectionCredentialAsync(CancellationToken cancellationToken)
+        => _resolveCredential is { } resolve
+            ? await resolve(cancellationToken).ConfigureAwait(false)
+            : new LlmCredential(_apiKey ?? "", LlmCredentialScheme.Bearer);
 
     /**
      * 可列出的模型 = settings 声明/models.dev 目录(带显示名与模态) ∪ 端点 /models 自报的(只有 id)。

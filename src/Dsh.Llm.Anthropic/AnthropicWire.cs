@@ -33,16 +33,25 @@ internal static class AnthropicWire
     public static string ToClaudeCodeName(string name)
         => ClaudeCodeToolNames.TryGetValue(name, out var canonical) ? canonical : name;
 
-    public static string FromClaudeCodeName(string name, IReadOnlyList<ToolSchema>? tools)
+    /**
+     * 模型返回的工具名反映射回本地注册名: 按本次请求实际注册的工具反向建映射
+     * (注册名经 ToClaudeCodeName 后与返回名比对), 而不是只看返回名是否与某个注册名同名 ——
+     * 后者会把映射表里有、本地没注册的名字(如 TaskOutput)原样当工具名返回, 调用落空且无痕。
+     * 未命中时回退原名并告警。
+     */
+    public static string FromClaudeCodeName(string name, IReadOnlyList<ToolSchema>? tools, Action<string>? warn = null)
     {
         if (tools is { Count: > 0 })
         {
             foreach (var tool in tools)
             {
-                if (string.Equals(tool.Name, name, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(ToClaudeCodeName(tool.Name), name, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(tool.Name, name, StringComparison.OrdinalIgnoreCase))
                     return tool.Name;
             }
         }
+        if (ClaudeCodeToolNames.Values.Contains(name, StringComparer.OrdinalIgnoreCase))
+            warn?.Invoke($"Anthropic OAuth returned Claude Code tool name \"{name}\" with no matching registered tool; passing it through unmapped.");
         return name;
     }
 

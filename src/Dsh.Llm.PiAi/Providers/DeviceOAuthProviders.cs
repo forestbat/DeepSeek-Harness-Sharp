@@ -9,7 +9,8 @@ namespace Dsh.Llm.PiAi;
 public sealed class GitHubCopilotOAuthProvider(
     Func<HttpMessageHandler>? handlerFactory = null,
     TimeProvider? timeProvider = null,
-    bool allowLoopbackHttp = false) : IOAuthFlowProvider
+    bool allowLoopbackHttp = false,
+    Action<string>? logWarn = null) : IOAuthFlowProvider
 {
     public const string ProviderId = PiAiCatalog.GitHubCopilotId;
 
@@ -87,7 +88,7 @@ public sealed class GitHubCopilotOAuthProvider(
             _clock,
             cancellationToken).ConfigureAwait(false);
 
-        var githubAccessToken = PiAiOAuthHttp.RequireString(tokenJson, "access_token", ProviderId);
+        var githubAccessToken = OAuthDeviceFlow.RequireString(tokenJson, "access_token", ProviderId);
         ui.ReportProgress("Fetching Copilot API token and enabled models...");
         var refreshed = await ExchangeCopilotTokenAsync(
             http,
@@ -97,13 +98,13 @@ public sealed class GitHubCopilotOAuthProvider(
             request.Label,
             cancellationToken).ConfigureAwait(false);
 
-        var enabledModels = await DiscoverAndEnableModelsAsync(http, refreshed.AccessToken, refreshed.BaseUrl!, cancellationToken)
+        // /models 发现 + policy 激活有服务端副作用, 这步要留; 发现到的清单不落盘 ——
+        // 模型清单以预设目录为准, 存一份没人读的副本只会过期误导。
+        _ = await DiscoverAndEnableModelsAsync(http, refreshed.AccessToken, refreshed.BaseUrl!, cancellationToken)
             .ConfigureAwait(false);
         var extra = new Dictionary<string, string>(StringComparer.Ordinal);
         if (domain != "github.com")
             extra["enterprise_domain"] = domain;
-        if (enabledModels.Count > 0)
-            extra["models"] = string.Join('\n', enabledModels);
         return refreshed with { Extra = extra };
     }
 
@@ -153,14 +154,13 @@ public sealed class GitHubCopilotOAuthProvider(
         };
         var result = await PiAiOAuthHttp.GetJsonAsync(http, url, ProviderId, cancellationToken, headers).ConfigureAwait(false);
         var json = PiAiOAuthHttp.RequireSuccessJson(result, ProviderId, "Copilot token exchange");
-        var copilotToken = PiAiOAuthHttp.RequireString(json, "token", ProviderId);
-        var expiresAtUnix = PiAiOAuthHttp.ReadLong(json, "expires_at")
+        var copilotToken = OAuthDeviceFlow.RequireString(json, "token", ProviderId);
+        var expiresAtUnix = OAuthDeviceFlow.ReadLong(json, "expires_at")
             ?? (_clock.GetUtcNow().AddMinutes(25).ToUnixTimeSeconds());
         var expiresAtMs = (DateTimeOffset.FromUnixTimeSeconds(expiresAtUnix) - ExpiryMargin).ToUnixTimeMilliseconds();
         var baseUrl = ResolveBaseUrlFromToken(copilotToken, enterpriseDomain);
-        var accountKey = !string.IsNullOrWhiteSpace(requestedKey) ? requestedKey : $"copilot-{domain}";
         return new OAuthAccountSlot(
-            accountKey,
+            OAuthTokenPayload.ResolveAccountKey(requestedKey, () => $"copilot-{domain}"),
             requestedLabel ?? (enterpriseDomain is null ? "GitHub Copilot" : $"Copilot ({enterpriseDomain})"),
             null,
             copilotToken,
@@ -189,11 +189,11 @@ public sealed class GitHubCopilotOAuthProvider(
         var toActivate = new List<string>();
         foreach (var entry in data.EnumerateArray())
         {
-            var id = PiAiOAuthHttp.ReadString(entry, "id");
+            var id = OAuthDeviceFlow.ReadString(entry, "id");
             if (string.IsNullOrWhiteSpace(id))
                 continue;
             var picker = entry.TryGetProperty("model_picker_enabled", out var p) && p.ValueKind == JsonValueKind.True;
-            var policy = entry.TryGetProperty("policy", out var pol) ? PiAiOAuthHttp.ReadString(pol, "state") : null;
+            var policy = entry.TryGetProperty("policy", out var pol) ? OAuthDeviceFlow.ReadString(pol, "state") : null;
             if (string.Equals(policy, "disabled", StringComparison.Ordinal))
                 continue;
             if (string.Equals(policy, "unconfigured", StringComparison.Ordinal))
@@ -219,6 +219,8 @@ public sealed class GitHubCopilotOAuthProvider(
                 policyHeaders).ConfigureAwait(false);
             if ((int)res.Status >= 200 && (int)res.Status < 300)
                 enabled.Add(modelId);
+            else
+                logWarn?.Invoke($"Copilot model policy activation for '{modelId}' failed (HTTP {(int)res.Status}); the model may stay unavailable.");
         }
         return [.. enabled.Distinct(StringComparer.Ordinal)];
     }
@@ -351,24 +353,19 @@ internal sealed class StandardDeviceOAuthProvider(
         string? requestedLabel)
     {
         var providerId = descriptor.ProviderId;
-        var accessToken = PiAiOAuthHttp.RequireString(json, "access_token", providerId);
-        var refreshToken = PiAiOAuthHttp.ReadString(json, "refresh_token");
-        if (string.IsNullOrWhiteSpace(refreshToken))
-        {
-            refreshToken = preservePreviousRefreshToken && !string.IsNullOrWhiteSpace(previousRefreshToken)
-                ? previousRefreshToken
-                : throw new OAuthException(OAuthFailure.Protocol, providerId, "Token response omitted refresh_token.");
-        }
-        var expiresIn = PiAiOAuthHttp.ReadLong(json, "expires_in") ?? 3600L;
-        var expiresAtMs = (_clock.GetUtcNow().AddSeconds(expiresIn) - _skew).ToUnixTimeMilliseconds();
-        var accountKey = !string.IsNullOrWhiteSpace(requestedKey) ? requestedKey : $"{providerId}-{Guid.NewGuid():N}";
+        var payload = OAuthTokenPayload.Parse(
+            json,
+            providerId,
+            _clock,
+            _skew,
+            preservePreviousRefreshToken ? previousRefreshToken : null);
         return new OAuthAccountSlot(
-            accountKey,
+            OAuthTokenPayload.ResolveAccountKey(requestedKey, () => $"{providerId}-{Guid.NewGuid():N}"),
             requestedLabel ?? descriptor.DisplayName,
             null,
-            accessToken,
-            refreshToken,
-            expiresAtMs);
+            payload.AccessToken,
+            payload.RefreshToken,
+            payload.ExpiresAtUnixMs);
     }
 }
 
@@ -438,7 +435,7 @@ public sealed class MetaOAuthProvider(
             _clock,
             cancellationToken).ConfigureAwait(false);
 
-        var identityToken = PiAiOAuthHttp.RequireString(idJson, "access_token", ProviderId);
+        var identityToken = OAuthDeviceFlow.RequireString(idJson, "access_token", ProviderId);
         ui.ReportProgress("Enabling Meta Model API access...");
         return await MintApiKeyAsync(http, identityToken, request.AccountKey, request.Label, cancellationToken)
             .ConfigureAwait(false);
@@ -473,10 +470,9 @@ public sealed class MetaOAuthProvider(
             cancellationToken,
             headers).ConfigureAwait(false);
         var json = PiAiOAuthHttp.RequireSuccessJson(result, ProviderId, "API key mint");
-        var apiKey = PiAiOAuthHttp.RequireString(json, "api_key", ProviderId);
-        var accountKey = !string.IsNullOrWhiteSpace(requestedKey) ? requestedKey : $"meta-{Guid.NewGuid():N}";
+        var apiKey = OAuthDeviceFlow.RequireString(json, "api_key", ProviderId);
         return new OAuthAccountSlot(
-            accountKey,
+            OAuthTokenPayload.ResolveAccountKey(requestedKey, () => $"meta-{Guid.NewGuid():N}"),
             requestedLabel ?? "Meta Muse Subscription",
             null,
             apiKey,
