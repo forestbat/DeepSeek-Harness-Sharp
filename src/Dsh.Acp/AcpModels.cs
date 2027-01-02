@@ -32,6 +32,17 @@ public sealed record AcpInitializeResponse(
     public bool CanResumeSession => AgentCapabilities is { ValueKind: JsonValueKind.Object } capabilities
         && capabilities.TryGetProperty("sessionCapabilities", out var session) && session.ValueKind == JsonValueKind.Object
         && session.TryGetProperty("resume", out var resume) && resume.ValueKind == JsonValueKind.Object;
+
+    /** `agentCapabilities.mcpCapabilities.http`: true when the agent accepts streamable HTTP entries inside session mcpServers. */
+    public bool SupportsHttpMcp => HasMcpCapability("http");
+
+    /** `agentCapabilities.mcpCapabilities.sse`: true when the agent accepts SSE entries inside session mcpServers. */
+    public bool SupportsSseMcp => HasMcpCapability("sse");
+
+    private bool HasMcpCapability(string propertyName)
+        => AgentCapabilities is { ValueKind: JsonValueKind.Object } capabilities
+            && capabilities.TryGetProperty("mcpCapabilities", out var mcp) && mcp.ValueKind == JsonValueKind.Object
+            && mcp.TryGetProperty(propertyName, out var enabled) && enabled.ValueKind == JsonValueKind.True;
 }
 
 /** MCP servers handed to the agent; this client passes none, so the list stays empty but must be present on the wire. */

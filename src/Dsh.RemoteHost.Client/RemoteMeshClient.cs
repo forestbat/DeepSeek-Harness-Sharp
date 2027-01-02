@@ -22,6 +22,30 @@ public sealed class RemoteMeshClient : IWorkspaceMesh
     public Task<IReadOnlyList<AgentProfile>> ListAgentsAsync(CancellationToken cancellationToken = default)
         => _rpc.ListAgentsAsync(cancellationToken);
 
+    public Task<IReadOnlyList<AgentDiscoveryEntry>> DiscoverAgentsAsync(AgentDiscoveryQuery? query = null, CancellationToken cancellationToken = default)
+        => _rpc.DiscoverAgentsAsync(query ?? new AgentDiscoveryQuery(), cancellationToken);
+
+    public Task<AgentExecutionSnapshot> DispatchAgentAsync(RemoteMeshDispatchRequest request, CancellationToken cancellationToken = default)
+        => _rpc.DispatchAgentAsync(request, cancellationToken);
+
+    public Task<AgentOutputSnapshot> ReadAgentOutputAsync(RemoteMeshReadRequest request, CancellationToken cancellationToken = default)
+        => _rpc.ReadAgentOutputAsync(request, cancellationToken);
+
+    public Task<AgentExecutionSnapshot> WaitAgentAsync(RemoteMeshWaitRequest request, CancellationToken cancellationToken = default)
+        => _rpc.WaitAgentAsync(request, cancellationToken);
+
+    public Task<bool> CancelAgentAsync(string targetId, CancellationToken cancellationToken = default)
+        => _rpc.CancelAgentAsync(new RemoteMeshAgentRef(targetId), cancellationToken);
+
+    public Task<HostBoardSnapshot> ReadBoardAsync(HostBoardReadRequest? request = null, CancellationToken cancellationToken = default)
+        => _rpc.ReadBoardAsync(request ?? new HostBoardReadRequest(), cancellationToken);
+
+    public Task<HostBoardMessageInfo> PostBoardAsync(HostBoardPostRequest request, CancellationToken cancellationToken = default)
+        => _rpc.PostBoardAsync(request, cancellationToken);
+
+    public Task<IReadOnlyList<LanPeerBeacon>> ListLanPeersAsync(CancellationToken cancellationToken = default)
+        => _rpc.ListLanPeersAsync(cancellationToken);
+
     public Task<AgentProfile> CreateAgentAsync(AgentProfileRegistration request, CancellationToken cancellationToken = default)
         => _rpc.CreateAgentAsync(request, cancellationToken);
 

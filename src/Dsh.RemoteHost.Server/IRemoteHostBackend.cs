@@ -49,6 +49,7 @@ public sealed record HostMeshCaller(
 public interface IRemoteMeshBackend
 {
     bool SupportsMesh { get; }
+    bool SupportsDiscovery => false;
     bool SupportsRooms { get; }
     bool SupportsChannels { get; }
 
@@ -61,6 +62,22 @@ public interface IRemoteMeshBackend
         => Task.FromResult<RoomRole?>(caller.IsScoped ? null : RoomRole.Owner);
 
     Task<IReadOnlyList<AgentProfile>> ListAgentsAsync(HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<IReadOnlyList<AgentDiscoveryEntry>> DiscoverAgentsAsync(AgentDiscoveryQuery query, HostMeshCaller caller, CancellationToken cancellationToken)
+        => Task.FromResult<IReadOnlyList<AgentDiscoveryEntry>>([]);
+    Task<AgentExecutionSnapshot> DispatchAgentAsync(RemoteMeshDispatchRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+        => throw new NotSupportedException("agent dispatch is not implemented by this backend");
+    Task<AgentOutputSnapshot> ReadAgentOutputAsync(RemoteMeshReadRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+        => throw new NotSupportedException("agent output read is not implemented by this backend");
+    Task<AgentExecutionSnapshot> WaitAgentAsync(RemoteMeshWaitRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+        => throw new NotSupportedException("agent wait is not implemented by this backend");
+    Task<bool> CancelAgentAsync(string targetId, HostMeshCaller caller, CancellationToken cancellationToken)
+        => Task.FromResult(false);
+    Task<HostBoardSnapshot> ReadBoardAsync(HostBoardReadRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+        => Task.FromResult(new HostBoardSnapshot("default", [], [], 0, false));
+    Task<HostBoardMessageInfo> PostBoardAsync(HostBoardPostRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+        => throw new NotSupportedException("board posting is not implemented by this backend");
+    Task<IReadOnlyList<LanPeerBeacon>> ListLanPeersAsync(CancellationToken cancellationToken)
+        => Task.FromResult<IReadOnlyList<LanPeerBeacon>>([]);
     Task<AgentProfile> CreateAgentAsync(AgentProfileRegistration request, HostMeshCaller caller, CancellationToken cancellationToken);
     Task<AgentProfile> WakeAgentAsync(string agentId, HostMeshCaller caller, CancellationToken cancellationToken);
     Task<bool> SuspendAgentAsync(string agentId, HostMeshCaller caller, CancellationToken cancellationToken);

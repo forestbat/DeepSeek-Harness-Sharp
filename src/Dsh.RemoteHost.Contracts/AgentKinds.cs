@@ -7,6 +7,7 @@ public static class AgentKinds
     public const string ClaudeCode = "claude-code";
     public const string OpenCode = "opencode";
     public const string KiloCode = "kilocode";
+    public const string Gemini = "gemini";
 
     /** Any agent that speaks ACP over stdio, launched with a user-supplied command. */
     public const string Acp = "acp";
