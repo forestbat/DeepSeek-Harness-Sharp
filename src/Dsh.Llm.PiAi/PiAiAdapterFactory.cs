@@ -65,11 +65,7 @@ public sealed class PiAiAdapterFactory(
                 baseUrl,
                 isAntigravity ? "antigravity" : "gemini-cli",
                 models,
-                http,
-                async ct => await authFlows.ResolveValidCredentialAsync(provider.ProviderId, cancellationToken: ct).ConfigureAwait(false)
-                    ?? throw new LlmException(new LlmFailure(
-                        $"No active OAuth credential is available for '{provider.ProviderId}'.",
-                        LlmFailureCodes.AccountSignInRequired)));
+                http);
         }
 
         if (string.Equals(provider.ProviderId, PiAiCatalog.AnthropicId, StringComparison.OrdinalIgnoreCase))
@@ -188,7 +184,9 @@ public sealed class PiAiAdapterFactory(
         {
             if (System.Text.Json.Nodes.JsonNode.Parse(body) is not System.Text.Json.Nodes.JsonObject root)
                 return null;
-            if (string.Equals(root["project"]?.GetValue<string>(), slot.ProjectId, StringComparison.Ordinal))
+            if (root["project"] is System.Text.Json.Nodes.JsonValue projectValue
+                && projectValue.TryGetValue<string>(out var currentProject)
+                && string.Equals(currentProject, slot.ProjectId, StringComparison.Ordinal))
                 return null;
             root["project"] = slot.ProjectId;
             return System.Text.Encoding.UTF8.GetBytes(root.ToJsonString());

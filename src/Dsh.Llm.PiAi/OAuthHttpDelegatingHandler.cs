@@ -19,6 +19,9 @@ public sealed class OAuthHttpDelegatingHandler(
 {
     private const int MaxAccountRotations = 8;
 
+    private static readonly byte[] ProjectPlaceholderBytes =
+        System.Text.Encoding.UTF8.GetBytes(PiAiCloudCodeAssistAdapter.ProjectPlaceholder);
+
     private static readonly TimeSpan DefaultCooldown = TimeSpan.FromMinutes(1);
 
     private readonly string _providerId = providerId;
@@ -33,13 +36,14 @@ public sealed class OAuthHttpDelegatingHandler(
         CancellationToken cancellationToken)
     {
         var slot = await ResolveInitialSlotAsync(cancellationToken).ConfigureAwait(false);
+        var initialSlot = slot;
         var bufferedContent = await BufferContentAsync(request.Content, cancellationToken).ConfigureAwait(false);
         var triedAccounts = new HashSet<string>(StringComparer.Ordinal);
         var refreshAttempted = new HashSet<string>(StringComparer.Ordinal);
 
         for (var attempt = 0; attempt < MaxAccountRotations; attempt++)
         {
-            using var outbound = CloneRequest(request, bufferedContent, slot);
+            using var outbound = CloneRequest(request, bufferedContent, slot, initialSlot);
             var response = await base.SendAsync(outbound, cancellationToken).ConfigureAwait(false);
 
             if (response.StatusCode == HttpStatusCode.Unauthorized
@@ -123,7 +127,8 @@ public sealed class OAuthHttpDelegatingHandler(
     private HttpRequestMessage CloneRequest(
         HttpRequestMessage original,
         BufferedPayload? buffered,
-        OAuthAccountSlot slot)
+        OAuthAccountSlot slot,
+        OAuthAccountSlot initialSlot)
     {
         var clone = new HttpRequestMessage(original.Method, RewriteUri(original.RequestUri, slot.BaseUrl));
         foreach (var header in original.Headers)
@@ -134,14 +139,38 @@ public sealed class OAuthHttpDelegatingHandler(
         }
         if (buffered is not null)
         {
-            var bodyBytes = rewriteBody?.Invoke(buffered.Bytes, slot) ?? buffered.Bytes;
+            // 请求体是适配器用首个 slot 构建的; 只有账号轮换/刷新换了 slot 才需要改写,
+            // 避免每个请求都整份解析 JSON 请求体只为比较一个字段。
+            var bodyBytes = rewriteBody is not null
+                && (!string.Equals(slot.AccountKey, initialSlot.AccountKey, StringComparison.Ordinal)
+                    || buffered.Bytes.AsSpan().IndexOf(ProjectPlaceholderBytes) >= 0)
+                ? rewriteBody(buffered.Bytes, slot) ?? buffered.Bytes
+                : buffered.Bytes;
             var content = new ByteArrayContent(bodyBytes);
             foreach (var header in buffered.Headers)
                 content.Headers.TryAddWithoutValidation(header.Key, header.Value);
             clone.Content = content;
         }
-        var credential = new LlmCredential(slot.AccessToken, LlmCredentialScheme.Bearer);
-        credential.Apply(clone);
+        if (slot.DpopKey is { } dpopKey && clone.RequestUri is { } requestUri)
+        {
+            // DPoP-bound token(RFC 9449): 资源请求必须带证明并绑定 access token(ath),
+            // 不能降级成裸 Bearer。nonce 取槽位里持久化的最新值。
+            string? dpopNonce = null;
+            slot.Extra?.TryGetValue("dpop_nonce", out dpopNonce);
+            clone.Headers.TryAddWithoutValidation("Authorization", $"DPoP {slot.AccessToken}");
+            clone.Headers.TryAddWithoutValidation("DPoP", OAuthDpop.CreateProof(
+                dpopKey,
+                clone.Method.Method,
+                requestUri.GetLeftPart(UriPartial.Path),
+                nonce: dpopNonce,
+                accessToken: slot.AccessToken,
+                issuedAt: _clock.GetUtcNow()));
+        }
+        else
+        {
+            var credential = new LlmCredential(slot.AccessToken, LlmCredentialScheme.Bearer);
+            credential.Apply(clone);
+        }
         _configureRequest?.Invoke(clone, slot);
         return clone;
     }
@@ -161,6 +190,8 @@ public sealed class OAuthHttpDelegatingHandler(
             _logWarn?.Invoke($"OAuth provider '{_providerId}' stored base URL is not https; ignoring it for request routing.");
             return requestUri;
         }
+        // 请求发往适配器默认端点时, 路由跟随槽位里发现的端点(如 antigravity 发现的
+        // cloudcode-pa 覆盖 preset 的 sandbox); 判断的是请求 host 与默认 host, 不是槽位 host。
         if (_defaultBaseUri is not null
             && string.Equals(requestUri.Scheme, _defaultBaseUri.Scheme, StringComparison.OrdinalIgnoreCase)
             && string.Equals(requestUri.Host, _defaultBaseUri.Host, StringComparison.OrdinalIgnoreCase)

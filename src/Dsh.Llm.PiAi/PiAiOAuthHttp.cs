@@ -223,24 +223,4 @@ internal static class PiAiOAuthHttp
         }
     }
 
-    internal static LlmFailure BuildGoogleHttpFailure(HttpResponseMessage response, string raw, string prefix)
-    {
-        var status = (int)response.StatusCode;
-        var message = $"{prefix} (HTTP {status})";
-        try
-        {
-            using var doc = JsonDocument.Parse(raw);
-            if (doc.RootElement.TryGetProperty("error", out var err) && err.TryGetProperty("message", out var mp))
-                message = mp.GetString() ?? message;
-        }
-        catch (JsonException)
-        {
-        }
-        var code = status is 401 or 403 ? LlmFailureCodes.InvalidCredential
-            : status == 429 ? LlmFailureCodes.RateLimit
-            : LlmFailureClassifiers.IsContextWindowExceededError(message) ? LlmFailureCodes.ContextWindowExceeded
-            : status >= 500 ? LlmFailureCodes.Server
-            : $"HTTP_{status}";
-        return new LlmFailure(message, code, status);
-    }
 }

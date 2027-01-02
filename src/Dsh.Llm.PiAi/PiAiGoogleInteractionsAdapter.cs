@@ -102,7 +102,7 @@ public sealed class PiAiGoogleInteractionsAdapter : LlmAdapter
             {
                 var raw = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 throw new LlmException(
-                    PiAiOAuthHttp.BuildGoogleHttpFailure(response, raw, "Google API error"),
+                    LlmHttpFailure.FromResponse(response, raw, "Google API error"),
                     new Exception(raw));
             }
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
@@ -252,11 +252,10 @@ public sealed class PiAiGoogleInteractionsAdapter : LlmAdapter
         ToolResultBlock result,
         IReadOnlyDictionary<string, string> toolNamesById)
     {
-        var images = result.Content.OfType<ImageBlock>().ToList();
+        // 图片只由 ToolResultImages.Relay 的 user_input 携带; function_result 只发文本,
+        // 否则同一张图发两遍、视觉 token 翻倍。
         var text = string.Join("\n", result.Content.OfType<TextBlock>().Select(b => b.Text));
-        JsonNode resultPayload = images.Count > 0
-            ? BuildContentArray(options, result.Content)
-            : JsonValue.Create(text);
+        JsonNode resultPayload = JsonValue.Create(text);
 
         var step = new JsonObject
         {

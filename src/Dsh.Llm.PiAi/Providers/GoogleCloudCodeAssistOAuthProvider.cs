@@ -128,9 +128,9 @@ public sealed class GoogleCloudCodeAssistOAuthProvider(
             providerId,
             cancellationToken).ConfigureAwait(false);
         var tokenJson = PiAiOAuthHttp.RequireSuccessJson(tokenResult, providerId, "token exchange");
-        var accessToken = PiAiOAuthHttp.RequireString(tokenJson, "access_token", providerId);
-        var refreshToken = PiAiOAuthHttp.RequireString(tokenJson, "refresh_token", providerId);
-        var expiresIn = PiAiOAuthHttp.ReadLong(tokenJson, "expires_in") ?? 3600L;
+        var accessToken = OAuthDeviceFlow.RequireString(tokenJson, "access_token", providerId);
+        var refreshToken = OAuthDeviceFlow.RequireString(tokenJson, "refresh_token", providerId);
+        var expiresIn = OAuthDeviceFlow.ReadLong(tokenJson, "expires_in") ?? 3600L;
 
         var email = await TryFetchUserEmailAsync(http, accessToken, cancellationToken).ConfigureAwait(false);
         var (projectId, baseUrl) = await DiscoverProjectAsync(
@@ -187,9 +187,9 @@ public sealed class GoogleCloudCodeAssistOAuthProvider(
             providerId,
             cancellationToken).ConfigureAwait(false);
         var json = PiAiOAuthHttp.RequireSuccessJson(result, providerId, "token refresh");
-        var accessToken = PiAiOAuthHttp.RequireString(json, "access_token", providerId);
-        var nextRefresh = PiAiOAuthHttp.ReadString(json, "refresh_token") ?? slot.RefreshToken;
-        var expiresIn = PiAiOAuthHttp.ReadLong(json, "expires_in") ?? 3600L;
+        var accessToken = OAuthDeviceFlow.RequireString(json, "access_token", providerId);
+        var nextRefresh = OAuthDeviceFlow.ReadString(json, "refresh_token") ?? slot.RefreshToken;
+        var expiresIn = OAuthDeviceFlow.ReadLong(json, "expires_in") ?? 3600L;
         return slot with
         {
             AccessToken = accessToken,
@@ -224,7 +224,7 @@ public sealed class GoogleCloudCodeAssistOAuthProvider(
             cancellationToken,
             headers).ConfigureAwait(false);
         return (int)result.Status >= 200 && (int)result.Status < 300
-            ? PiAiOAuthHttp.ReadString(result.Json, "email")
+            ? OAuthDeviceFlow.ReadString(result.Json, "email")
             : null;
     }
 
