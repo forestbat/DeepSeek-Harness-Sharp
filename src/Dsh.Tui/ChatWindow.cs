@@ -2413,7 +2413,7 @@ public sealed partial class ChatWindow : IDisposable
                 ?? "-";
             lines.Add($"    {snapshot.ProviderId} ({snapshot.DisplayName}) [{snapshot.Kind}] state={snapshot.Phase} accounts={snapshot.Accounts.Count} active={active}");
         }
-        lines.Add("  用法: /login <provider> [--client-id <id> --client-secret <secret> --project <id> --label <name>]");
+        lines.Add("  用法: /login <provider> [--client-id <id> --project <id> --label <name>] (client secret 走交互输入, 不进命令行回显)");
         lines.Add("        /login code <provider> <授权码/URL> | /login use <provider> <account> | /login logout <provider> [account]");
         AppendRawLines(pane, lines);
     }
@@ -2585,6 +2585,13 @@ public sealed partial class ChatWindow : IDisposable
             QueueAction(() => pane.AppendRaw("  usage: /login code <provider> <value>\n"));
             return;
         }
+        var waiting = flows.GetSnapshot(parts[0]).Phase is OAuthFlowPhase.WaitingManualInput
+            or OAuthFlowPhase.WaitingBrowser or OAuthFlowPhase.WaitingDeviceCode;
+        if (!waiting)
+        {
+            QueueAction(() => pane.AppendRaw($"  {parts[0]} 当前没有等待输入的登录流程, 输入未提交\n"));
+            return;
+        }
         await flows.SubmitInputAsync(parts[0], parts[1]);
         QueueAction(() => pane.AppendRaw($"  已提交输入至 {parts[0]}\n"));
     }
@@ -2642,23 +2649,27 @@ public sealed partial class ChatWindow : IDisposable
                 await account.SignOutAsync();
                 QueueAction(() => pane.AppendRaw("  已退出 DeepSeek 账号登录\n"));
             }
+            else
+                QueueAction(() => pane.AppendRaw("  DeepSeek 账号服务未加载, 无可退出登录\n"));
             return;
         }
         if (AuthFlows is not { } flows)
+        {
+            QueueAction(() => pane.AppendRaw("  login unavailable: OAuth auth flow service is not loaded\n"));
             return;
+        }
         var accountKey = parts.Length > 1 ? parts[1] : null;
         await flows.LogoutAsync(parts[0], accountKey, _lifetime.Token);
         QueueAction(() => pane.AppendRaw($"  已退出登录: {parts[0]}{(accountKey is null ? "" : $" ({accountKey})")}\n"));
     }
 
-    private static (string ProviderId, OAuthFlowLoginRequest Request, string? Error) ParseOAuthLoginArgs(string raw)
+    internal static (string ProviderId, OAuthFlowLoginRequest Request, string? Error) ParseOAuthLoginArgs(string raw)
     {
         var tokens = raw.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (tokens.Length == 0)
             return ("", new OAuthFlowLoginRequest(), "usage: /login <provider>");
         var providerId = tokens[0];
         string? clientId = null;
-        string? clientSecret = null;
         string? projectId = null;
         string? label = null;
         for (var i = 1; i < tokens.Length; i++)
@@ -2673,8 +2684,9 @@ public sealed partial class ChatWindow : IDisposable
                     clientId = value;
                     break;
                 case "--client-secret":
-                    clientSecret = value;
-                    break;
+                    // secret 不接受命令行参数: 会留在终端回显/滚动历史/转录里。走 provider 的交互 prompt。
+                    return (providerId, new OAuthFlowLoginRequest(),
+                        "--client-secret 不再支持: 请直接 /login <provider>, 按提示交互输入 secret");
                 case "--project":
                 case "--project-id":
                     projectId = value;
@@ -2686,7 +2698,7 @@ public sealed partial class ChatWindow : IDisposable
                     return (providerId, new OAuthFlowLoginRequest(), $"unknown option: {flag}");
             }
         }
-        return (providerId, new OAuthFlowLoginRequest(Label: label, ClientId: clientId, ClientSecret: clientSecret, ProjectId: projectId), null);
+        return (providerId, new OAuthFlowLoginRequest(Label: label, ClientId: clientId, ProjectId: projectId), null);
     }
 
     /** 失败的登录也要让等待授权地址的分支结束, 否则命令会一直挂着等一个不会出现的地址。 */

@@ -33,17 +33,19 @@ public sealed class GuiSettings(HarnessHome home)
 
     public event Action? Changed;
 
+    private GuiSettingsSnapshot? _lastLoaded;
+
     public GuiSettingsSnapshot Load()
     {
         try
         {
-            return GuiSettingsSnapshot.From(Parameters());
+            return _lastLoaded = GuiSettingsSnapshot.From(Parameters());
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
-            // settings.yaml 被独占、不可读或内容已损坏时退回默认值，界面刷新回调不能因此在 UI 线程抛错。
-            // 写回路径 Save 仍走 HarnessSettings.Load 真实读取，不会拿默认值覆盖用户参数。
-            return GuiSettingsSnapshot.From(new Dictionary<string, object?>());
+            // settings.yaml 被独占、不可读或内容已损坏时退回上一次成功快照(没有才用默认值),
+            // 界面不因瞬时读失败跳回默认主题/字号。写回路径 Save 仍走真实读取, 不拿快照覆盖用户参数。
+            return _lastLoaded ?? GuiSettingsSnapshot.From(new Dictionary<string, object?>());
         }
     }
 

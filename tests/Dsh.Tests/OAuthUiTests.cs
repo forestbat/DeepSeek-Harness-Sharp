@@ -419,6 +419,30 @@ public sealed class OAuthUiTests : IDisposable
         }
     });
 
+
+    [Theory]
+    [InlineData("anthropic --client-secret s3cret", "--client-secret")]
+    [InlineData("anthropic --client-id", "missing value")]
+    [InlineData("anthropic --bogus x", "unknown option")]
+    public void ParseOAuthLoginArgs_RejectsSecretAndMalformedOptions(string raw, string expected)
+    {
+        var (_, _, error) = ChatWindow.ParseOAuthLoginArgs(raw);
+        Assert.Contains(expected, error);
+    }
+
+    [Fact]
+    public void ParseOAuthLoginArgs_KeepsClientIdProjectLabel()
+    {
+        var (providerId, request, error) = ChatWindow.ParseOAuthLoginArgs(
+            "google-antigravity --client-id cid --project proj --label work");
+        Assert.Null(error);
+        Assert.Equal("google-antigravity", providerId);
+        Assert.Equal("cid", request.ClientId);
+        Assert.Null(request.ClientSecret);
+        Assert.Equal("proj", request.ProjectId);
+        Assert.Equal("work", request.Label);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> predicate)
     {
         for (var i = 0; i < 400; i++)

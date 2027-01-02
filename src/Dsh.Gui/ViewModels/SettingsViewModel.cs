@@ -349,12 +349,19 @@ public sealed partial class SettingsViewModel : ObservableObject
         });
     }
 
+    private int _authRefreshPending;
+
     private void OnAuthFlowsChanged(string providerId)
     {
         if (_networkShutdown)
             return;
-        OAuthProviderPanelViewModel.PostToUi(() =>
+        // 一次登录会连续触发多次 Changed; 合并成一次 UI 刷新, 不在每次事件里
+        // 重读 settings.yaml + 全量 ListModels。
+        if (Interlocked.Exchange(ref _authRefreshPending, 1) == 1)
+            return;
+        UiThreadDispatch.Post(() =>
         {
+            Interlocked.Exchange(ref _authRefreshPending, 0);
             if (_networkShutdown || !Directory.Exists(_home.Root) || !File.Exists(_home.SettingsFile))
                 return;
             try

@@ -3,6 +3,8 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Core;
 
+using Dsh.Gui.Services;
+
 namespace Dsh.Gui.ViewModels;
 
 /** 设置页「账号」区状态机: 同时协调 DeepSeek 账号服务与多提供商 OAuth 订阅流。 */
@@ -307,7 +309,7 @@ public sealed partial class AccountPanelViewModel : ObservableObject, IDisposabl
     {
         if (_disposed || _authFlows is null)
             return;
-        OAuthProviderPanelViewModel.PostToUi(() => SyncProviderOrList(providerId));
+        UiThreadDispatch.Post(() => SyncProviderOrList(providerId));
     }
 
     private void SyncProviderOrList(string providerId)

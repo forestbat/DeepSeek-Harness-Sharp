@@ -4,6 +4,7 @@ using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Core;
+using Dsh.Gui.Services;
 
 namespace Dsh.Gui.ViewModels;
 
@@ -46,6 +47,7 @@ public sealed partial class OAuthAccountItemViewModel : ObservableObject
         ? label
         : Email is { Length: > 0 } email ? email : AccountKey;
 
+    // 冷却到期没有时钟驱动刷新, 要等下一次快照 Apply 才更新显示。
     public bool HasCooldown => CooldownUntilUnixMs is { } until
         && until > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
@@ -239,6 +241,16 @@ public sealed partial class OAuthProviderPanelViewModel : ObservableObject
 
     private void SyncAccounts(IReadOnlyList<OAuthAccountSummary> incoming)
     {
+        // 账号集合没变时只 Update 现有项, 不要 Clear/Add: ItemsControl 会重建全部行,
+        // 选中/焦点/悬停状态丢失(与 SettingsViewModel.ReloadModels 同一约定)。
+        var sameKeys = Accounts.Count == incoming.Count
+            && Accounts.Zip(incoming).All(pair => string.Equals(pair.First.AccountKey, pair.Second.AccountKey, StringComparison.Ordinal));
+        if (sameKeys)
+        {
+            for (var i = 0; i < incoming.Count; i++)
+                Accounts[i].Update(incoming[i]);
+            return;
+        }
         var byKey = Accounts.ToDictionary(item => item.AccountKey, StringComparer.Ordinal);
         Accounts.Clear();
         foreach (var summary in incoming)
@@ -277,7 +289,7 @@ public sealed partial class OAuthProviderPanelViewModel : ObservableObject
         }
         catch (Exception error)
         {
-            PostToUi(() =>
+            UiThreadDispatch.Post(() =>
             {
                 ErrorText = error.Message;
                 Phase = OAuthFlowPhase.Failed;
@@ -305,13 +317,6 @@ public sealed partial class OAuthProviderPanelViewModel : ObservableObject
     private Task RemoveAccountAsync(string accountKey)
         => _authFlows.LogoutAsync(ProviderId, accountKey);
 
-    internal static void PostToUi(Action update)
-    {
-        if (Application.Current is not null && !Dispatcher.UIThread.CheckAccess())
-            Dispatcher.UIThread.Post(update);
-        else
-            update();
-    }
 
     private static string? TrimOrNull(string? value)
         => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
