@@ -130,12 +130,18 @@ public sealed class ProviderRegistrar : IDisposable
 
         var preset = ctx.Get<ILlmProviderPresetCatalog>(ILlmProviderPresetCatalog.ServiceName, false)?.Find(id);
         var hasExplicitType = !string.IsNullOrWhiteSpace(provider.Type);
-        var resolution = !hasExplicitType && preset is not null
-            ? new ProviderTypes.Resolution(preset.Wire, preset.ApiStyle, false)
+        // 预设只在用户没写 type、也没写 baseUrl 时兜底决定协议风格: 写了自定义 baseUrl
+        // (如只支持 chat-completions 的中转端点)却没写 type 的既有配置, 不能被预设
+        // (如 providers.openai 的 Responses)悄悄改掉行为。
+        var hasExplicitBaseUrl = !string.IsNullOrWhiteSpace(provider.Options?.BaseUrl)
+            || (isDefault && !string.IsNullOrWhiteSpace(options.BaseUrl));
+        var presetDecidesStyle = preset is not null && !hasExplicitType && !hasExplicitBaseUrl;
+        var resolution = presetDecidesStyle
+            ? new ProviderTypes.Resolution(preset!.Wire, preset.ApiStyle, false)
             : ProviderTypes.Parse(provider.Type);
         var wire = resolution.Wire;
-        var canonicalType = !hasExplicitType && preset is not null
-            ? ProviderTypes.Canonical(preset.ApiStyle == ProviderApiStyles.Responses ? ProviderTypes.OpenAiCompatibleResponses : preset.Wire)
+        var canonicalType = presetDecidesStyle
+            ? ProviderTypes.Canonical(preset!.ApiStyle == ProviderApiStyles.Responses ? ProviderTypes.OpenAiCompatibleResponses : preset.Wire)
             : ProviderTypes.Canonical(provider.Type);
         var configuredType = provider.Type?.Trim() ?? "";
         if (configuredType.Length > 0 && !string.Equals(configuredType, canonicalType, StringComparison.Ordinal))
@@ -168,8 +174,11 @@ public sealed class ProviderRegistrar : IDisposable
         if (string.IsNullOrWhiteSpace(resolvedKey) && preset?.AlternateApiKeyEnv is { Length: > 0 } alternateEnv)
             resolvedKey = credentials.Get(alternateEnv);
         var forwarded = authToken is { Length: > 0 };
+        // 只有预设/内置 provider 才可能有 OAuth 账号; 自定义 id 不去问 authFlows
+        // (id 是用户起的名字, 可能含空格/中文等不合规字符)。
         var hasOAuthCredential = string.IsNullOrWhiteSpace(resolvedKey)
             && !forwarded
+            && preset is not null
             && (ctx.Get<IAuthFlowService>(IAuthFlowService.ServiceName, false)?.GetSnapshot(id).Accounts.Count > 0);
         if (hasOAuthCredential
             && !string.Equals(wire, ProviderTypes.PiAi, StringComparison.OrdinalIgnoreCase)
@@ -193,7 +202,9 @@ public sealed class ProviderRegistrar : IDisposable
             ? provider.Models.Keys.ToList()
             : ProviderCatalog.EffectiveModels(id, baseUrl, provider.Models.Keys);
         var specsById = new Dictionary<string, ProviderModelSpec>(StringComparer.Ordinal);
-        if (preset is not null)
+        // 用户显式声明了 models 时以声明为准, 不再把预设模型清单并集进来;
+        // 预设模型只在用户没写 models 时兜底。
+        if (preset is not null && provider.Models.Count == 0)
         {
             foreach (var modelSpec in preset.Models)
                 specsById[modelSpec.Id] = modelSpec;

@@ -105,7 +105,7 @@ public sealed class PiAiCodexResponsesAdapter : LlmAdapter
             if (!response.IsSuccessStatusCode)
             {
                 var raw = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                throw new LlmException(BuildHttpFailure(response, raw), new Exception(raw));
+                throw new LlmException(LlmHttpFailure.FromResponse(response, raw, "Codex"), new Exception(raw));
             }
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             await foreach (var chunk in TranslateStreamAsync(stream, cancellationToken).ConfigureAwait(false))
@@ -178,7 +178,7 @@ public sealed class PiAiCodexResponsesAdapter : LlmAdapter
                     if (toolResults.Count > 0)
                     {
                         foreach (var result in toolResults)
-                            items.Add(BuildToolResultItem(options, result));
+                            items.Add(BuildToolResultItem(result));
                     }
                     else
                     {
@@ -267,38 +267,17 @@ public sealed class PiAiCodexResponsesAdapter : LlmAdapter
         }
     }
 
-    private static JsonObject BuildToolResultItem(GenerateOptions options, ToolResultBlock result)
+    private static JsonObject BuildToolResultItem(ToolResultBlock result)
     {
         var (callId, _) = SplitToolCallId(result.ToolCallId.Value);
+        // 图片只走 ToolResultImages.Relay 复制出的 user 消息, 不再塞进 function_call_output:
+        // 两边都发会让视觉 token 翻倍。
         var text = string.Join("\n", result.Content.OfType<TextBlock>().Select(b => b.Text));
-        var images = result.Content.OfType<ImageBlock>().ToList();
-        JsonNode output;
-        if (images.Count == 0)
-        {
-            output = JsonValue.Create(text.Length > 0 ? text : "(no tool output)");
-        }
-        else
-        {
-            var array = new JsonArray();
-            if (text.Length > 0)
-                array.Add(new JsonObject { ["type"] = "input_text", ["text"] = text });
-            foreach (var image in images)
-            {
-                var data = Convert.ToBase64String(AttachmentResolution.Resolve(options, image.Attachment).Span);
-                array.Add(new JsonObject
-                {
-                    ["type"] = "input_image",
-                    ["detail"] = "auto",
-                    ["image_url"] = $"data:{image.Attachment.MediaType};base64,{data}",
-                });
-            }
-            output = array;
-        }
         return new JsonObject
         {
             ["type"] = "function_call_output",
             ["call_id"] = callId,
-            ["output"] = output,
+            ["output"] = text.Length > 0 ? text : "(no tool output)",
         };
     }
 
@@ -401,7 +380,7 @@ public sealed class PiAiCodexResponsesAdapter : LlmAdapter
                     yield return remaining;
                 if (root.TryGetProperty("response", out var resp))
                 {
-                    if (TryExtractUsage(resp) is { } usage)
+                    if (LlmUsageJson.TryParseResponsesUsage(resp) is { } usage)
                         yield return new StreamChunk.Usage(usage);
                 }
                 var isIncomplete = type == "response.incomplete";
@@ -411,23 +390,6 @@ public sealed class PiAiCodexResponsesAdapter : LlmAdapter
                 yield return new StreamChunk.Finish(finish);
                 break;
         }
-    }
-
-    private static TokenUsage? TryExtractUsage(JsonElement response)
-    {
-        if (!response.TryGetProperty("usage", out var usage) || usage.ValueKind != JsonValueKind.Object)
-            return null;
-        static double? Num(JsonElement el, string key) => el.TryGetProperty(key, out var p) && p.ValueKind == JsonValueKind.Number ? p.GetDouble() : null;
-        var input = Num(usage, "input_tokens") ?? 0;
-        var output = Num(usage, "output_tokens") ?? 0;
-        var total = Num(usage, "total_tokens") ?? input + output;
-        double? cached = null;
-        if (usage.TryGetProperty("input_tokens_details", out var inDetails))
-            cached = Num(inDetails, "cached_tokens");
-        double? reasoning = null;
-        if (usage.TryGetProperty("output_tokens_details", out var outDetails))
-            reasoning = Num(outDetails, "reasoning_tokens");
-        return new TokenUsage(input, output, total, cached, null, reasoning);
     }
 
     private static LlmException BuildStreamFailure(string type, JsonElement root)
@@ -448,49 +410,7 @@ public sealed class PiAiCodexResponsesAdapter : LlmAdapter
         {
             message = msgProp.GetString() ?? message;
         }
-        return new LlmException(new LlmFailure(message, MapErrorCode(0, code, message)));
-    }
-
-    private static LlmFailure BuildHttpFailure(HttpResponseMessage response, string raw)
-    {
-        var status = (int)response.StatusCode;
-        var message = $"Codex API error (HTTP {status})";
-        string? code = null;
-        try
-        {
-            using var doc = JsonDocument.Parse(raw);
-            if (doc.RootElement.TryGetProperty("error", out var err))
-            {
-                message = err.TryGetProperty("message", out var m) ? m.GetString() ?? message : message;
-                code = err.TryGetProperty("code", out var c) ? c.GetString() : null;
-            }
-            else if (doc.RootElement.TryGetProperty("detail", out var detail) && detail.ValueKind == JsonValueKind.String)
-            {
-                message = detail.GetString() ?? message;
-            }
-        }
-        catch (JsonException)
-        {
-        }
-        var delay = RetryAfterHeader.ParseMs(
-            response.Headers.TryGetValues("retry-after", out var vals) ? vals.FirstOrDefault() : null,
-            DateTimeOffset.UtcNow);
-        return new LlmFailure(message, MapErrorCode(status, code, message), status, delay);
-    }
-
-    private static string MapErrorCode(int status, string? code, string message)
-    {
-        if (status is 401 or 403)
-            return LlmFailureCodes.InvalidCredential;
-        if (LlmFailureClassifiers.IsQuotaExceededError($"{code} {message}"))
-            return LlmFailureCodes.Quota;
-        if (status == 429)
-            return LlmFailureCodes.RateLimit;
-        if (LlmFailureClassifiers.IsContextWindowExceededError($"{code} {message}"))
-            return LlmFailureCodes.ContextWindowExceeded;
-        if (status >= 500)
-            return LlmFailureCodes.Server;
-        return status > 0 ? $"HTTP_{status}" : LlmFailureCodes.Server;
+        return new LlmException(new LlmFailure(message, LlmHttpFailure.MapErrorCode(0, code, message)));
     }
 
     private static string MapEffort(string effort) => effort switch

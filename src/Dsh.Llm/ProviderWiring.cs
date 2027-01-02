@@ -123,11 +123,18 @@ public sealed record LlmCredential(
     /** Optional credential slot key in OAuth storage, used for forced refresh and rate-limit rotation. */
     public string? AccountKey { get; init; }
 
+    /**
+     * True when the token is a subscription OAuth session token (e.g. Claude Pro/Max)
+     * rather than an API key. Adapters that must present a specific client identity for
+     * such tokens key off this flag explicitly instead of sniffing the token prefix.
+     */
+    public bool IsOAuthSubscription { get; init; }
+
     private bool PrintMembers(StringBuilder builder)
     {
         builder.Append(
             $"Token = ***, Scheme = {Scheme}, ExtraHeaders = {(ExtraHeaders is null ? "null" : $"[{ExtraHeaders.Count} entries]")}, "
-            + $"BaseUrl = {BaseUrl}, AccountId = {AccountId}, AccountKey = {AccountKey}");
+            + $"BaseUrl = {BaseUrl}, AccountId = {AccountId}, AccountKey = {AccountKey}, IsOAuthSubscription = {IsOAuthSubscription}");
         return true;
     }
 

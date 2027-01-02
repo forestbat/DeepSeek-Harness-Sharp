@@ -63,12 +63,9 @@ public sealed class OpenRouterOAuthProvider(Func<HttpMessageHandler>? handlerFac
         var result = await PiAiOAuthHttp.PostJsonAsync(http, TokenUrl, payload, ProviderId, cancellationToken)
             .ConfigureAwait(false);
         var json = PiAiOAuthHttp.RequireSuccessJson(result, ProviderId, "key exchange");
-        var key = PiAiOAuthHttp.RequireString(json, "key", ProviderId);
-        var accountKey = !string.IsNullOrWhiteSpace(request.AccountKey)
-            ? request.AccountKey
-            : $"openrouter-{Guid.NewGuid():N}";
+        var key = OAuthDeviceFlow.RequireString(json, "key", ProviderId);
         return new OAuthAccountSlot(
-            accountKey,
+            OAuthTokenPayload.ResolveAccountKey(request.AccountKey, () => $"openrouter-{Guid.NewGuid():N}"),
             request.Label ?? "OpenRouter Key",
             null,
             key,
@@ -122,7 +119,7 @@ public sealed class RadiusOAuthProvider(
             .ConfigureAwait(false);
         var discovery = PiAiOAuthHttp.RequireSuccessJson(discoveryResult, ProviderId, "OAuth discovery");
         var authorizeEndpoint = OAuthDeviceFlow.ValidateEndpoint(
-            PiAiOAuthHttp.RequireString(discovery, "authorizationEndpoint", ProviderId),
+            OAuthDeviceFlow.RequireString(discovery, "authorizationEndpoint", ProviderId),
             ProviderId,
             allowLoopbackHttp).AbsoluteUri;
 
@@ -202,27 +199,24 @@ public sealed class RadiusOAuthProvider(
             ],
             ProviderId,
             cancellationToken).ConfigureAwait(false);
-        return ToSlot(PiAiOAuthHttp.RequireSuccessJson(result, ProviderId, "token refresh"), gatewayOrigin, slot.AccountKey, slot.Label);
+        return ToSlot(PiAiOAuthHttp.RequireSuccessJson(result, ProviderId, "token refresh"), gatewayOrigin, slot.AccountKey, slot.Label, slot.RefreshToken);
     }
 
     private OAuthAccountSlot ToSlot(
         System.Text.Json.JsonElement json,
         string gatewayOrigin,
         string? requestedKey,
-        string? requestedLabel)
+        string? requestedLabel,
+        string? previousRefreshToken = null)
     {
-        var accessToken = PiAiOAuthHttp.RequireString(json, "access_token", ProviderId);
-        var refreshToken = PiAiOAuthHttp.RequireString(json, "refresh_token", ProviderId);
-        var expiresIn = PiAiOAuthHttp.ReadLong(json, "expires_in") ?? 3600L;
-        var expiresAtMs = (_clock.GetUtcNow().AddSeconds(expiresIn) - ExpirySkew).ToUnixTimeMilliseconds();
-        var accountKey = !string.IsNullOrWhiteSpace(requestedKey) ? requestedKey : $"radius-{Guid.NewGuid():N}";
+        var payload = OAuthTokenPayload.Parse(json, ProviderId, _clock, ExpirySkew, previousRefreshToken);
         return new OAuthAccountSlot(
-            accountKey,
+            OAuthTokenPayload.ResolveAccountKey(requestedKey, () => $"radius-{Guid.NewGuid():N}"),
             requestedLabel ?? gatewayOrigin,
             null,
-            accessToken,
-            refreshToken,
-            expiresAtMs,
+            payload.AccessToken,
+            payload.RefreshToken,
+            payload.ExpiresAtUnixMs,
             BaseUrl: $"{gatewayOrigin}/v1");
     }
 }

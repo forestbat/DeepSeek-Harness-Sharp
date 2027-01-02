@@ -91,36 +91,10 @@ internal static class PiAiOAuthHttp
                 providerId,
                 $"OAuth {operation} returned an empty or invalid JSON payload.");
         }
-        var error = ReadString(result.Json, "error");
+        var error = OAuthDeviceFlow.ReadString(result.Json, "error");
         if (status is 401 or 403 || string.Equals(error, "invalid_grant", StringComparison.Ordinal))
             throw new OAuthException(OAuthFailure.Expired, providerId, $"OAuth {operation} rejected credentials ({status}).");
         throw new OAuthException(OAuthFailure.Protocol, providerId, $"OAuth {operation} failed (HTTP {status}).");
-    }
-
-    public static string? ReadString(JsonElement? root, string property)
-        => root is { ValueKind: JsonValueKind.Object } obj
-            && obj.TryGetProperty(property, out var value)
-            && value.ValueKind == JsonValueKind.String
-                ? value.GetString()
-                : null;
-
-    public static long? ReadLong(JsonElement? root, string property)
-    {
-        if (root is not { ValueKind: JsonValueKind.Object } obj || !obj.TryGetProperty(property, out var value))
-            return null;
-        if (value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var numeric))
-            return numeric;
-        if (value.ValueKind == JsonValueKind.String && long.TryParse(value.GetString(), out var parsed))
-            return parsed;
-        return null;
-    }
-
-    public static string RequireString(JsonElement root, string property, string providerId)
-    {
-        var value = ReadString(root, property);
-        return string.IsNullOrWhiteSpace(value)
-            ? throw new OAuthException(OAuthFailure.Protocol, providerId, $"OAuth response missing required field '{property}'.")
-            : value;
     }
 
     /** Races a local loopback callback listener against an optional manual code/URL paste prompt. */
@@ -198,24 +172,8 @@ internal static class PiAiOAuthHttp
             throw new OAuthException(OAuthFailure.Protocol, providerId, "Missing authorization code.");
         string? clientId = null;
         if (Uri.TryCreate(input.Trim(), UriKind.Absolute, out var uri))
-            clientId = ExtractSingleQuery(uri.Query, "client_id");
+            clientId = OAuthPkce.TryGetSingleQueryParameter(uri.Query, "client_id");
         return new PkceAuthorizationCapture(code, state ?? expectedState, FromManualInput: true, clientId);
-    }
-
-    internal static string? ExtractSingleQuery(string query, string key)
-    {
-        foreach (var pair in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
-        {
-            var eq = pair.IndexOf('=');
-            if (eq <= 0)
-                continue;
-            if (string.Equals(Uri.UnescapeDataString(pair[..eq]), key, StringComparison.Ordinal))
-            {
-                var value = Uri.UnescapeDataString(pair[(eq + 1)..]);
-                return value.Length > 0 ? value : null;
-            }
-        }
-        return null;
     }
 
     private static void ApplyExtraHeaders(HttpRequestMessage request, IReadOnlyDictionary<string, string>? headers)
@@ -248,22 +206,7 @@ internal static class PiAiOAuthHttp
         using (response)
         {
             var raw = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            return (response.StatusCode, TryParseObject(raw), raw);
-        }
-    }
-
-    private static JsonElement? TryParseObject(string raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-            return null;
-        try
-        {
-            using var doc = JsonDocument.Parse(raw);
-            return doc.RootElement.ValueKind == JsonValueKind.Object ? doc.RootElement.Clone() : null;
-        }
-        catch (JsonException)
-        {
-            return null;
+            return (response.StatusCode, OAuthDeviceFlow.TryParseJsonObject(raw), raw);
         }
     }
 }

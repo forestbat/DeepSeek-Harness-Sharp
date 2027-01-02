@@ -63,6 +63,8 @@ public sealed class AnthropicModelMetadataSource : IModelReasoningSource
             return;
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/v1/models?limit=1000");
         credential.Apply(request);
+        if (credential.IsOAuthSubscription && !request.Headers.Contains("x-app"))
+            request.Headers.TryAddWithoutValidation("x-app", "cli");
         request.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
         using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();

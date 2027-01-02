@@ -62,44 +62,50 @@ public sealed class OpenAiCodexOAuthProvider(
         if (startResult.Status == HttpStatusCode.NotFound)
             throw new OAuthException(OAuthFailure.Configuration, ProviderId, "OpenAI Codex device auth is not enabled.");
         var startJson = PiAiOAuthHttp.RequireSuccessJson(startResult, ProviderId, "device authorization");
-        var deviceAuthId = PiAiOAuthHttp.RequireString(startJson, "device_auth_id", ProviderId);
-        var userCode = PiAiOAuthHttp.RequireString(startJson, "user_code", ProviderId);
-        var interval = Math.Max(1L, PiAiOAuthHttp.ReadLong(startJson, "interval") ?? 5L);
+        var deviceAuthId = OAuthDeviceFlow.RequireString(startJson, "device_auth_id", ProviderId);
+        var userCode = OAuthDeviceFlow.RequireString(startJson, "user_code", ProviderId);
+        var interval = Math.Max(1L, OAuthDeviceFlow.ReadLong(startJson, "interval") ?? 5L);
 
         var expiresAt = _clock.GetUtcNow().AddSeconds(DeviceCodeTimeoutSeconds);
         ui.ShowDeviceCode(userCode, DeviceVerificationUri, expiresAt);
 
-        while (_clock.GetUtcNow() < expiresAt)
-        {
-            await Task.Delay(TimeSpan.FromSeconds(interval), _clock, cancellationToken).ConfigureAwait(false);
-            var pollResult = await PiAiOAuthHttp.PostJsonAsync(
-                http,
-                DeviceTokenUrl,
-                new JsonObject { ["device_auth_id"] = deviceAuthId, ["user_code"] = userCode },
-                ProviderId,
-                cancellationToken).ConfigureAwait(false);
+        // Codex 设备流与 RFC 8628 的差异只有两点: 成功返回 authorization_code + code_verifier
+        // (不是 access_token), 待授权用 403/404 或 deviceauth_authorization_pending 表示。
+        // 轮询节奏/slow_down/过期判定全部走共享 OAuthDeviceFlow.PollTokenAsync。
+        var prompt = new OAuthDeviceCodePrompt(
+            deviceAuthId,
+            userCode,
+            DeviceVerificationUri,
+            null,
+            DeviceCodeTimeoutSeconds,
+            (int)Math.Min(interval, int.MaxValue));
+        var pollJson = await OAuthDeviceFlow.PollTokenAsync(
+            ProviderId,
+            prompt,
+            async ct =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, DeviceTokenUrl)
+                {
+                    Content = new StringContent(
+                        new JsonObject { ["device_auth_id"] = deviceAuthId, ["user_code"] = userCode }.ToJsonString(),
+                        System.Text.Encoding.UTF8,
+                        "application/json"),
+                };
+                req.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
+                return await http.SendAsync(req, ct).ConfigureAwait(false);
+            },
+            _clock,
+            cancellationToken,
+            isSuccess: json => OAuthDeviceFlow.ReadString(json, "authorization_code") is { Length: > 0 },
+            isPending: (response, json) => response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound
+                || string.Equals(OAuthDeviceFlow.ReadString(json, "error"), "deviceauth_authorization_pending", StringComparison.Ordinal))
+            .ConfigureAwait(false);
 
-            if (pollResult.Status == HttpStatusCode.OK && pollResult.Json is { } ok)
-            {
-                var authCode = PiAiOAuthHttp.RequireString(ok, "authorization_code", ProviderId);
-                var verifier = PiAiOAuthHttp.RequireString(ok, "code_verifier", ProviderId);
-                ui.ReportProgress("Exchanging Codex device code for tokens...");
-                return await ExchangeCodeAsync(http, authCode, verifier, DeviceRedirectUri, request, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            if (pollResult.Status is HttpStatusCode.Forbidden or HttpStatusCode.NotFound)
-                continue;
-            var errorCode = PiAiOAuthHttp.ReadString(pollResult.Json, "error");
-            if (string.Equals(errorCode, "deviceauth_authorization_pending", StringComparison.Ordinal))
-                continue;
-            if (string.Equals(errorCode, "slow_down", StringComparison.Ordinal))
-            {
-                interval = Math.Min(60, interval + 5);
-                continue;
-            }
-            throw new OAuthException(OAuthFailure.Protocol, ProviderId, errorCode ?? $"HTTP {(int)pollResult.Status}");
-        }
-        throw new OAuthException(OAuthFailure.Expired, ProviderId, "Device code timed out.");
+        var authCode = OAuthDeviceFlow.RequireString(pollJson, "authorization_code", ProviderId);
+        var verifier = OAuthDeviceFlow.RequireString(pollJson, "code_verifier", ProviderId);
+        ui.ReportProgress("Exchanging Codex device code for tokens...");
+        return await ExchangeCodeAsync(http, authCode, verifier, DeviceRedirectUri, request, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public async Task<OAuthAccountSlot> RefreshAsync(OAuthAccountSlot slot, CancellationToken cancellationToken)
@@ -117,7 +123,7 @@ public sealed class OpenAiCodexOAuthProvider(
             ],
             ProviderId,
             cancellationToken).ConfigureAwait(false);
-        return ToSlot(PiAiOAuthHttp.RequireSuccessJson(result, ProviderId, "token refresh"), slot.AccountKey, slot.Label);
+        return ToSlot(PiAiOAuthHttp.RequireSuccessJson(result, ProviderId, "token refresh"), slot.AccountKey, slot.Label, slot.RefreshToken);
     }
 
     private async Task<OAuthAccountSlot> LoginWithBrowserAsync(
@@ -203,25 +209,25 @@ public sealed class OpenAiCodexOAuthProvider(
         return ToSlot(PiAiOAuthHttp.RequireSuccessJson(result, ProviderId, "token exchange"), request.AccountKey, request.Label);
     }
 
-    private OAuthAccountSlot ToSlot(System.Text.Json.JsonElement json, string? requestedKey, string? requestedLabel)
+    private OAuthAccountSlot ToSlot(
+        System.Text.Json.JsonElement json,
+        string? requestedKey,
+        string? requestedLabel,
+        string? previousRefreshToken = null)
     {
-        var accessToken = PiAiOAuthHttp.RequireString(json, "access_token", ProviderId);
-        var refreshToken = PiAiOAuthHttp.RequireString(json, "refresh_token", ProviderId);
-        var expiresIn = PiAiOAuthHttp.ReadLong(json, "expires_in") ?? 3600L;
-        var accountId = OAuthJwt.TryGetChatGptAccountId(accessToken);
+        var payload = OAuthTokenPayload.Parse(json, ProviderId, _clock, previousRefreshToken: previousRefreshToken);
+        var accountId = OAuthJwt.TryGetChatGptAccountId(payload.AccessToken);
         if (string.IsNullOrWhiteSpace(accountId))
             throw new OAuthException(OAuthFailure.Protocol, ProviderId, "Failed to extract ChatGPT account ID from token.");
-        var email = OAuthJwt.TryGetStringClaim(accessToken, "https://api.openai.com/profile", "email")
-            ?? OAuthJwt.TryGetStringClaim(accessToken, "email");
-        var expiresAtMs = _clock.GetUtcNow().AddSeconds(expiresIn).ToUnixTimeMilliseconds();
-        var accountKey = !string.IsNullOrWhiteSpace(requestedKey) ? requestedKey : accountId;
+        var email = OAuthJwt.TryGetStringClaim(payload.AccessToken, "https://api.openai.com/profile", "email")
+            ?? OAuthJwt.TryGetStringClaim(payload.AccessToken, "email");
         return new OAuthAccountSlot(
-            accountKey,
+            OAuthTokenPayload.ResolveAccountKey(requestedKey, () => accountId),
             requestedLabel ?? email ?? accountId,
             email,
-            accessToken,
-            refreshToken,
-            expiresAtMs,
+            payload.AccessToken,
+            payload.RefreshToken,
+            payload.ExpiresAtUnixMs,
             AccountId: accountId);
     }
 }
@@ -240,6 +246,10 @@ public sealed class OpenAiChatGptOAuthProvider(
     private const string Resource = "https://api.openai.com/v1";
     private const string DirectTokenScope = "chatgpt.tokens.use.direct";
     private const string Scope = $"openid profile email offline_access resource.invoke {DirectTokenScope}";
+    // 与 Codex 浏览器流共用 1455 端口但 host 不同(Codex 是 localhost): 两条登录不能同时进行,
+    // 端口被占时这里直接报 Configuration, Codex 那边则退回手工粘贴 —— 约束差异是有意的,
+    // 因为本流程的 issued client_id 只出现在回环回调的 query 里, 手工粘贴同样能带回,
+    // 但动态 client 的回调校验更严, 先保持"端口被占就明确报错"。
     private const string RedirectUri = "http://127.0.0.1:1455/auth/callback";
     private const int PreferredPort = 1455;
     private const string CallbackPath = "/auth/callback";
@@ -333,7 +343,7 @@ public sealed class OpenAiChatGptOAuthProvider(
             ProviderId,
             cancellationToken).ConfigureAwait(false);
         var json = PiAiOAuthHttp.RequireSuccessJson(result, ProviderId, "token exchange");
-        PiAiOAuthHttp.RequireString(json, "id_token", ProviderId);
+        OAuthDeviceFlow.RequireString(json, "id_token", ProviderId);
         return ToSlot(json, issuedClientId, request.AccountKey, request.Label);
     }
 
@@ -341,7 +351,9 @@ public sealed class OpenAiChatGptOAuthProvider(
     {
         if (string.IsNullOrWhiteSpace(slot.RefreshToken))
             throw new OAuthException(OAuthFailure.Expired, ProviderId, "Missing refresh token.");
-        if (string.IsNullOrWhiteSpace(slot.AccountId))
+        // 动态下发的 client_id 存独立 ClientId 字段; 旧版本存档把它放在 AccountId 里, 读时兜底。
+        var issuedClientId = slot.ClientId ?? slot.AccountId;
+        if (string.IsNullOrWhiteSpace(issuedClientId))
             throw new OAuthException(OAuthFailure.Expired, ProviderId, "Missing issued OAuth client_id; sign in again.");
         using var http = PiAiOAuthHttp.CreateClient(handlerFactory);
         var result = await PiAiOAuthHttp.PostFormAsync(
@@ -349,38 +361,35 @@ public sealed class OpenAiChatGptOAuthProvider(
             TokenUrl,
             [
                 new("grant_type", "refresh_token"),
-                new("client_id", slot.AccountId),
+                new("client_id", issuedClientId),
                 new("refresh_token", slot.RefreshToken),
                 new("resource", Resource),
             ],
             ProviderId,
             cancellationToken).ConfigureAwait(false);
-        return ToSlot(PiAiOAuthHttp.RequireSuccessJson(result, ProviderId, "token refresh"), slot.AccountId, slot.AccountKey, slot.Label);
+        return ToSlot(PiAiOAuthHttp.RequireSuccessJson(result, ProviderId, "token refresh"), issuedClientId, slot.AccountKey, slot.Label, slot.RefreshToken);
     }
 
     private OAuthAccountSlot ToSlot(
         System.Text.Json.JsonElement json,
         string issuedClientId,
         string? requestedKey,
-        string? requestedLabel)
+        string? requestedLabel,
+        string? previousRefreshToken = null)
     {
-        var accessToken = PiAiOAuthHttp.RequireString(json, "access_token", ProviderId);
-        var refreshToken = PiAiOAuthHttp.RequireString(json, "refresh_token", ProviderId);
-        var scope = PiAiOAuthHttp.RequireString(json, "scope", ProviderId);
+        var payload = OAuthTokenPayload.Parse(json, ProviderId, _clock, ExpiryMargin, previousRefreshToken);
+        var scope = OAuthDeviceFlow.RequireString(json, "scope", ProviderId);
         var scopes = scope.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (!scopes.Contains(DirectTokenScope, StringComparer.Ordinal))
             throw new OAuthException(OAuthFailure.Protocol, ProviderId, $"OAuth grant did not include {DirectTokenScope}.");
-        var expiresIn = PiAiOAuthHttp.ReadLong(json, "expires_in") ?? 3600L;
-        var expiresAtMs = (_clock.GetUtcNow().AddSeconds(expiresIn) - ExpiryMargin).ToUnixTimeMilliseconds();
-        var email = OAuthJwt.TryGetStringClaim(accessToken, "email");
-        var key = !string.IsNullOrWhiteSpace(requestedKey) ? requestedKey : issuedClientId;
+        var email = OAuthJwt.TryGetStringClaim(payload.AccessToken, "email");
         return new OAuthAccountSlot(
-            key,
+            OAuthTokenPayload.ResolveAccountKey(requestedKey, () => issuedClientId),
             requestedLabel ?? email ?? issuedClientId,
             email,
-            accessToken,
-            refreshToken,
-            expiresAtMs,
-            AccountId: issuedClientId);
+            payload.AccessToken,
+            payload.RefreshToken,
+            payload.ExpiresAtUnixMs,
+            ClientId: issuedClientId);
     }
 }

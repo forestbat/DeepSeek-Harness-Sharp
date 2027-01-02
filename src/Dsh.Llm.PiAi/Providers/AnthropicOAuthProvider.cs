@@ -112,22 +112,22 @@ public sealed class AnthropicOAuthProvider(
         };
         var result = await PiAiOAuthHttp.PostJsonAsync(http, TokenUrl, payload, ProviderId, cancellationToken)
             .ConfigureAwait(false);
-        return ToSlot(PiAiOAuthHttp.RequireSuccessJson(result, ProviderId, "token refresh"), slot.AccountKey, slot.Label);
+        return ToSlot(PiAiOAuthHttp.RequireSuccessJson(result, ProviderId, "token refresh"), slot.AccountKey, slot.Label, slot.RefreshToken);
     }
 
-    private OAuthAccountSlot ToSlot(System.Text.Json.JsonElement json, string? requestedKey, string? requestedLabel)
+    private OAuthAccountSlot ToSlot(
+        System.Text.Json.JsonElement json,
+        string? requestedKey,
+        string? requestedLabel,
+        string? previousRefreshToken = null)
     {
-        var accessToken = PiAiOAuthHttp.RequireString(json, "access_token", ProviderId);
-        var refreshToken = PiAiOAuthHttp.RequireString(json, "refresh_token", ProviderId);
-        var expiresIn = PiAiOAuthHttp.ReadLong(json, "expires_in") ?? 3600L;
-        var expiresAtMs = (_clock.GetUtcNow().AddSeconds(expiresIn) - ExpiryMargin).ToUnixTimeMilliseconds();
-        var accountKey = !string.IsNullOrWhiteSpace(requestedKey) ? requestedKey : $"anthropic-{Guid.NewGuid():N}";
+        var payload = OAuthTokenPayload.Parse(json, ProviderId, _clock, ExpiryMargin, previousRefreshToken);
         return new OAuthAccountSlot(
-            accountKey,
+            OAuthTokenPayload.ResolveAccountKey(requestedKey, () => $"anthropic-{Guid.NewGuid():N}"),
             requestedLabel ?? "Claude Subscription",
             null,
-            accessToken,
-            refreshToken,
-            expiresAtMs);
+            payload.AccessToken,
+            payload.RefreshToken,
+            payload.ExpiresAtUnixMs);
     }
 }

@@ -97,8 +97,16 @@ internal sealed class PiAiOAuthRouteSync : IDisposable
                 null,
                 preset?.Models ?? [],
                 preset?.ApiStyle);
-            var handle = _llm.RegisterAdapter([providerId], _factory.Create(resolved));
-            _handles[providerId] = handle;
+            try
+            {
+                _handles[providerId] = _llm.RegisterAdapter([providerId], _factory.Create(resolved));
+            }
+            catch (Exception error)
+            {
+                // 注册失败不能静默: 用户登录成功却选不到模型时, 日志里要能看到原因。
+                _ctx.LoggerFor("llm-piai").Warn("%s",
+                    $"OAuth route sync failed to register provider \"{providerId}\": {error.Message}");
+            }
         }
     }
 
