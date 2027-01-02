@@ -7,6 +7,7 @@ internal readonly record struct WindowsAclPlanEntry(
 {
     public bool Ephemeral { get; init; }
     public bool Durable { get; init; }
+    public bool Ancestor { get; init; }
 }
 
 /// <summary>Shared plan of filesystem objects and access masks consumed by the Windows sandbox ACL lease.</summary>
@@ -18,6 +19,7 @@ internal sealed class WindowsAclPlan
     internal const int Delete = 0x10000;
     internal const int DeleteChild = 0x40;
     internal const int WriteAccess = (Modify & ~ReadExecute) | DeleteChild;
+    internal const int AncestorAccess = ReadExecute & ~0x1;
 
     public IReadOnlyList<WindowsAclPlanEntry> Entries { get; }
 
@@ -64,7 +66,28 @@ internal sealed class WindowsAclPlan
             else if (policy.Writable.Any(write => SandboxPolicy.Contains(write.Source, denied)))
                 throw new NotSupportedException("A denied path within a writable grant must exist before launch.");
         }
+        AddWorkingDirectoryAncestors(entries, policy);
         return new WindowsAclPlan(entries);
+    }
+
+    private static void AddWorkingDirectoryAncestors(List<WindowsAclPlanEntry> entries, SandboxPolicy policy)
+    {
+        var working = Path.GetFullPath(policy.WorkingDirectory);
+        foreach (var parent in Ancestors(working))
+            entries.Add(new WindowsAclPlanEntry(parent, AncestorAccess, 0, false, false)
+            {
+                Ephemeral = true,
+                Ancestor = true,
+            });
+    }
+
+    private static IEnumerable<string> Ancestors(string path)
+    {
+        for (var parent = Path.GetDirectoryName(path); parent is not null; parent = Path.GetDirectoryName(parent))
+        {
+            if (Directory.Exists(parent))
+                yield return parent;
+        }
     }
 
     private static void AddAncestorProtection(List<WindowsAclPlanEntry> entries, SandboxPolicy policy, string protectedPath)

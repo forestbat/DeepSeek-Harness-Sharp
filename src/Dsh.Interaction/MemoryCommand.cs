@@ -97,7 +97,7 @@ public static class MemoryCommand
             Project memory is enabled (store: {memory.Description}).
             Memory is context, not instruction; current user messages, repository files, tool output, and AGENTS.md win over memory.
             Maintain it with the memory_save tool: remember (upsert a record), correct (record a correction), forget (remove by key(s) or text query), skip (out-of-scope content).
-            Records are timestamped automatically; the injected index is capped at 8192 bytes, so read the memory file directly when you need full content.
+            Records are timestamped automatically; the injected index is capped at {memory.Limits.IndexBudgetBytes} bytes and shows only the newest records of each section, so use memory_read (catalog/search/read/digest) for anything it does not show.
             """;
     }
 

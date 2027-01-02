@@ -11,6 +11,7 @@ using Dsh.Llm;
 using Dsh.Plugins.Sandbox;
 using Dsh.Runtime;
 using Dsh.Subprocess;
+using Dsh.Tools;
 using Dsh.Agent;
 
 namespace Dsh.Tests;
@@ -72,6 +73,28 @@ public sealed class ScriptPermissionBoundaryTests
             Signal = TestContext.Current.CancellationToken,
         }));
         Assert.False(File.Exists(fixture.Output));
+    }
+
+    [Theory(Timeout = 60000)]
+    [Trait("Category", "SandboxNative")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BashTool_NestedInterpreter_StaysInsideSandbox(bool write)
+    {
+        await RequireLinuxAsync();
+        using var fixture = new Fixture(true, true, write, false, TestContext.Current.CancellationToken);
+        using var registration = BashTool.Register(fixture.Context);
+        var result = await fixture.Execute("bash", new
+        {
+            command = "cat host-input; python3 -c \"open('script-output','w').write('nested')\"",
+            description = "Exercise nested interpreter sandbox",
+            workdir = fixture.Workspace,
+        });
+        Assert.False(result.IsError, TextOf(result));
+        Assert.True(StdoutOf(result).Contains("host input", StringComparison.Ordinal), TextOf(result) + StdoutOf(result));
+        Assert.Equal(write, File.Exists(fixture.Output));
+        if (write)
+            Assert.Equal("nested", await File.ReadAllTextAsync(fixture.Output, TestContext.Current.CancellationToken));
     }
 
     [Fact(Timeout = 60000)]
@@ -345,6 +368,28 @@ public sealed class ScriptPermissionBoundaryTests
         Assert.False(Directory.Exists(cwd), "The default script scratch directory must be deleted after the call.");
         Assert.Contains("probe=csx-output", stdout);
         Assert.Contains("host-read=UnauthorizedAccessException", stdout);
+    }
+
+    [Fact(Timeout = 120000)]
+    [Trait("Category", "SandboxNative")]
+    public async Task WindowsPwshTool_RunsSandboxedCommandsWithOutputAndWriteAccess()
+    {
+        if (!OperatingSystem.IsWindows())
+            Assert.Skip("These script sandbox settings require Windows AppContainer.");
+        using var fixture = new Fixture(true, true, true, false, TestContext.Current.CancellationToken);
+        using var registration = PwshTool.Register(fixture.Context);
+        var outputPath = Path.Combine(fixture.Workspace, "pwsh-sandbox.txt");
+        var result = await fixture.Execute("pwsh", new
+        {
+            command = "$cwd = [Environment]::CurrentDirectory; $location = (Get-Location).Path; if ([IO.Path]::GetFullPath($location) -ne [IO.Path]::GetFullPath($cwd)) { throw \"location=$location expected=$cwd\" }; Write-Output 'pwsh-sandbox-ok'; Set-Content -LiteralPath 'pwsh-sandbox.txt' -Value 'written'; $value = Get-Content -LiteralPath 'pwsh-sandbox.txt'; Remove-Item -LiteralPath 'pwsh-sandbox.txt'; Write-Output \"provider=$value\"",
+            description = "Verify sandboxed pwsh output and write access",
+            workdir = fixture.Workspace,
+        });
+        Assert.False(result.IsError, TextOf(result));
+        var stdout = StdoutOf(result);
+        Assert.True(stdout.Contains("pwsh-sandbox-ok", StringComparison.Ordinal), TextOf(result));
+        Assert.True(stdout.Contains("provider=written", StringComparison.Ordinal), TextOf(result));
+        Assert.False(File.Exists(outputPath), TextOf(result));
     }
 
     [Fact(Timeout = 120000)]

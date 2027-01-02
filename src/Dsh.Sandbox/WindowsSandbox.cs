@@ -10,6 +10,8 @@ namespace Dsh.Sandbox;
 [SupportedOSPlatform("windows")]
 internal sealed class WindowsSandbox : IChildProcessLifetime
 {
+    // Console-host programs (notably PowerShell) need a hidden console; LPAC (no-child) workers keep detached startup.
+    private const uint CreateNoWindow = 0x08000000;
     private const uint DetachedProcess = 0x00000008;
     private readonly SafeFileHandle _process, _job;
     private readonly WindowsAclLease _acl;
@@ -94,7 +96,8 @@ internal sealed class WindowsSandbox : IChildProcessLifetime
                 cancellationToken.ThrowIfCancellationRequested();
                 // Keep the canonical DOS working directory: cmd treats a forced extended-length prefix as UNC and changes directories.
                 Check(WindowsNative.CreateProcess(WindowsNative.PathForNative(effectivePolicy.Executable), command, 0, 0, true,
-                    0x00000004 | 0x00000400 | 0x00080000 | DetachedProcess, environment, effectivePolicy.WorkingDirectory, ref startup, out information), "create the suspended AppContainer process");
+                    0x00000004 | 0x00000400 | 0x00080000 | (effectivePolicy.AllowChildProcesses ? CreateNoWindow : DetachedProcess),
+                    environment, effectivePolicy.WorkingDirectory, ref startup, out information), "create the suspended AppContainer process");
             }
             finally { Marshal.FreeHGlobal(environment); }
             process = new SafeFileHandle(information.Process, ownsHandle: true);

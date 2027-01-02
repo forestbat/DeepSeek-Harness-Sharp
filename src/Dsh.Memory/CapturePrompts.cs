@@ -24,7 +24,7 @@ public static class CapturePrompts
         Decide which durable project facts, decisions, constraints, environment commands, or user corrections deserve to be stored.
         Reply with JSON only, no prose:
         {"operations":[{"op":"upsert","section":"Facts|Decisions|Constraints|Commands|Corrections","key":"slug.key","text":"one line"},{"op":"remove","key":"slug.key"},{"op":"noop","reason":"why nothing is stored"}]}
-        At most 16 operations; prefer noop over storing weak information.
+        Prefer noop over storing weak information.
         Never store secrets, personal preferences, temporary state, command output dumps, or facts already present in the index.
         """;
 }

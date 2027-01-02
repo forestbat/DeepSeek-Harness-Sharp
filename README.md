@@ -344,6 +344,17 @@ scripts:
 ## 各版本新增功能
 
 <details>
+<summary><b>0.5.2</b> — 统一沙盒、目录索引与记忆读取</summary>
+
+- `run_code`、`bash`、`pwsh` 等进程工具纳入统一沙盒：`sandbox.enabled` 时共用 `scripts.permissions`，嵌套解释器不逃逸；Windows 经 AppContainer 与 ProjFS 虚拟根投影工作区并复用视图，ACL 批量授权在退出后清理。
+- NTFS/ReFS 目录索引按目标树精细读取并增量发布；保留卷锁定离线批量 ACL 与其他元数据写入能力。
+- 新增 `memory_read` 工具，记忆注入索引按配置预算重排。
+- GUI 修复投影缓存失效与活动会话重开重复回放整份日志的问题。
+- PQC 改用 `System.Security.Cryptography` 并合并回 `Dsh.Transport`；PTC 始终启用批量调用引导。
+
+</details>
+
+<details>
 <summary><b>0.5.1</b> — 会话打开提速、LSP 工具面与 TUI 修复</summary>
 
 - 打开会话时流式取历史并在后台合并碎帧，修复重放途中来实时事件导致整段历史被跳过。

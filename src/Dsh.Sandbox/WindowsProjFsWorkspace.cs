@@ -359,10 +359,16 @@ internal sealed class WindowsProjFsWorkspace : IDisposable
             .Where(grant => !string.Equals(Path.GetFullPath(grant.Source), working, StringComparison.OrdinalIgnoreCase))
             .Select(MapNestedGrant)
             .ToList();
-        var readable = policy.Readable
-            .Where(grant => !string.Equals(Path.GetFullPath(grant.Source), working, StringComparison.OrdinalIgnoreCase))
-            .Select(MapNestedGrant)
-            .ToList();
+        var readable = new List<SandboxPath>();
+        foreach (var grant in policy.Readable.Where(candidate =>
+                     !string.Equals(Path.GetFullPath(candidate.Source), working, StringComparison.OrdinalIgnoreCase)))
+        {
+            var mapped = MapNestedGrant(grant);
+            readable.Add(mapped);
+            // Executables and runtime files inside the projected workspace must remain readable at their real paths too.
+            if (!string.Equals(mapped.Source, grant.Source, StringComparison.OrdinalIgnoreCase))
+                readable.Add(grant);
+        }
         if (_readOnly)
             readable.Add(new SandboxPath(_viewRoot, _viewRoot, true) { RootOnly = false, Ephemeral = true, Durable = true });
         else

@@ -3,7 +3,7 @@ using YamlDotNet.Serialization;
 
 namespace Dsh.Boot;
 
-/// <summary>Independent permissions for run_csx and run_csharp_repl, not other process tools or plugins.</summary>
+/// <summary>Unified execution permissions for model process tools (shells, run_code, run_csx, run_csharp_repl), not plugins.</summary>
 public sealed class ScriptsSettings
 {
     [YamlMember(Alias = "permissions")]
