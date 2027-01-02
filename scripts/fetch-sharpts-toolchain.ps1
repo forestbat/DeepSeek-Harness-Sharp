@@ -126,13 +126,13 @@ if (-not (Test-Path -LiteralPath $compiler)) {
     $extracted = Join-Path $state ".extract-$([Guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory -Force -Path $extracted | Out-Null
     try {
-        $tar = if ($IsWindows) { Join-Path ([Environment]::GetFolderPath('System')) 'tar.exe' } else { 'tar' }
-        & $tar -xf $package -C $extracted
-        if ($LASTEXITCODE -ne 0) { throw "SharpTS package extraction failed: $package" }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($package, $extracted, $true)
         $tools = Join-Path $extracted 'tools/net10.0/any'
         if (-not (Test-Path -LiteralPath (Join-Path $tools 'SharpTS.dll'))) {
             throw "SharpTS package does not contain tools/net10.0/any/SharpTS.dll: $package"
         }
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $compilerRoot) | Out-Null
         Copy-Item -Recurse -Force -LiteralPath $tools -Destination $compilerRoot
     }
     finally {
