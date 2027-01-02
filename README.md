@@ -301,14 +301,6 @@ storage:
 | `@deepseek-ai/dsh-tool-creative` | `creative_inspect_list`、`creative_inspect_query` 只读检查服务、配置和工具 | 事件检查暂不可用 |
 | `@deepseek-ai/dsh-plugin-manager` | `plugin_manager` 管理插件 | 保留既有审批门禁，不由检查插件自动启用 |
 
-PTC 提供一个临时调试开关（默认关闭），启用后会提示模型优先将独立、非交互的工具操作归并到一次 C# `run_code`，而不是分别发起原生调用（包括并行调用）。
-
-```yaml
-plugins:
-  "@deepseek-ai/dsh-ptc":
-    debug_batching: false
-```
-
 #### 插件沙箱
 
 `sandbox.enabled` 默认关闭，可在 YAML、GUI 或 TUI 中启用；切换总开关需重启。
@@ -350,6 +342,17 @@ scripts:
 支持搜索会话内容。
 
 ## 各版本新增功能
+
+<details>
+<summary><b>0.5.2</b> — 统一沙盒、目录索引与记忆读取</summary>
+
+- `run_code`、`bash`、`pwsh` 等进程工具纳入统一沙盒：`sandbox.enabled` 时共用 `scripts.permissions`，嵌套解释器不逃逸；Windows 经 AppContainer 与 ProjFS 虚拟根投影工作区并复用视图，ACL 批量授权在退出后清理。
+- NTFS/ReFS 目录索引按目标树精细读取并增量发布；保留卷锁定离线批量 ACL 与其他元数据写入能力。
+- 新增 `memory_read` 工具，记忆注入索引按配置预算重排。
+- GUI 修复投影缓存失效与活动会话重开重复回放整份日志的问题。
+- PQC 改用 `System.Security.Cryptography` 并合并回 `Dsh.Transport`；PTC 始终启用批量调用引导。
+
+</details>
 
 <details>
 <summary><b>0.5.1</b> — 会话打开提速、LSP 工具面与 TUI 修复</summary>

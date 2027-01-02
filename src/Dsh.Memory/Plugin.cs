@@ -18,21 +18,23 @@ public sealed class Plugin : IDshPlugin
 
     public IDisposable Apply(Context ctx, object? config)
     {
-        var options = ctx.GetProp("harnessOptions") as HarnessOptions
+        var harnessOptions = ctx.GetProp("harnessOptions") as HarnessOptions
             ?? throw new InvalidOperationException("harnessOptions is required for the memory plugin");
-        var workspace = new MemoryWorkspace(config as MemoryPluginConfig ?? MemoryPluginConfig.Resolve(config));
+        var pluginConfig = config as MemoryPluginConfig ?? MemoryPluginConfig.Resolve(config);
+        var workspace = new MemoryWorkspace(pluginConfig);
         ctx.Provide(MemoryServices.Provider, workspace);
-        var tool = MemorySaveTool.Register(ctx, workspace.For);
-        var capture = new MemoryCapture(ctx, session => workspace.For(session.Header.Cwd), options);
-        return new Bundle(workspace, tool, capture);
+        var saveTool = MemorySaveTool.Register(ctx, workspace.For);
+        var readTool = MemoryReadTool.Register(ctx, workspace.For);
+        var capture = new MemoryCapture(ctx, session => workspace.For(session.Header.Cwd), harnessOptions, pluginConfig.ToLimits());
+        return new Bundle(workspace, capture, saveTool, readTool);
     }
 
-    private sealed class Bundle(IDisposable? store, IDisposable tool, IDisposable capture) : IDisposable
+    private sealed class Bundle(IDisposable? store, params IDisposable[] parts) : IDisposable
     {
         public void Dispose()
         {
-            capture.Dispose();
-            tool.Dispose();
+            foreach (var part in parts)
+                part.Dispose();
             store?.Dispose();
         }
     }

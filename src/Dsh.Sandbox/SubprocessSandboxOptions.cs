@@ -19,7 +19,7 @@ public static class SubprocessSandboxOptions
         var home = Path.Combine(temporaryDirectory, "home");
         OwnerOnlyFiles.EnsureDirectory(home);
         var environment = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-        foreach (var name in new[] { "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SystemRoot", "WINDIR", "PATHEXT" })
+        foreach (var name in new[] { "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SystemRoot", "WINDIR", "PATHEXT", "ProgramFiles", "ProgramData" })
             if (System.Environment.GetEnvironmentVariable(name) is { } value)
                 environment[name] = value;
         if (spec.Env is not null)
@@ -31,11 +31,21 @@ public static class SubprocessSandboxOptions
             }
         // Child-only technical paths do not alter the operator's environment.
         foreach (var name in SandboxEnvironment.PrivateDirectoryNames)
-            if (name != "XDG_STATE_HOME")
+            // Windows redirects LOCALAPPDATA to the AppContainer profile created by CreateAppContainerProfile;
+            // overriding it with a private directory leaves the redirected Packages folder and its Temp absent.
+            if (name != "XDG_STATE_HOME" && !(OperatingSystem.IsWindows() && name == "LOCALAPPDATA"))
                 environment[name] = name is "TMPDIR" or "TMP" or "TEMP" ? temporaryDirectory : home;
         environment["DOTNET_CLI_HOME"] = home;
-        if (SandboxRuntimePaths.DotnetRoot() is { } frameworkRoot)
+        // Sandboxed AppContainers cannot read the user registry entries that first-run telemetry probes.
+        environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+        environment["DOTNET_NOLOGO"] = "1";
+        environment["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1";
+        if (SandboxRuntimePaths.DotnetRootForExecutable(executable) is { } frameworkRoot)
+        {
             environment["DOTNET_ROOT"] = frameworkRoot;
+            environment["PATH"] = environment.TryGetValue("PATH", out var currentPath) && !string.IsNullOrEmpty(currentPath)
+                ? frameworkRoot + Path.PathSeparator + currentPath : frameworkRoot;
+        }
         var runtimePaths = new HashSet<string>(SandboxRuntimePaths.ForExecutable(executable),
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         if (!OperatingSystem.IsWindows())

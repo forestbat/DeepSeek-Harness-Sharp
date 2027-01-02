@@ -208,6 +208,21 @@ public sealed class EditorDurableFileChangesTests
         Assert.Equal([expected], EditorChangeSet.PreviousTurnFiles(await legacyFixture.Restore()));
     }
 
+    [Fact]
+    public async Task RunCode_UsesSessionWorkingDirectory_NotProcessStartupDirectory()
+    {
+        using var fixture = new MutationFixture("startup");
+        var result = await fixture.Execute(ToolRunCode.ToolName, new JsonObject
+        {
+            ["code"] = "Console.WriteLine(\"cwd=\" + Environment.CurrentDirectory);",
+            ["description"] = "Verify run_code uses the session working directory",
+        });
+        Assert.False(result.IsError, string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text)));
+        var output = string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text));
+        Assert.Contains("cwd=" + fixture.Root, output, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("startup", output, StringComparison.OrdinalIgnoreCase);
+    }
+
     private sealed class MutationFixture : IDisposable
     {
         private readonly Context _ctx = new();
@@ -216,7 +231,7 @@ public sealed class EditorDurableFileChangesTests
         private readonly List<IDisposable> _registrations;
         private readonly ISessionPersistence _persistence;
 
-        public MutationFixture()
+        public MutationFixture(string? startupDirectory = null)
         {
             var project = new DirectoryInfo(AppContext.BaseDirectory);
             while (project is not null && !File.Exists(Path.Combine(project.FullName, "DeepSeek-Harness-Sharp.slnx")))
@@ -232,7 +247,7 @@ public sealed class EditorDurableFileChangesTests
             _subprocess = new SubprocessService(_ctx);
             _registrations =
             [
-                ToolRunCode.Register(_ctx, Root, debugBatching: false),
+                ToolRunCode.Register(_ctx, startupDirectory is null ? Root : Directory.CreateDirectory(Path.Combine(Root, startupDirectory)).FullName),
                 new Dsh.Persistence.Plugin("@deepseek-ai/dsh-persistence").Apply(_ctx, null),
                 new Dsh.Toon.Plugin().Apply(_ctx, null),
                 WriteTool.Register(_ctx),

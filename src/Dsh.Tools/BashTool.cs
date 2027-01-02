@@ -109,7 +109,7 @@ public static class BashTool
         var registration = tools.Register(new ToolDefinition
         {
             Name = dialect.ToolName,
-            Description = dialect.Description,
+            Description = dialect.Description + SubprocessService.ScriptPermissionsNotice,
             Parameters = ToolSchemas.ObjectSchema(parameters, "command"),
             Output = new ToolOutputDefinition(OutputSchema, (_, value) => Render(value, dialect.ToolName)),
             Execute = (args, exec) => Execute(args, exec, subprocess, config, dialect),

@@ -34,16 +34,16 @@ public sealed class ToolRunCode
         _cwd = cwd;
     }
 
-    public static IDisposable Register(Context ctx, string cwd, bool debugBatching)
+    public static IDisposable Register(Context ctx, string cwd)
     {
         var tool = new ToolRunCode(ctx, cwd);
-        return tool._tools.Register(tool.BuildRunCodeDefinition(debugBatching));
+        return tool._tools.Register(tool.BuildRunCodeDefinition());
     }
 
-    private ToolDefinition BuildRunCodeDefinition(bool debugBatching) => new()
+    private ToolDefinition BuildRunCodeDefinition() => new()
     {
         Name = ToolName,
-        Description = debugBatching ? $"{Description}\n{PtcSdkRenderer.BatchingInstructions}" : Description,
+        Description = $"{Description}{SubprocessService.ScriptPermissionsNotice}\n{PtcSdkRenderer.BatchingInstructions}",
         Parameters = BuildParameters(),
         Output = new ToolOutputDefinition(BuildOutputSchema(), RenderRunCode),
         Execute = ExecuteRunCodeAsync,
@@ -99,7 +99,8 @@ public sealed class ToolRunCode
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToList();
         var dispatcher = new PtcSubDispatch(_tools, exec);
-        var client = new PtcScriptHostClient(_subprocess, _cwd, bindings, dispatcher.DispatchAsync, run: exec);
+        var sessionCwd = exec.Agent?.Session.WorkingDirectory ?? _cwd;
+        var client = new PtcScriptHostClient(_subprocess, sessionCwd, bindings, dispatcher.DispatchAsync, run: exec);
         var outcome = await client.RunAsync(code, timeoutMs, exec.Signal);
         if (!outcome.Ok)
             throw new PtcRunException(outcome.Kind ?? PtcFailureKinds.Exception, ComposeFailure(outcome));

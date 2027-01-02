@@ -35,6 +35,86 @@ public sealed class MemoryPluginTests
     }
 
     [Fact]
+    public void Config_ParsesThresholdsFromSettingsMap()
+    {
+        var config = MemoryPluginConfig.Resolve(new Dictionary<string, object?>
+        {
+            ["indexBudgetBytes"] = 4096L,
+            ["recentDigests"] = 3L,
+            ["showDigestsLimit"] = 7,
+            ["minQueryLength"] = 4,
+            ["readLimit"] = 2,
+            ["readMaxLimit"] = 9,
+            ["captureTranscriptChars"] = 12000,
+            ["captureMinIntervalSeconds"] = 60,
+            ["captureTimeoutSeconds"] = 5,
+        });
+
+        var limits = config.ToLimits();
+
+        Assert.Equal(4096, limits.IndexBudgetBytes);
+        Assert.Equal(3, limits.RecentDigests);
+        Assert.Equal(7, limits.ShowDigestsLimit);
+        Assert.Equal(4, limits.MinQueryLength);
+        Assert.Equal(2, limits.ReadLimit);
+        Assert.Equal(9, limits.ReadMaxLimit);
+        Assert.Equal(12000, limits.CaptureTranscriptChars);
+        Assert.Equal(60, limits.CaptureMinIntervalSeconds);
+        Assert.Equal(5, limits.CaptureTimeoutSeconds);
+        Assert.Equal(2048, limits.ReadResultBudgetBytes);
+        Assert.Equal(TimeSpan.FromSeconds(60), limits.CaptureMinInterval);
+        Assert.Equal(TimeSpan.FromSeconds(5), limits.CaptureRunTimeout);
+    }
+
+    /** 宿主按属性名绑定插件参数: settings.yaml 里的 camelCase 键必须落到同名属性上。 */
+    [Fact]
+    public void Config_BindsThroughPluginConfigBinding()
+    {
+        var config = PluginConfigBinding.Bind<MemoryPluginConfig>(new Dictionary<string, object?>
+        {
+            ["indexBudgetBytes"] = 2048L,
+            ["readLimit"] = 3L,
+            ["readMaxLimit"] = 8L,
+            ["captureMinIntervalSeconds"] = 15L,
+        });
+
+        var limits = config.ToLimits();
+
+        Assert.Equal(2048, limits.IndexBudgetBytes);
+        Assert.Equal(3, limits.ReadLimit);
+        Assert.Equal(8, limits.ReadMaxLimit);
+        Assert.Equal(15, limits.CaptureMinIntervalSeconds);
+        Assert.Equal(5, limits.RecentDigests);
+    }
+
+    [Fact]
+    public void Config_OutOfRangeThresholdsAreClamped()
+    {
+        var limits = new MemoryPluginConfig
+        {
+            IndexBudgetBytes = 0,
+            RecentDigests = -3,
+            ShowDigestsLimit = -1,
+            MinQueryLength = 0,
+            ReadLimit = 50,
+            ReadMaxLimit = 10,
+            CaptureTranscriptChars = 0,
+            CaptureMinIntervalSeconds = -5,
+            CaptureTimeoutSeconds = 0,
+        }.ToLimits();
+
+        Assert.Equal(1, limits.IndexBudgetBytes);
+        Assert.Equal(0, limits.RecentDigests);
+        Assert.Equal(0, limits.ShowDigestsLimit);
+        Assert.Equal(1, limits.MinQueryLength);
+        Assert.Equal(10, limits.ReadLimit);
+        Assert.Equal(10, limits.ReadMaxLimit);
+        Assert.Equal(1, limits.CaptureTranscriptChars);
+        Assert.Equal(0, limits.CaptureMinIntervalSeconds);
+        Assert.Equal(1, limits.CaptureTimeoutSeconds);
+    }
+
+    [Fact]
     public async Task FileStore_RoundTrips()
     {
         var path = Path.Combine(TempTree.CreateDirectory("dsh-memory"), "memory.md");

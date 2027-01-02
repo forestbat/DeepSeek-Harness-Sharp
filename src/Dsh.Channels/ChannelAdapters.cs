@@ -8,6 +8,7 @@ using System.Text.Json.Serialization.Metadata;
 using System.Xml;
 using System.Xml.Linq;
 using Dsh.Core;
+using Dsh.Transport;
 
 namespace Dsh.Channels;
 

@@ -16,16 +16,15 @@ public sealed class Plugin : IDshPlugin
 
     public IDisposable Apply(Context ctx, object? config)
     {
-        var resolved = PtcPluginConfig.Resolve(config);
         var tools = ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)
             ?? throw new InvalidOperationException("the PTC plugin requires the tools service");
-        var registration = ToolRunCode.Register(ctx, Environment.CurrentDirectory, resolved.DebugBatching);
+        var registration = ToolRunCode.Register(ctx, Environment.CurrentDirectory);
         var systemPrompt = ctx.Get<SystemPrompt>(SystemPrompt.ServiceName)!;
         var sdk = systemPrompt.Section(new PromptSection(
             "tools:sdk",
             context => tools.Get(ToolRunCode.ToolName, context.Scope) is null
                 ? ""
-                : PtcSdkRenderer.Render(tools.Schemas(context.Scope), resolved.DebugBatching),
+                : PtcSdkRenderer.Render(tools.Schemas(context.Scope)),
             Dynamic: true));
         return new Bundle(registration, sdk);
     }

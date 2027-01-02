@@ -376,7 +376,7 @@ public sealed class SubprocessService : Service, IDisposable
     public const string ServiceName = "subprocess";
     public const string DshEnvPrefix = "DSH_";
     public const string ScriptLauncherServiceName = "scriptProcessLauncher";
-    public const string ScriptPermissionsNotice = " scripts.permissions controls this executor's workspace read/write and network access while sandbox.enabled is ON; runtime inputs and private scratch are technical grants. Host-role plugins and other process tools are not constrained by these script permissions.";
+    public const string ScriptPermissionsNotice = " scripts.permissions controls this executor's workspace read/write and network access while sandbox.enabled is ON; runtime inputs and private scratch are technical grants. Nested code execution stays inside the same sandbox. Host-role plugins are not constrained by these script permissions.";
 
     private static readonly Regex SensitiveEnvPattern = new("KEY|PASSWORD|SECRET|TOKEN", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
@@ -436,12 +436,22 @@ public sealed class SubprocessService : Service, IDisposable
             return Task.FromResult(found);
         throw new FileNotFoundException($"subprocess: executable \"{command}\" not found on PATH");
     }
+    /// <summary>
+    /// The unified model process entry: safety command rules authorize the launch, and when
+    /// sandbox.enabled is ON the process runs under the same sandbox policy as explicit scripts
+    /// (scripts.permissions read/write/network). Nested interpreters inherit that confinement
+    /// from the OS backend. Host-internal launches without a tool run stay direct.
+    /// </summary>
     public async Task<SubprocessHandle> SpawnAsync(SubprocessSpawnSpec spec, ToolRunContext? run = null)
     {
         if (run is not null && SafetyBoundary.Resolve(Ctx) is { } safety)
             await safety.AuthorizeProcessAsync(run.PermissionNamespace, run, spec.Argv[0], spec.Cwd, spec.Signal)
                 .ConfigureAwait(false);
-        return SpawnDirect(spec);
+        var launcher = run is null ? null
+            : Ctx.Get<Func<SubprocessService, SubprocessSpawnSpec, Task<SubprocessHandle>>>(ScriptLauncherServiceName, false);
+        return launcher is not null
+            ? await launcher(this, spec).ConfigureAwait(false)
+            : SpawnDirect(spec);
     }
 
     public async Task<SubprocessHandle> SpawnScriptAsync(SubprocessSpawnSpec spec, ToolRunContext? run = null)

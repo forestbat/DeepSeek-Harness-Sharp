@@ -355,13 +355,14 @@ public sealed class HostChatSession : IDisposable
     }
 
     /**
-     * 试一次投影缓存: 修订对得上、末事件锚点也对得上, 就只取缓存之后的增量。
+     * 试一次投影缓存: 条数装得下、末事件锚点也对得上, 就只取缓存之后的增量。
      *
      * 锚点是"回退之后又追加到同样长度"的唯一防线: 长度与条数都看不出改写, 但缓存里最后那条事件(时刻+类型)
      * 与当前日志同位置的那条一比就知道 —— 对不上就当没命中, 老老实实整段重放。
      *
      * 增量先按**日志字节区间**取(缓存记下的 LogLength 之后新增的那些帧), 与按字节打开同一条路:
-     * 宿主不必把增量物化成事件再序列化一遍; 字节路不可用或与缓存接不上时才退回按事件取。
+     * 宿主不必把增量物化成事件再序列化一遍; 字节路不可用(包括宿主把日志重新切过帧、字节偏移全变了)
+     * 或与缓存接不上时才退回按事件取。
      */
     private static async Task<LoadedHistory?> TryRestoreAsync(
         RemoteHostClient client,
@@ -374,9 +375,9 @@ public sealed class HostChatSession : IDisposable
         string variant,
         LoadTiming timing)
     {
-        if (projections is null || head.LogLength <= 0)
+        if (projections is null)
             return null;
-        var cached = projections.TryLoad(machine, id, head.LogLength, head.TotalEventCount, variant);
+        var cached = projections.TryLoad(machine, id, head.TotalEventCount, variant);
         timing.Mark("cache_load");
         if (cached is null)
             return null;
@@ -1015,7 +1016,7 @@ public sealed class HostChatSession : IDisposable
             Header = header;
             HistoryIncomplete = loaded.Incomplete;
             _totalEvents = Math.Max(_totalEvents, snapshot.TotalEventCount);
-            _logLength = Math.Max(_logLength, snapshot.LogLength);
+            _logLength = LogLengthOf(snapshot, _logLength);
             // 缓存命中的会话上重载(切模型/推理档位/重命名)通常只多了尾部事件:
             // 前缀没变就按增量接上, 不重建整个消息/视觉树(长会话每次选择都要付一遍 O(历史) 的布局)。
             if (!forceReset && !titleChanged && CachedProjection is { } restored
@@ -1169,7 +1170,7 @@ public sealed class HostChatSession : IDisposable
         if (!_observeBatches)
             ObserveDeliverables(snapshot.Events);
         _totalEvents = Math.Max(snapshot.TotalEventCount, CachedProjection?.TotalEvents ?? 0);
-        _logLength = Math.Max(snapshot.LogLength, CachedProjection?.LogLength ?? 0);
+        _logLength = LogLengthOf(snapshot, CachedProjection?.LogLength ?? 0);
         // 游标只认本地索引的最后一条: 宿主的 TotalEventCount 可能比真正到手的多(陈旧、或窗口化只给了一段),
         // 拿它当游标会把"下一条事件"钉在一个永远取不到的序号上, 后续实时事件全部变成跳号。
         _nextSeq = Math.Max(CachedProjection?.NextSeq ?? 0, NextSeqOf(_events));
@@ -1272,14 +1273,23 @@ public sealed class HostChatSession : IDisposable
     public bool HistoryReleased { get; private set; }
 
     /**
-     * 当前投影覆盖到的日志修订: 视图把投影抓成快照之后由它标注"这份快照覆盖到哪条事件"。
-     * 末事件的时刻与类型是缓存命中时的锚点(见 ProjectionCache.AnchorMatches)。
+     * 宿主这次报的日志字节数: 下一次打开要按它之后的字节取增量, 所以记的是最近一次的值。
+     *
+     * 它只会因为宿主合并碎帧(重写字节布局)而变小, 那不是回退 —— 记下这一次的值比留着上一次的大数有用:
+     * 大数已经指不回原来的位置, 增量只能退回按序号取。宿主报不出字节数(0)时留着上一次的。
      */
+    private static long LogLengthOf(RemoteSessionSnapshot snapshot, long known)
+        => snapshot.LogLength > 0 ? snapshot.LogLength : known;
+
     /** 最后一个回合号(打开编辑器时带给宿主): 按类型从尾部找, 不为它把整段历史的负载都解一遍。 */
     public string? LastTurnNumber
         => (_events.FindLastType(SessionEventTypes.TurnStart)?.Data as TurnStartPayload)?.Turn
             .ToString(System.Globalization.CultureInfo.InvariantCulture);
 
+    /**
+     * 当前投影覆盖到的日志修订: 视图把投影抓成快照之后由它标注"这份快照覆盖到哪条事件"。
+     * 末事件的时刻与类型是缓存命中时的锚点(见 ProjectionCache.AnchorMatches)。
+     */
     public ProjectionAnchor AnchorFor(long nextSeq)
         => _events.Find(nextSeq - 1) is { } last
             ? new ProjectionAnchor(nextSeq, _totalEvents, _logLength, last.Time, last.Type)

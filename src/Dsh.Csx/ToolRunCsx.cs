@@ -41,12 +41,13 @@ public sealed class ToolRunCsx
             Description = "Execute an existing C# .csx script with the installed dotnet-script frontend in a fresh process. "
                 + "Use C# script statements, declarations, #load and #r directives, not a run_code method body. "
                 + "Script arguments are available through Args, and #load paths retain their normal script-file semantics. "
+                + "Without workdir the script runs in a fresh private scratch directory that is deleted after the call. "
                 + "Returns stdout, stderr and exit status; frontend failures are errors. "
                 + "It does not provide run_code tool bindings." + SubprocessService.ScriptPermissionsNotice,
             Parameters = Parameters(),
             Output = new ToolOutputDefinition(OutputSchema(), (_, value) => [new TextBlock(Render(value))]),
             Execute = tool.ExecuteAsync,
-            WriteTargets = (args, exec) => [tool.Workdir(args, exec)],
+            WriteTargets = (args, exec) => tool.ExplicitWorkdir(args, exec) is { } workdir ? [workdir] : [],
             IsConcurrencySafe = _ => false,
         });
     }
@@ -57,7 +58,7 @@ public sealed class ToolRunCsx
           "properties": {
             "script": { "type": "string", "description": "Existing .csx file path, resolved against workdir." },
             "arguments": { "type": "array", "items": { "type": "string" }, "description": "Literal script arguments passed after --, without shell expansion." },
-            "workdir": { "type": "string", "description": "Process working directory, relative to the session working directory when not absolute." },
+            "workdir": { "type": "string", "description": "Process working directory, relative to the session working directory when not absolute. Omit to run in a fresh private scratch directory that is deleted after the call, with script resolved against the session directory; a large directory is granted recursively before the sandbox starts." },
             "timeoutMs": { "type": "integer", "description": "Wall-clock timeout in milliseconds, default 120000 and maximum 600000." }
           },
           "required": ["script"],
@@ -82,20 +83,21 @@ public sealed class ToolRunCsx
         }
         """)!.AsObject();
 
-    private string Workdir(JsonElement args, ToolRunContext exec)
+    private string SessionRoot(ToolRunContext exec) => exec.Agent?.Session.WorkingDirectory ?? _cwd;
+
+    private string? ExplicitWorkdir(JsonElement args, ToolRunContext exec)
     {
-        var root = exec.Agent?.Session.WorkingDirectory ?? _cwd;
         return args.TryGetProperty("workdir", out var value)
-            ? Path.GetFullPath(RequiredString(value, "workdir"), root)
-            : root;
+            ? Path.GetFullPath(RequiredString(value, "workdir"), SessionRoot(exec))
+            : null;
     }
 
     private async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec)
     {
-        var workdir = Workdir(args, exec);
-        if (!Directory.Exists(workdir))
-            throw new ArgumentException($"run_csx workdir does not exist: {workdir}");
-        var script = Path.GetFullPath(RequiredString(args.GetProperty("script"), "script"), workdir);
+        var explicitWorkdir = ExplicitWorkdir(args, exec);
+        if (explicitWorkdir is not null && !Directory.Exists(explicitWorkdir))
+            throw new ArgumentException($"run_csx workdir does not exist: {explicitWorkdir}");
+        var script = Path.GetFullPath(RequiredString(args.GetProperty("script"), "script"), explicitWorkdir ?? SessionRoot(exec));
         if (!File.Exists(script))
             throw new FileNotFoundException($"run_csx script does not exist: {script}");
         var timeoutMs = DefaultTimeoutMs;
@@ -132,6 +134,8 @@ public sealed class ToolRunCsx
         {
             throw FrontendUnavailable(error.Message);
         }
+        using var scratch = explicitWorkdir is null ? ScriptScratchDirectory.Create() : null;
+        var workdir = explicitWorkdir ?? scratch!.Path;
         using var bootstrap = OperatingSystem.IsWindows() ? new CsxUtf8Bootstrap(script, workdir) : null;
         if (bootstrap is not null)
         {
