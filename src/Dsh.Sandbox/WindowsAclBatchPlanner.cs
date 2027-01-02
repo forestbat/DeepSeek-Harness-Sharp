@@ -55,38 +55,43 @@ internal static class WindowsAclBatchPlanner
         }
         using var hint = OpenVolumeHint(rootPath);
         var changes = new ConcurrentBag<WindowsAclBatchChange>();
-        var channel = Channel.CreateUnbounded<IReadOnlyList<AclTarget>>(new UnboundedChannelOptions
+        var channel = Channel.CreateUnbounded<AclWork>(new UnboundedChannelOptions
         {
             SingleReader = false,
-            SingleWriter = true,
+            SingleWriter = false,
         });
+        var completion = new CompletionGate<AclWork>(channel.Writer);
+        var nodes = new Dictionary<string, DirectoryNode>(StringComparer.OrdinalIgnoreCase);
         var seen = new HashSet<FileIdentity>();
         var producer = ProduceTargetsAsync(directories, isRefs, knownRootFileId, indexCompletion, seen,
-            channel.Writer, operation.Token);
+            nodes, channel.Writer, completion, operation.Token);
+        void ApplyTarget(AclTarget target, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                using var handle = OpenById(hint, target.FileId, target.IsDirectory, isRefs);
+                ApplyToHandle(handle, target.IsDirectory, sid, accessMask, out var oldDacl, out var oldControlFlags,
+                    preserveAutoInherit: false);
+                changes.Add(new WindowsAclBatchChange(target.FileId, target.IsDirectory, target.Relative, oldDacl,
+                    oldControlFlags));
+            }
+            catch (Exception error)
+            {
+                throw new InvalidOperationException(
+                    $"{target.Relative} dir={target.IsDirectory} id=0x{target.FileId.High:x}:0x{target.FileId.Low:x}: {error.Message}",
+                    error);
+            }
+        }
         var consumer = Parallel.ForEachAsync(channel.Reader.ReadAllAsync(operation.Token), new ParallelOptions
         {
             CancellationToken = operation.Token,
             MaxDegreeOfParallelism = Environment.ProcessorCount,
-        }, (batch, token) =>
+        }, (work, token) =>
         {
-            foreach (var target in batch)
-            {
-                token.ThrowIfCancellationRequested();
-                try
-                {
-                    using var handle = OpenById(hint, target.FileId, target.IsDirectory, isRefs);
-                    ApplyToHandle(handle, target.IsDirectory, sid, accessMask, out var oldDacl, out var oldControlFlags,
-                        preserveAutoInherit: false);
-                    changes.Add(new WindowsAclBatchChange(target.FileId, target.IsDirectory, target.Relative, oldDacl,
-                        oldControlFlags));
-                }
-                catch (Exception error)
-                {
-                    throw new InvalidOperationException(
-                        $"{target.Relative} dir={target.IsDirectory} id=0x{target.FileId.High:x}:0x{target.FileId.Low:x}: {error.Message}",
-                        error);
-                }
-            }
+            ApplyTarget(work.Target, token);
+            completion.CompleteTarget();
+            work.Parent?.CompleteChild();
             return ValueTask.CompletedTask;
         });
         using var cancelOnConsumerFailure = consumer.ContinueWith(static (task, state) =>
@@ -142,18 +147,24 @@ internal static class WindowsAclBatchPlanner
 
     private static async Task ProduceTargetsAsync(IAsyncEnumerable<IndexedDirectory> directories, bool isRefs,
         FileIdentity? knownRootFileId, Task<IDirectoryIndex>? indexCompletion, HashSet<FileIdentity> seen,
-        ChannelWriter<IReadOnlyList<AclTarget>> writer, CancellationToken cancellationToken)
+        Dictionary<string, DirectoryNode> nodes, ChannelWriter<AclWork> writer, CompletionGate<AclWork> completion,
+        CancellationToken cancellationToken)
     {
         try
         {
-            if (knownRootFileId is { } root)
-            {
-                seen.Add(root);
-                await writer.WriteAsync([new AclTarget(root, true, ".")], cancellationToken).ConfigureAwait(false);
-            }
+            var rootTarget = knownRootFileId is { } root ? new AclTarget(root, true, ".") : (AclTarget?)null;
+            var rootNode = new DirectoryNode(writer, completion, parent: null, rootTarget);
+            nodes.Add(".", rootNode);
+            if (knownRootFileId is { } knownRoot)
+                seen.Add(knownRoot);
             await foreach (var directory in directories.WithCancellation(cancellationToken).ConfigureAwait(false))
             {
-                List<AclTarget>? batch = null;
+                if (!nodes.TryGetValue(directory.RelativePath, out var node))
+                {
+                    // Reparse directories are not granted themselves, but the index may still publish their children.
+                    node = new DirectoryNode(writer, completion, parent: null, target: null);
+                    nodes.Add(directory.RelativePath, node);
+                }
                 foreach (var entry in directory.Entries)
                 {
                     if (entry.FileId.IsEmpty || (entry.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0)
@@ -162,19 +173,29 @@ internal static class WindowsAclBatchPlanner
                         continue;
                     var path = directory.RelativePath == "." ? entry.Name
                         : directory.RelativePath + "\\" + entry.Name;
-                    (batch ??= []).Add(new AclTarget(entry.FileId, entry.IsDirectory, path));
+                    var target = new AclTarget(entry.FileId, entry.IsDirectory, path);
+                    node.AddChild();
+                    if (entry.IsDirectory)
+                    {
+                        if (nodes.TryGetValue(path, out var childNode))
+                            childNode.Attach(node, target);
+                        else
+                            nodes.Add(path, new DirectoryNode(writer, completion, node, target));
+                        continue;
+                    }
+                    completion.AddTarget();
+                    writer.TryWrite(new AclWork(target, node));
                 }
-                if (batch is not null)
-                    await writer.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
+                node.MarkProducerDone();
             }
             if (isRefs)
             {
                 var index = await indexCompletion!.ConfigureAwait(false);
                 var refsRoot = FileIdentity.FromRefs(checked((ulong)((RefsDirectoryIndex)index).RootOid));
-                if (seen.Add(refsRoot))
-                    await writer.WriteAsync([new AclTarget(refsRoot, true, ".")], cancellationToken).ConfigureAwait(false);
+                seen.Add(refsRoot);
+                rootNode.SetTarget(new AclTarget(refsRoot, true, "."));
             }
-            writer.TryComplete();
+            completion.MarkProducerDone();
         }
         catch (Exception error)
         {
@@ -182,6 +203,150 @@ internal static class WindowsAclBatchPlanner
             throw;
         }
     }
+
+    /// <summary>Schedules one directory target after all direct child targets are applied, preserving legacy ACL capture order without global phases.</summary>
+    private sealed class DirectoryNode
+    {
+        private readonly Lock _gate = new();
+        private readonly ChannelWriter<AclWork> _writer;
+        private readonly CompletionGate<AclWork> _completion;
+        private AclTarget? _target;
+        private bool _producerDone;
+        private bool _scheduled;
+        private int _pendingChildren;
+
+        public DirectoryNode(ChannelWriter<AclWork> writer, CompletionGate<AclWork> completion,
+            DirectoryNode? parent, AclTarget? target)
+        {
+            _writer = writer;
+            _completion = completion;
+            Parent = parent;
+            if (target is { } value)
+            {
+                _target = value;
+                _completion.AddTarget();
+            }
+        }
+
+        public DirectoryNode? Parent { get; private set; }
+
+        public void AddChild()
+        {
+            lock (_gate)
+                _pendingChildren++;
+        }
+
+        public void Attach(DirectoryNode parent, AclTarget target)
+        {
+            AclTarget? ready = null;
+            lock (_gate)
+            {
+                if (_target is not null)
+                    return;
+                Parent = parent;
+                _target = target;
+                _completion.AddTarget();
+                ready = TryTakeReadyLocked();
+            }
+            if (ready is { } value)
+                _writer.TryWrite(new AclWork(value, Parent));
+        }
+
+        public void SetTarget(AclTarget target)
+        {
+            AclTarget? ready = null;
+            lock (_gate)
+            {
+                if (_target is not null)
+                    return;
+                _target = target;
+                _completion.AddTarget();
+                ready = TryTakeReadyLocked();
+            }
+            if (ready is { } value)
+                _writer.TryWrite(new AclWork(value, Parent));
+        }
+
+        public void MarkProducerDone()
+        {
+            AclTarget? ready = null;
+            lock (_gate)
+            {
+                _producerDone = true;
+                ready = TryTakeReadyLocked();
+            }
+            if (ready is { } value)
+                _writer.TryWrite(new AclWork(value, Parent));
+        }
+
+        public void CompleteChild()
+        {
+            AclTarget? ready = null;
+            lock (_gate)
+            {
+                _pendingChildren--;
+                ready = TryTakeReadyLocked();
+            }
+            if (ready is { } value)
+                _writer.TryWrite(new AclWork(value, Parent));
+        }
+
+        private AclTarget? TryTakeReadyLocked()
+        {
+            if (!_producerDone || _scheduled || _pendingChildren != 0 || _target is not { } target)
+                return null;
+            _scheduled = true;
+            return target;
+        }
+    }
+
+    private sealed class CompletionGate<T>(ChannelWriter<T> writer)
+    {
+        private readonly Lock _gate = new();
+        private int _active;
+        private bool _producerDone;
+        private bool _completed;
+
+        public void AddTarget()
+        {
+            lock (_gate)
+                _active++;
+        }
+
+        public void CompleteTarget()
+        {
+            var complete = false;
+            lock (_gate)
+            {
+                _active--;
+                complete = TryCompleteLocked();
+            }
+            if (complete)
+                writer.TryComplete();
+        }
+
+        public void MarkProducerDone()
+        {
+            var complete = false;
+            lock (_gate)
+            {
+                _producerDone = true;
+                complete = TryCompleteLocked();
+            }
+            if (complete)
+                writer.TryComplete();
+        }
+
+        private bool TryCompleteLocked()
+        {
+            if (!_producerDone || _active != 0 || _completed)
+                return false;
+            _completed = true;
+            return true;
+        }
+    }
+
+    private readonly record struct AclWork(AclTarget Target, DirectoryNode? Parent);
 
     private static async Task RunReFsCacheCheckpointAsync(string rootPath, Task indexCompletion,
         CancellationToken cancellationToken)
@@ -353,38 +518,71 @@ internal static class WindowsAclBatchPlanner
         if (!Directory.Exists(rootPath) && !File.Exists(rootPath))
             return;
         using var hint = OpenVolumeHint(rootPath);
-        var byDirectory = new Dictionary<string, List<WindowsAclBatchChange>>(StringComparer.OrdinalIgnoreCase);
+        void RestoreOne(WindowsAclBatchChange change)
+        {
+            try
+            {
+                using var handle = OpenById(hint, change.FileId, change.IsDirectory, isRefs);
+                RestoreToHandle(handle, change.OldDacl, change.OldControlFlags);
+            }
+            catch (IOException)
+            {
+                // objects deleted during the sandbox lifetime no longer need restoration
+            }
+            catch (Win32Exception)
+            {
+                // objects deleted during the sandbox lifetime no longer need restoration
+            }
+        }
+        // Restoring a parent before its direct children keeps ancestor propagation from mutating descendants after their original DACLs are written.
+        var directoryPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var change in changes)
+            if (change.IsDirectory)
+                directoryPaths.Add(change.RelativePath);
+        var children = new Dictionary<string, List<WindowsAclBatchChange>>(StringComparer.OrdinalIgnoreCase);
+        var roots = new List<WindowsAclBatchChange>();
         foreach (var change in changes)
         {
-            var parent = ParentRelative(change.RelativePath);
-            if (!byDirectory.TryGetValue(parent, out var batch))
-                byDirectory[parent] = batch = [];
-            batch.Add(change);
+            if (change.RelativePath != ".")
+            {
+                var parent = ParentRelative(change.RelativePath);
+                if (directoryPaths.Contains(parent))
+                {
+                    if (!children.TryGetValue(parent, out var list))
+                        children[parent] = list = [];
+                    list.Add(change);
+                    continue;
+                }
+            }
+            roots.Add(change);
         }
-        await Parallel.ForEachAsync(byDirectory.Values, new ParallelOptions
+        var channel = Channel.CreateUnbounded<WindowsAclBatchChange>(new UnboundedChannelOptions
+        {
+            SingleReader = false,
+            SingleWriter = false,
+        });
+        var completion = new CompletionGate<WindowsAclBatchChange>(channel.Writer);
+        foreach (var root in roots)
+        {
+            completion.AddTarget();
+            channel.Writer.TryWrite(root);
+        }
+        completion.MarkProducerDone();
+        await Parallel.ForEachAsync(channel.Reader.ReadAllAsync(cancellationToken), new ParallelOptions
         {
             CancellationToken = cancellationToken,
             MaxDegreeOfParallelism = maxDegree,
-        }, (batch, token) =>
+        }, (change, token) =>
         {
             token.ThrowIfCancellationRequested();
-            foreach (var change in batch)
-            {
-                token.ThrowIfCancellationRequested();
-                try
+            RestoreOne(change);
+            if (change.IsDirectory && children.TryGetValue(change.RelativePath, out var nested))
+                foreach (var child in nested)
                 {
-                    using var handle = OpenById(hint, change.FileId, change.IsDirectory, isRefs);
-                    RestoreToHandle(handle, change.OldDacl, change.OldControlFlags);
+                    completion.AddTarget();
+                    channel.Writer.TryWrite(child);
                 }
-                catch (IOException)
-                {
-                    // objects deleted during the sandbox lifetime no longer need restoration
-                }
-                catch (Win32Exception)
-                {
-                    // objects deleted during the sandbox lifetime no longer need restoration
-                }
-            }
+            completion.CompleteTarget();
             return ValueTask.CompletedTask;
         }).ConfigureAwait(false);
     }
@@ -403,7 +601,9 @@ internal static class WindowsAclBatchPlanner
         WindowsAclUsnCursor cursor, CancellationToken cancellationToken)
     {
         rootPath = Path.GetFullPath(rootPath);
-        var changes = WindowsAclUsnJournal.Read(rootPath, cursor);
+        var changes = WindowsAclUsnJournal.TryRead(rootPath, cursor);
+        if (changes is null)
+            return 0;
         var repaired = 0;
         using var hint = OpenVolumeHint(rootPath);
         await Parallel.ForEachAsync(changes, new ParallelOptions

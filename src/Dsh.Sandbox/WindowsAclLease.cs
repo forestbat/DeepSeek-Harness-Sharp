@@ -141,7 +141,7 @@ internal sealed class WindowsAclLease : IDisposable
                 WindowsAclUsnCursor? cursor = string.Equals(
                     new DriveInfo(Path.GetPathRoot(Path.GetFullPath(entry.Path))!).DriveFormat,
                     "NTFS", StringComparison.OrdinalIgnoreCase)
-                    ? WindowsAclUsnJournal.Query(entry.Path)
+                    ? WindowsAclUsnJournal.TryQuery(entry.Path)
                     : null;
                 var record = new BatchPersistentEntry(key, result, cursor);
                 PersistentBatchGrants.Add(key, record);

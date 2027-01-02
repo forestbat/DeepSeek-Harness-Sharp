@@ -2,8 +2,6 @@ using System.Buffers.Binary;
 
 namespace Dsh.NtfsOffline;
 
-internal readonly record struct NtfsRecordPatch(long Record, uint? SecurityId, byte[]? InlineSecurityDescriptor, long? LastUsn = null);
-
 /// <summary>Reads and rewrites records of the $MFT stream through the volume boot sector and runlist.</summary>
 internal sealed class NtfsMft
 {
@@ -83,10 +81,7 @@ internal sealed class NtfsMft
         WriteStream(index * _boot.RecordSize, physicalRecord);
     }
 
-    public void PatchRecords(IEnumerable<(long Record, uint SecurityId)> updates, long? changeTime = null)
-        => PatchRecords(updates.Select(static update => new NtfsRecordPatch(update.Record, update.SecurityId, null)).ToList(), changeTime);
-
-    public void PatchRecords(IReadOnlyList<NtfsRecordPatch> updates, long? changeTime = null)
+    public void PatchRecords(IReadOnlyList<INtfsRecordWrite> updates)
     {
         var ordered = updates.OrderBy(static update => update.Record).ToList();
         var groupStart = 0;
@@ -102,16 +97,11 @@ internal sealed class NtfsMft
             ReadStream(streamOffset, bytes);
             for (var index = 0; index < count; index++)
             {
-                var patch = ordered[groupStart + index];
+                var update = ordered[groupStart + index];
                 var physicalRecord = bytes.AsSpan(index * _boot.RecordSize, _boot.RecordSize);
-                if (patch.InlineSecurityDescriptor is not null)
-                    NtfsRecord.PatchInlineSecurityDescriptor(physicalRecord, _boot.BytesPerSector,
-                        patch.InlineSecurityDescriptor, changeTime, patch.LastUsn);
-                else if (patch.SecurityId is { } securityId)
-                    NtfsRecord.PatchSecurityId(physicalRecord, _boot.BytesPerSector,
-                        securityId, changeTime, patch.LastUsn);
-                else
-                    throw new ArgumentException($"record {patch.Record} has no security patch.");
+                NtfsFixup.Remove(physicalRecord, _boot.BytesPerSector);
+                update.Apply(physicalRecord, _boot.BytesPerSector);
+                NtfsFixup.Apply(physicalRecord, _boot.BytesPerSector);
             }
             WriteStream(streamOffset, bytes);
             groupStart += count;

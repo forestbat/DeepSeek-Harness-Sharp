@@ -10,6 +10,7 @@ public sealed class HybridPqCryptoTests
     [Fact]
     public void HybridEncryption_RoundTripsAndRejectsTampering()
     {
+        RequirePlatformSupport();
         var keyPair = HybridPqCrypto.GenerateEncryptionKeyPair();
         var plaintext = Encoding.UTF8.GetBytes("pqc-transport-confidential-payload");
         var aad = Encoding.UTF8.GetBytes("transport-handshake-v1");
@@ -45,6 +46,7 @@ public sealed class HybridPqCryptoTests
     [Fact]
     public void HybridSignatures_VerifyAndRejectTampering()
     {
+        RequirePlatformSupport();
         var keyPair = HybridPqCrypto.GenerateSigningKeyPair();
         var payload = Encoding.UTF8.GetBytes("transport-channel-attestation-v1");
 
@@ -77,6 +79,7 @@ public sealed class HybridPqCryptoTests
     [Fact]
     public void HybridEncryption_BindsEnvelopeMetadataIntoAadAndRejectsLowOrderX25519Keys()
     {
+        RequirePlatformSupport();
         var keyPair = HybridPqCrypto.GenerateEncryptionKeyPair();
         var plaintext = Encoding.UTF8.GetBytes("bound-envelope-payload");
         var aad = Encoding.UTF8.GetBytes("context-1");
@@ -106,6 +109,7 @@ public sealed class HybridPqCryptoTests
     [Fact]
     public void HybridCrypto_AcceptsSeedAndExpandedPrivateKeyEncodings()
     {
+        RequirePlatformSupport();
         var plaintext = Encoding.UTF8.GetBytes("private-key-encoding-variants");
         var aad = Encoding.UTF8.GetBytes("encoding-aad");
 
@@ -152,6 +156,7 @@ public sealed class HybridPqCryptoTests
     [Fact]
     public void HybridEncryption_CompactJsonAndUtf8RoundTripAndRejectMalformedPayloads()
     {
+        RequirePlatformSupport();
         var keyPair = HybridPqCrypto.GenerateEncryptionKeyPair();
         var plaintext = Encoding.UTF8.GetBytes("compact-json-payload");
         var aad = Encoding.UTF8.GetBytes("compact-aad-v1");
@@ -194,6 +199,7 @@ public sealed class HybridPqCryptoTests
     [Fact]
     public void HybridBinaryWire_RoundTripsAndRejectsMalformedOrTamperedPayloads()
     {
+        RequirePlatformSupport();
         var encKeyPair = HybridPqCrypto.GenerateEncryptionKeyPair();
         var plaintext = Encoding.UTF8.GetBytes("binary-wire-payload");
         var aad = Encoding.UTF8.GetBytes("binary-wire-aad");
@@ -275,6 +281,7 @@ public sealed class HybridPqCryptoTests
     [Fact]
     public void HybridKeyPairs_CachePublicKeyAndPreserveValueEqualityAcrossWithMutations()
     {
+        RequirePlatformSupport();
         var enc = HybridPqCrypto.GenerateEncryptionKeyPair();
         var encUncachedClone = enc with { };
         var encPub1 = enc.PublicKey;
@@ -333,6 +340,7 @@ public sealed class HybridPqCryptoTests
     [Fact]
     public void HybridDtoHelpers_RoundTripWireRepresentations()
     {
+        RequirePlatformSupport();
         var encKeyPair = HybridPqCrypto.GenerateEncryptionKeyPair();
         var signKeyPair = HybridPqCrypto.GenerateSigningKeyPair();
         var payload = Encoding.UTF8.GetBytes("dto-wire-roundtrip");
@@ -354,5 +362,11 @@ public sealed class HybridPqCryptoTests
         var signature = HybridPqCrypto.Sign(signKeyPair, payload);
         var restoredSignature = HybridSignatureDto.FromSignature(signature).ToSignature();
         Assert.True(HybridPqCrypto.Verify(restoredSignPub, payload, restoredSignature));
+    }
+
+    private static void RequirePlatformSupport()
+    {
+        if (!MLKem.IsSupported || !MLDsa.IsSupported)
+            Assert.Skip("System.Security.Cryptography ML-KEM and ML-DSA are not supported on this platform.");
     }
 }

@@ -24,6 +24,7 @@ public static class SandboxRuntimePaths
             toolPaths.Add(resolved);
             AddDirectory(toolPaths, storeDirectory);
             AddDotnet(toolPaths, DotnetRootForTool(storeDirectory, toolName), includeSdk: true);
+            AddSystemPaths(toolPaths);
             return toolPaths.ToArray();
         }
         var paths = NewSet();
@@ -141,21 +142,25 @@ public static class SandboxRuntimePaths
         if (string.Equals(dotnetRoot, DotnetRoot(), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
             AddDirectory(paths, RuntimeEnvironment.GetRuntimeDirectory());
         AddDotnet(paths, dotnetRoot, includeSdk: false);
-        if (!OperatingSystem.IsWindows())
-        {
-            foreach (var path in new[] { "/bin", "/usr/bin", "/sbin", "/usr/sbin", "/lib", "/lib64", "/usr/lib", "/usr/lib64" })
-                AddDirectory(paths, path);
-            if (OperatingSystem.IsMacOS())
-            {
-                AddDirectory(paths, "/System/Library/Frameworks");
-                AddDirectory(paths, "/System/Library/PrivateFrameworks");
-                if (File.Exists("/usr/lib/dyld"))
-                    paths.Add("/usr/lib/dyld");
-            }
-        }
+        AddSystemPaths(paths);
         if (SandboxedProcess.BackendExecutablePath is { } backend)
             paths.Add(backend);
         return paths.ToArray();
+    }
+
+    private static void AddSystemPaths(HashSet<string> paths)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        foreach (var path in new[] { "/bin", "/usr/bin", "/sbin", "/usr/sbin", "/lib", "/lib64", "/usr/lib", "/usr/lib64" })
+            AddDirectory(paths, path);
+        if (OperatingSystem.IsMacOS())
+        {
+            AddDirectory(paths, "/System/Library/Frameworks");
+            AddDirectory(paths, "/System/Library/PrivateFrameworks");
+            if (File.Exists("/usr/lib/dyld"))
+                paths.Add("/usr/lib/dyld");
+        }
     }
 
     private static void AddDotnet(HashSet<string> paths, string? root, bool includeSdk)

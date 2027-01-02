@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Diagnostics;
 using System.Text;
 
 namespace Dsh.NtfsOffline;
@@ -74,12 +73,35 @@ internal sealed class RefsOfflineImage
             throw new InvalidDataException("The template directory has security_id 0.");
     }
 
+    public void ResolveTarget(string mountPoint, string rootPath)
+    {
+        TargetOid = _reader.ResolveDirectory(mountPoint, rootPath);
+    }
+
     public void PatchTarget(string mountPoint, string rootPath, bool write)
     {
         var changedTrees = PatchDirectoryTree(TargetOid);
         if (!write)
             return;
         PrepareCoW(changedTrees);
+    }
+
+    public int PatchTargetMetadata(RefsMetadataMutator mutator, bool write)
+    {
+        var mutated = 0;
+        var changedTrees = WalkDirectoryTrees(TargetOid, (directoryOid, page, row) =>
+        {
+            if (row.Key.Length < 2)
+                return;
+            if (mutator(directoryOid, row.Key, page.Data.AsSpan(row.ValueOffset, row.ValueLength)))
+            {
+                page.Dirty = true;
+                mutated++;
+            }
+        });
+        if (write)
+            PrepareCoW(changedTrees);
+        return mutated;
     }
 
     public int Restore(IReadOnlyList<(long DirectoryOid, byte[] Key, long OldSecurityId)> entries)
@@ -306,6 +328,41 @@ internal sealed class RefsOfflineImage
     }
 
     private Dictionary<long, RefsTree> PatchDirectoryTree(long rootOid)
+        => WalkDirectoryTrees(rootOid, (directoryOid, page, row) =>
+        {
+            if (row.Key.Length < 2)
+                return;
+            var attributeType = BinaryPrimitives.ReadUInt16LittleEndian(row.Key);
+            if (attributeType == 0x10)
+            {
+                if (row.ValueLength >= 0x58)
+                {
+                    RecordOldSecurityId(directoryOid, page, row);
+                    WriteSecurityId(page, row, TemplateSecurityId);
+                    PatchedRecords++;
+                }
+            }
+            else if (attributeType == 0x30 && row.Key.Length >= 4)
+            {
+                var keyFlags = BinaryPrimitives.ReadUInt16LittleEndian(row.Key.AsSpan(2));
+                if (keyFlags == 0x01 && row.ValueLength >= 0x58)
+                {
+                    RecordOldSecurityId(directoryOid, page, row);
+                    WriteSecurityId(page, row, TemplateSecurityId);
+                    PatchedEmbeddedFiles++;
+                    PatchedRecords++;
+                }
+            }
+            else if (attributeType == 0x40 && row.ValueLength >= 0x58)
+            {
+                RecordOldSecurityId(directoryOid, page, row);
+                WriteSecurityId(page, row, TemplateSecurityId);
+                PatchedBackingFiles++;
+                PatchedRecords++;
+            }
+        });
+
+    private Dictionary<long, RefsTree> WalkDirectoryTrees(long rootOid, Action<long, RefsPage, RefsRow> onRow)
     {
         var visited = new HashSet<long>();
         var modifiedTrees = new Dictionary<long, RefsTree>();
@@ -333,47 +390,25 @@ internal sealed class RefsOfflineImage
                     {
                         if (row.Key.Length < 2)
                             continue;
-                        var attributeType = BinaryPrimitives.ReadUInt16LittleEndian(row.Key);
-                        if (attributeType == 0x10)
+                        if (row.Key.Length >= 4)
                         {
-                            if (row.ValueLength >= 0x58)
+                            var attributeType = BinaryPrimitives.ReadUInt16LittleEndian(row.Key);
+                            if (attributeType == 0x30)
                             {
-                                RecordOldSecurityId(oid, page, row);
-                                WriteSecurityId(page, row, TemplateSecurityId);
-                                PatchedRecords++;
-                            }
-                        }
-                        else if (attributeType == 0x30 && row.Key.Length >= 4)
-                        {
-                            var keyFlags = BinaryPrimitives.ReadUInt16LittleEndian(row.Key.AsSpan(2));
-                            if (keyFlags == 0x01)
-                            {
-                                if (row.ValueLength >= 0x58)
+                                var keyFlags = BinaryPrimitives.ReadUInt16LittleEndian(row.Key.AsSpan(2));
+                                if (keyFlags == 0x02 && row.ValueLength >= 0x44)
                                 {
-                                    RecordOldSecurityId(oid, page, row);
-                                    WriteSecurityId(page, row, TemplateSecurityId);
-                                    PatchedEmbeddedFiles++;
-                                    PatchedRecords++;
-                                }
-                            }
-                            else if (keyFlags == 0x02 && row.ValueLength >= 0x44)
-                            {
-                                var value = page.Data.AsSpan(row.ValueOffset, row.ValueLength);
-                                if ((BinaryPrimitives.ReadUInt32LittleEndian(value[0x40..]) & 0x10000000) != 0)
-                                {
-                                    var childOid = BinaryPrimitives.ReadInt64LittleEndian(value[0x08..]);
-                                    if (childOid != 0)
-                                        pending.Enqueue(childOid);
+                                    var value = page.Data.AsSpan(row.ValueOffset, row.ValueLength);
+                                    if ((BinaryPrimitives.ReadUInt32LittleEndian(value[0x40..]) & 0x10000000) != 0)
+                                    {
+                                        var childOid = BinaryPrimitives.ReadInt64LittleEndian(value[0x08..]);
+                                        if (childOid != 0)
+                                            pending.Enqueue(childOid);
+                                    }
                                 }
                             }
                         }
-                        else if (attributeType == 0x40 && row.ValueLength >= 0x58)
-                        {
-                            RecordOldSecurityId(oid, page, row);
-                            WriteSecurityId(page, row, TemplateSecurityId);
-                            PatchedBackingFiles++;
-                            PatchedRecords++;
-                        }
+                        onRow(oid, page, row);
                     }
                 }
                 modifiedTrees[oid] = tree;
@@ -861,72 +896,6 @@ internal sealed class RefsOfflineImage
         digest.CopyTo(raw, digestOffset);
     }
 
-    public static async Task<int> RunAsync(string rootPath, string templatePath, bool dryRun, string? mapPath = null,
-        bool inPlace = false)
-    {
-        var totalWatch = Stopwatch.StartNew();
-        var root = Path.GetFullPath(rootPath);
-        var template = Path.GetFullPath(templatePath);
-        if (!Directory.Exists(root))
-            throw new ArgumentException($"root directory does not exist: {root}");
-        if (!Directory.Exists(template))
-            throw new ArgumentException($"template directory does not exist: {template}");
-        var mountPoint = Path.GetPathRoot(root)
-            ?? throw new ArgumentException($"cannot determine the volume of {root}");
-        if (!string.Equals(mountPoint, Path.GetPathRoot(template), StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("root and template must be on the same volume.");
-        var relativeRoot = Path.GetRelativePath(mountPoint, root);
-        var relativeTemplate = Path.GetRelativePath(mountPoint, template);
-        if (string.Equals(relativeRoot, ".", StringComparison.Ordinal)
-            || relativeTemplate.StartsWith(relativeRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(relativeTemplate, relativeRoot, StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("template must be outside the target subtree.");
-        var fileSystem = new DriveInfo(mountPoint).DriveFormat;
-        if (!string.Equals(fileSystem, "ReFS", StringComparison.OrdinalIgnoreCase))
-            throw new NotSupportedException($"volume {mountPoint} uses {fileSystem}; refs-apply requires ReFS.");
-        var loadWatch = Stopwatch.StartNew();
-        using var volume = RawVolume.LockAndDismount(mountPoint);
-        var image = Open(volume);
-        image.Load();
-        image.InPlaceMode = inPlace;
-        image.CollectChanges = mapPath is not null;
-        image.ResolveTemplateAndRoot(mountPoint, root, template);
-        loadWatch.Stop();
-        var patchWatch = Stopwatch.StartNew();
-        image.PatchTarget(mountPoint, root, write: !dryRun);
-        if (!dryRun && mapPath is not null)
-            await WriteMapAsync(Path.GetFullPath(mapPath), mountPoint, image.Changes).ConfigureAwait(false);
-        if (!dryRun)
-            image.WriteBack();
-        patchWatch.Stop();
-        totalWatch.Stop();
-        await Console.Out.WriteLineAsync(
-            $"refs {(dryRun ? "dry-run " : string.Empty)}patched directories={image.PatchedDirectories} files_embedded={image.PatchedEmbeddedFiles} files_backing={image.PatchedBackingFiles} "
-            + $"records={image.PatchedRecords} (root_oid=0x{image.TargetOid:x}, template_oid=0x{image.TemplateOid:x}, security_id=0x{image.TemplateSecurityId:x}, volume={mountPoint}); "
-            + $"dirty_pages={image.DirtyPageCount}, dirty_checkpoints={image.DirtyCheckpointCount}, "
-            + $"in_place={inPlace}, load_ms={loadWatch.ElapsedMilliseconds}, patch_ms={patchWatch.ElapsedMilliseconds}, total_ms={totalWatch.ElapsedMilliseconds}")
-            .ConfigureAwait(false);
-        return 0;
-    }
-
-    public static async Task<int> RestoreAsync(string mapPath, bool inPlace = false)
-    {
-        var (mountPoint, entries) = await ReadMapAsync(Path.GetFullPath(mapPath)).ConfigureAwait(false);
-        var totalWatch = Stopwatch.StartNew();
-        using var volume = RawVolume.LockAndDismount(mountPoint);
-        var image = Open(volume);
-        image.Load();
-        image.InPlaceMode = inPlace;
-        var restored = image.Restore(entries);
-        image.WriteBack();
-        totalWatch.Stop();
-        await Console.Out.WriteLineAsync(
-            $"refs restored {restored} records on {mountPoint}; dirty_pages={image.DirtyPageCount}, "
-            + $"dirty_checkpoints={image.DirtyCheckpointCount}, in_place={inPlace}, total_ms={totalWatch.ElapsedMilliseconds}")
-            .ConfigureAwait(false);
-        return 0;
-    }
-
     public static async Task<int> LayoutAsync(string mountPoint)
     {
         if (!mountPoint.EndsWith('\\'))
@@ -967,8 +936,9 @@ internal sealed class RefsOfflineImage
         return row.Length - allocated;
     }
 
-    private static async Task WriteMapAsync(string path, string mountPoint,
-        IReadOnlyList<(long DirectoryOid, byte[] Key, long OldSecurityId)> changes)
+    internal static async Task WriteMapAsync(string path, string mountPoint,
+        IReadOnlyList<(long DirectoryOid, byte[] Key, long OldSecurityId)> changes,
+        CancellationToken cancellationToken = default)
     {
         if (Path.GetDirectoryName(path) is { Length: > 0 } directory)
             Directory.CreateDirectory(directory);
@@ -979,12 +949,13 @@ internal sealed class RefsOfflineImage
         };
         lines.AddRange(changes.Select(entry =>
             $"{entry.DirectoryOid:x},{Convert.ToHexString(entry.Key)},{entry.OldSecurityId:x}"));
-        await File.WriteAllLinesAsync(path, lines, new UTF8Encoding(false)).ConfigureAwait(false);
+        await File.WriteAllLinesAsync(path, lines, new UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task<(string MountPoint, List<(long DirectoryOid, byte[] Key, long OldSecurityId)> Entries)> ReadMapAsync(string path)
+    internal static async Task<(string MountPoint, List<(long DirectoryOid, byte[] Key, long OldSecurityId)> Entries)> ReadMapAsync(string path,
+        CancellationToken cancellationToken = default)
     {
-        var lines = await File.ReadAllLinesAsync(path).ConfigureAwait(false);
+        var lines = await File.ReadAllLinesAsync(path, cancellationToken).ConfigureAwait(false);
         if (lines.Length < 2 || lines[0] != "# dsh-refs-offline security-id map"
             || !lines[1].StartsWith("# volume: ", StringComparison.Ordinal))
             throw new InvalidDataException("invalid ReFS security-id map header");

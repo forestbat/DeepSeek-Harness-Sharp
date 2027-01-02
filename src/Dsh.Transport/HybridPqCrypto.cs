@@ -640,7 +640,15 @@ public static class HybridPqCrypto
 
         using var privateKey = X25519DiffieHellman.ImportPrivateKey(privateKeyBytes);
         using var peerPublicKey = X25519DiffieHellman.ImportPublicKey(peerPublicKeyBytes);
-        privateKey.DeriveRawSecretAgreement(peerPublicKey, secretOut);
+        try
+        {
+            privateKey.DeriveRawSecretAgreement(peerPublicKey, secretOut);
+        }
+        catch (CryptographicException error)
+        {
+            CryptographicOperations.ZeroMemory(secretOut);
+            throw new CryptographicException("X25519 agreement failed.", error);
+        }
         Span<byte> zero = stackalloc byte[X25519KeyBytes];
         if (CryptographicOperations.FixedTimeEquals(secretOut, zero))
         {

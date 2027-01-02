@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
+using System.Security.Principal;
+using Dsh.Runtime;
 using Dsh.Sandbox;
 
 namespace Dsh.Tests;
@@ -20,7 +22,7 @@ public sealed class WindowsAclBatchPlannerTests
         var sid = WindowsSandboxIdentity.Shared().Sid;
         var originalRoot = ReadDacl(root);
         var originalSample = ReadDacl(sample);
-        var cursor = WindowsAclUsnJournal.Query(root);
+        var journal = WindowsAclUsnJournal.TryQuery(root);
         var watch = Stopwatch.StartNew();
         var result = WindowsAclBatchPlanner.ApplyDirectory(root, sid, WindowsAclPlan.Modify,
             lowIntegrityLabel: false, TestContext.Current.CancellationToken);
@@ -29,14 +31,24 @@ public sealed class WindowsAclBatchPlannerTests
         {
             Assert.Contains(sid.Value, ReadDacl(root), StringComparison.OrdinalIgnoreCase);
             Assert.Contains(sid.Value, ReadDacl(sample), StringComparison.OrdinalIgnoreCase);
-            var changes = WindowsAclUsnJournal.Read(root, cursor);
-            Assert.NotEmpty(changes);
-            var after = WindowsAclUsnJournal.Query(root);
-            var repaired = WindowsAclBatchPlanner.RepairFromUsn(root, sid, WindowsAclPlan.Modify, after,
-                TestContext.Current.CancellationToken);
-            Assert.Equal(0, repaired);
-            await Console.Out.WriteLineAsync(
-                $"batch root={root} entries={result.Changes.Count} ms={watch.ElapsedMilliseconds} usn={changes.Count}");
+            if (journal is not null)
+            {
+                var changes = WindowsAclUsnJournal.TryRead(root, journal);
+                Assert.NotNull(changes);
+                Assert.NotEmpty(changes);
+                var after = WindowsAclUsnJournal.TryQuery(root);
+                Assert.NotNull(after);
+                var repaired = WindowsAclBatchPlanner.RepairFromUsn(root, sid, WindowsAclPlan.Modify, after,
+                    TestContext.Current.CancellationToken);
+                Assert.Equal(0, repaired);
+                await Console.Out.WriteLineAsync(
+                    $"batch root={root} entries={result.Changes.Count} ms={watch.ElapsedMilliseconds} usn={changes.Count}");
+            }
+            else
+            {
+                await Console.Out.WriteLineAsync(
+                    $"batch root={root} entries={result.Changes.Count} ms={watch.ElapsedMilliseconds} usn=unavailable");
+            }
             Assert.True(result.Changes.Count > 2);
         }
         finally
@@ -73,6 +85,55 @@ public sealed class WindowsAclBatchPlannerTests
         Assert.Equal(2, directories);
         await Console.Out.WriteLineAsync($"projfs_lazy_create_ms={watch.ElapsedMilliseconds} root_dirs={directories}");
         Assert.True(watch.ElapsedMilliseconds < 5000);
+    }
+
+    [Fact(Timeout = 60000)]
+    [Trait("Category", "SandboxNative")]
+    public void OnlineBatchPlan_RestoresLegacyChildAclControlFlags()
+    {
+        if (!OperatingSystem.IsWindows())
+            Assert.Skip("This consumer requires Windows NTFS file IDs and ACLs.");
+        var root = TempTree.CreateDirectory("windows-acl-legacy");
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var rawAcl = new RawAcl(GenericAcl.AclRevision, 4);
+            rawAcl.InsertAce(rawAcl.Count, new CommonAce(AceFlags.ContainerInherit | AceFlags.ObjectInherit,
+                AceQualifier.AccessAllowed, (int)FileSystemRights.FullControl, new SecurityIdentifier("S-1-5-18"), false, null));
+            rawAcl.InsertAce(rawAcl.Count, new CommonAce(AceFlags.ContainerInherit | AceFlags.ObjectInherit,
+                AceQualifier.AccessAllowed, (int)FileSystemRights.FullControl, new SecurityIdentifier("S-1-5-32-544"), false, null));
+            rawAcl.InsertAce(rawAcl.Count, new CommonAce(AceFlags.ContainerInherit | AceFlags.ObjectInherit,
+                AceQualifier.AccessAllowed, (int)FileSystemRights.FullControl, identity.User!, false, null));
+            var descriptor = new RawSecurityDescriptor(ControlFlags.DiscretionaryAclPresent, null, null, null, rawAcl);
+            var bytes = new byte[descriptor.BinaryLength];
+            descriptor.GetBinaryForm(bytes, 0);
+            WindowsAclNative.WriteFileSecurityDescriptor(root, WindowsAclNative.DaclSecurityInformation, bytes);
+            var nested = Directory.CreateDirectory(Path.Combine(root, "nested")).FullName;
+            var file = Path.Combine(nested, "file.txt");
+            File.WriteAllText(file, "legacy");
+            var originalRoot = ReadDacl(root);
+            var originalNested = ReadDacl(nested);
+            var originalFile = ReadDacl(file);
+            var sid = WindowsSandboxIdentity.Shared().Sid;
+            var result = WindowsAclBatchPlanner.ApplyDirectory(root, sid, WindowsAclPlan.Modify,
+                lowIntegrityLabel: false, TestContext.Current.CancellationToken);
+            try
+            {
+                Assert.Contains(sid.Value, ReadDacl(nested), StringComparison.OrdinalIgnoreCase);
+                Assert.Contains(sid.Value, ReadDacl(file), StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                WindowsAclBatchPlanner.Restore(result);
+            }
+            Assert.Equal(originalRoot, ReadDacl(root));
+            Assert.Equal(originalNested, ReadDacl(nested));
+            Assert.Equal(originalFile, ReadDacl(file));
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
     }
 
     [Fact(Timeout = 300000)]

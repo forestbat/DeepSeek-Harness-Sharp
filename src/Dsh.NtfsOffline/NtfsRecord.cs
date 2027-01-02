@@ -94,6 +94,7 @@ internal sealed class NtfsRecord
     public long FileSize { get; private set; }
     public bool HasStandardInformation { get; private set; }
     public uint SecurityId { get; private set; }
+    public int StandardInformationOffset { get; private set; }
     public int SecurityIdOffset { get; private set; }
     public int ChangeTimeOffset { get; private set; }
     public int LastUsnOffset { get; private set; }
@@ -109,6 +110,11 @@ internal sealed class NtfsRecord
     public static NtfsRecord Parse(byte[] record, int bytesPerSector, int recordIndex)
     {
         NtfsFixup.Remove(record, bytesPerSector);
+        return ParseLogical(record, recordIndex);
+    }
+
+    internal static NtfsRecord ParseLogical(ReadOnlySpan<byte> record, int recordIndex)
+    {
         var parsed = new NtfsRecord(recordIndex);
         parsed.ParseAttributes(record);
         return parsed;
@@ -120,46 +126,81 @@ internal sealed class NtfsRecord
         long? changeTime = null, long? lastUsn = null)
     {
         NtfsFixup.Remove(physicalRecord, bytesPerSector);
-        var record = ParseAttributesOnly(physicalRecord);
+        var offset = ApplySecurityId(physicalRecord, -1, securityId, changeTime, lastUsn);
+        NtfsFixup.Apply(physicalRecord, bytesPerSector);
+        return offset;
+    }
+
+    internal static int ApplySecurityId(Span<byte> logicalRecord, int recordIndex, uint securityId,
+        long? changeTime = null, long? lastUsn = null)
+    {
+        var record = ParseLogical(logicalRecord, recordIndex);
         if (!record.HasStandardInformation)
             throw new InvalidDataException($"MFT record {record.RecordIndex} has no resident $STANDARD_INFORMATION.");
         var offset = record.SecurityIdOffset;
-        BinaryPrimitives.WriteUInt32LittleEndian(physicalRecord[offset..], securityId);
+        BinaryPrimitives.WriteUInt32LittleEndian(logicalRecord[offset..], securityId);
         if (changeTime is { } time)
-            BinaryPrimitives.WriteInt64LittleEndian(physicalRecord[record.ChangeTimeOffset..], time);
+            BinaryPrimitives.WriteInt64LittleEndian(logicalRecord[record.ChangeTimeOffset..], time);
         if (lastUsn is { } usn && record.LastUsnOffset != 0)
-            BinaryPrimitives.WriteInt64LittleEndian(physicalRecord[record.LastUsnOffset..], usn);
-        NtfsFixup.Apply(physicalRecord, bytesPerSector);
+            BinaryPrimitives.WriteInt64LittleEndian(logicalRecord[record.LastUsnOffset..], usn);
         return offset;
+    }
+
+    internal static void ApplyStandardInformation(Span<byte> logicalRecord, int recordIndex,
+        long? creationTime, long? lastAccessTime, long? lastWriteTime, long? changeTime,
+        uint? fileAttributes, long? lastUsn)
+    {
+        var record = ParseLogical(logicalRecord, recordIndex);
+        if (!record.HasStandardInformation)
+            throw new InvalidDataException($"MFT record {record.RecordIndex} has no resident $STANDARD_INFORMATION.");
+        var body = record.StandardInformationOffset;
+        if (creationTime is { } creation)
+            BinaryPrimitives.WriteInt64LittleEndian(logicalRecord[(body + StandardInformationCreationTimeOffset)..], creation);
+        if (lastAccessTime is { } access)
+            BinaryPrimitives.WriteInt64LittleEndian(logicalRecord[(body + StandardInformationLastAccessTimeOffset)..], access);
+        if (lastWriteTime is { } write)
+            BinaryPrimitives.WriteInt64LittleEndian(logicalRecord[(body + StandardInformationLastWriteTimeOffset)..], write);
+        if (changeTime is { } change)
+            BinaryPrimitives.WriteInt64LittleEndian(logicalRecord[record.ChangeTimeOffset..], change);
+        if (fileAttributes is { } attributes)
+            BinaryPrimitives.WriteUInt32LittleEndian(logicalRecord[(body + StandardInformationFileAttributesOffset)..], attributes);
+        if (lastUsn is { } usn && record.LastUsnOffset != 0)
+            BinaryPrimitives.WriteInt64LittleEndian(logicalRecord[record.LastUsnOffset..], usn);
     }
 
     public static void PatchInlineSecurityDescriptor(Span<byte> physicalRecord, int bytesPerSector,
         ReadOnlySpan<byte> descriptor, long? changeTime = null, long? lastUsn = null)
     {
         NtfsFixup.Remove(physicalRecord, bytesPerSector);
-        var attributes = NtfsAttribute.Parse(physicalRecord);
+        ApplyInlineSecurityDescriptor(physicalRecord, -1, descriptor, changeTime, lastUsn);
+        NtfsFixup.Apply(physicalRecord, bytesPerSector);
+    }
+
+    internal static void ApplyInlineSecurityDescriptor(Span<byte> logicalRecord, int recordIndex,
+        ReadOnlySpan<byte> descriptor, long? changeTime = null, long? lastUsn = null)
+    {
+        var attributes = NtfsAttribute.Parse(logicalRecord);
         var attribute = attributes.Find(candidate => candidate.Type == NtfsAttribute.SecurityDescriptorType && !candidate.NonResident);
         if (attribute is null)
             throw new InvalidDataException("The MFT record has no resident inline $SECURITY_DESCRIPTOR.");
         var valueOffset = attribute.ValueOffset - attribute.Offset;
         var newLength = Align8(valueOffset + descriptor.Length);
-        var newAttribute = physicalRecord.Slice(attribute.Offset, valueOffset).ToArray();
+        var newAttribute = logicalRecord.Slice(attribute.Offset, valueOffset).ToArray();
         Array.Resize(ref newAttribute, newLength);
         newAttribute.AsSpan(valueOffset).Clear();
         descriptor.CopyTo(newAttribute.AsSpan(valueOffset));
         BinaryPrimitives.WriteUInt32LittleEndian(newAttribute.AsSpan(4), (uint)newLength);
         BinaryPrimitives.WriteUInt32LittleEndian(newAttribute.AsSpan(0x10), (uint)descriptor.Length);
         BinaryPrimitives.WriteUInt16LittleEndian(newAttribute.AsSpan(ResidentValueOffsetField), (ushort)valueOffset);
-        ReplaceAttribute(physicalRecord, attribute, newAttribute);
+        ReplaceAttribute(logicalRecord, attribute, newAttribute);
         if (changeTime is not null || lastUsn is not null)
         {
-            var refreshed = ParseAttributesOnly(physicalRecord);
+            var refreshed = ParseLogical(logicalRecord, recordIndex);
             if (changeTime is { } time)
-                BinaryPrimitives.WriteInt64LittleEndian(physicalRecord[refreshed.ChangeTimeOffset..], time);
+                BinaryPrimitives.WriteInt64LittleEndian(logicalRecord[refreshed.ChangeTimeOffset..], time);
             if (lastUsn is { } usn && refreshed.LastUsnOffset != 0)
-                BinaryPrimitives.WriteInt64LittleEndian(physicalRecord[refreshed.LastUsnOffset..], usn);
+                BinaryPrimitives.WriteInt64LittleEndian(logicalRecord[refreshed.LastUsnOffset..], usn);
         }
-        NtfsFixup.Apply(physicalRecord, bytesPerSector);
     }
 
     public static void PatchResidentValue(Span<byte> physicalRecord, int bytesPerSector, uint type, string name,
@@ -257,6 +298,7 @@ internal sealed class NtfsRecord
         var body = attribute.ValueOffset;
         if (valueLength < 0x30)
             throw new InvalidDataException($"MFT record {RecordIndex} has an invalid $STANDARD_INFORMATION value (attr={attribute.Offset}, attrLen={attribute.Length}, valueOffset={attribute.ValueOffset}, valueLength={valueLength}).");
+        StandardInformationOffset = body;
         CreationTime = BinaryPrimitives.ReadInt64LittleEndian(record[(body + StandardInformationCreationTimeOffset)..]);
         LastWriteTime = BinaryPrimitives.ReadInt64LittleEndian(record[(body + StandardInformationLastWriteTimeOffset)..]);
         ChangeTime = BinaryPrimitives.ReadInt64LittleEndian(record[(body + StandardInformationChangeTimeOffset)..]);
