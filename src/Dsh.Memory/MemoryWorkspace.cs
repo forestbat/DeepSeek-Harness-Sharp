@@ -26,7 +26,7 @@ public sealed class MemoryWorkspace(MemoryPluginConfig config) : IDisposable
             var store = MemoryStoreFactory.Create(config, root);
             if (store is IDisposable disposable)
                 _stores.Add(disposable);
-            var memory = new ProjectMemory(store, ProjectMemory.SidecarDirFor(root));
+            var memory = new ProjectMemory(store, ProjectMemory.SidecarDirFor(root), config.ToLimits());
             _byRoot[root] = memory;
             return memory;
         }

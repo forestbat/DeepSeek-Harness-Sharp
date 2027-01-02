@@ -25,7 +25,15 @@ public sealed class SettingsSchemaTests
         var schema = new Dsh.Memory.Generated.DshPluginSettingsSchema();
 
         Assert.Equal("@deepseek-ai/dsh-memory", schema.Package);
-        Assert.Equal(["backend", "file", "capture", "mongo"], schema.Settings.Select(setting => setting.Key));
+        Assert.Equal(
+            [
+                "backend", "file", "capture", "indexBudgetBytes", "recentDigests", "showDigestsLimit", "minQueryLength",
+                "readLimit", "readMaxLimit", "captureTranscriptChars", "captureMinIntervalSeconds", "captureTimeoutSeconds", "mongo",
+            ],
+            schema.Settings.Select(setting => setting.Key));
+        var budget = Assert.Single(schema.Settings, setting => setting.Key == "indexBudgetBytes");
+        Assert.Equal(PluginSettingKind.Integer, budget.Kind);
+        Assert.Equal("8192", budget.DefaultLiteral);
         var mongo = Assert.Single(schema.Settings, setting => setting.Key == "mongo");
         Assert.Equal(PluginSettingKind.Mapping, mongo.Kind);
         Assert.Equal(["connectionString", "database", "collection", "key"], mongo.Children!.Select(setting => setting.Key));
