@@ -11,6 +11,7 @@ using Dsh.Llm;
 using Dsh.Plugins.Sandbox;
 using Dsh.Runtime;
 using Dsh.Subprocess;
+using Dsh.Tools;
 using Dsh.Agent;
 
 namespace Dsh.Tests;
@@ -72,6 +73,28 @@ public sealed class ScriptPermissionBoundaryTests
             Signal = TestContext.Current.CancellationToken,
         }));
         Assert.False(File.Exists(fixture.Output));
+    }
+
+    [Theory(Timeout = 60000)]
+    [Trait("Category", "SandboxNative")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BashTool_NestedInterpreter_StaysInsideSandbox(bool write)
+    {
+        await RequireLinuxAsync();
+        using var fixture = new Fixture(true, true, write, false, TestContext.Current.CancellationToken);
+        using var registration = BashTool.Register(fixture.Context);
+        var result = await fixture.Execute("bash", new
+        {
+            command = "cat host-input; python3 -c \"open('script-output','w').write('nested')\"",
+            description = "Exercise nested interpreter sandbox",
+            workdir = fixture.Workspace,
+        });
+        Assert.False(result.IsError, TextOf(result));
+        Assert.True(StdoutOf(result).Contains("host input", StringComparison.Ordinal), TextOf(result) + StdoutOf(result));
+        Assert.Equal(write, File.Exists(fixture.Output));
+        if (write)
+            Assert.Equal("nested", await File.ReadAllTextAsync(fixture.Output, TestContext.Current.CancellationToken));
     }
 
     [Fact(Timeout = 60000)]

@@ -109,7 +109,7 @@ public static class BashTool
         var registration = tools.Register(new ToolDefinition
         {
             Name = dialect.ToolName,
-            Description = dialect.Description,
+            Description = dialect.Description + SubprocessService.ScriptPermissionsNotice,
             Parameters = ToolSchemas.ObjectSchema(parameters, "command"),
             Output = new ToolOutputDefinition(OutputSchema, (_, value) => Render(value, dialect.ToolName)),
             Execute = (args, exec) => Execute(args, exec, subprocess, config, dialect),
@@ -173,7 +173,7 @@ public static class BashTool
         using var fused = CancellationTokenSource.CreateLinkedTokenSource(exec.Signal, timeoutSignal.Token);
         timeoutSignal.CancelAfter(TimeSpan.FromMilliseconds(timeoutMs));
         var launch = dialect.Launch(command, args, envs);
-        using var handle = await subprocess.SpawnAsync(new SubprocessSpawnSpec
+        using var handle = await subprocess.SpawnConfinedAsync(new SubprocessSpawnSpec
         {
             Argv = launch.Argv,
             Cwd = workdir,

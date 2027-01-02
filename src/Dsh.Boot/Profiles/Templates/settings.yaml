@@ -1188,5 +1188,5 @@ safety:
   # 活动 settings.yaml 的修改包含真实脱敏 diff、审批结果与提交审计
   # 示例：source-read: { tool: [read, glob, grep], path: "src/**", intent: read }
   whitelist: {}
-  # 脚本规则独立使用 scripts.permissions 的 autoApprove/blacklist/whitelist，仅用于 run_csx 和 run_csharp_repl，不用于 run_code。
-  # 规则匹配不等同于 OS 隔离；脚本内部文件访问受启用沙箱后的 read/write 权限约束，不逐次匹配 path。
+  # scripts.permissions 的 read/write/network 是统一沙盒策略：启用 sandbox 后，bash/pwsh/powershell/wsl、持久 shell、run_code、run_csx 和 run_csharp_repl 的进程都受其约束，嵌套执行的代码不逃逸出同一沙箱。
+  # autoApprove/blacklist/whitelist 仅用于 run_csx 和 run_csharp_repl；shell 与 run_code 的命令规则仍走 safety。规则匹配不等同于 OS 隔离，进程内部文件访问不逐次匹配 path。
