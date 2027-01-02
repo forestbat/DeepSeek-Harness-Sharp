@@ -24,10 +24,7 @@ public sealed class AdapterRegistrationHandle : IDisposable
     }
 
     public void Dispose()
-    {
-        _dispose?.Invoke();
-        _dispose = null;
-    }
+        => Interlocked.Exchange(ref _dispose, null)?.Invoke();
 }
 
 public sealed class LlmRuntime : Service
@@ -38,6 +35,9 @@ public sealed class LlmRuntime : Service
 
     private sealed record PreparedDispatch(Registration Registration, PreparedAdapterCall AdapterCall, LlmResolvedModelInfo ModelInfo);
 
+    // adapter 表会被运行时写: OAuth 登录/登出在回调线程 RegisterAdapter/Dispose 删键,
+    // 会话请求线程同时读(遍历 Values / TryGetValue)。所有表访问都走这把锁, 读侧先快照再用。
+    private readonly Lock _gate = new();
     private readonly Dictionary<string, Registration> _adapters = [];
     /** 会话级 provider 绑定: 同一个宿主机上, 不同客户端可以用同一个 provider id 配各自的端点与 key。 */
     private readonly Dictionary<(string SessionId, string Provider), Registration> _sessionAdapters = [];
@@ -55,28 +55,41 @@ public sealed class LlmRuntime : Service
 
     public AdapterRegistrationHandle RegisterAdapter(IReadOnlyList<string> providers, LlmAdapter adapter)
     {
-        Registration[] registrations = [.. providers.Select(provider =>
+        var registration = new Registration(adapter, adapter.ProviderInfo, adapter.ProviderRetryPolicy);
+        lock (_gate)
         {
-            if (_adapters.ContainsKey(provider))
-                throw new InvalidOperationException($"provider \"{provider}\" already has a registered adapter");
-            var registration = new Registration(adapter, adapter.ProviderInfo, adapter.ProviderRetryPolicy);
-            _adapters[provider] = registration;
-            return registration;
-        })];
+            foreach (var provider in providers)
+            {
+                if (_adapters.ContainsKey(provider))
+                    throw new InvalidOperationException($"provider \"{provider}\" already has a registered adapter");
+            }
+            foreach (var provider in providers)
+                _adapters[provider] = registration;
+        }
         // 只移除自己登记的那一条: 同一 provider 可能已经被重新注册过, 无条件删键会把新的那条一起删掉。
         return new AdapterRegistrationHandle(() =>
         {
-            for (var index = 0; index < providers.Count; index++)
+            lock (_gate)
             {
-                if (_adapters.TryGetValue(providers[index], out var current) && ReferenceEquals(current, registrations[index]))
-                    _adapters.Remove(providers[index]);
+                foreach (var provider in providers)
+                {
+                    if (_adapters.TryGetValue(provider, out var current) && ReferenceEquals(current, registration))
+                        _adapters.Remove(provider);
+                }
             }
         });
     }
 
     public void UnregisterAdapter(string provider)
     {
-        _adapters.Remove(provider);
+        lock (_gate)
+            _adapters.Remove(provider);
+    }
+
+    public bool HasAdapter(string provider)
+    {
+        lock (_gate)
+            return _adapters.ContainsKey(provider);
     }
 
     /**
@@ -86,40 +99,59 @@ public sealed class LlmRuntime : Service
     public AdapterRegistrationHandle RegisterSessionAdapter(string sessionId, string provider, LlmAdapter adapter)
     {
         var key = (sessionId, provider);
-        if (_sessionAdapters.ContainsKey(key))
-            throw new InvalidOperationException($"session \"{sessionId}\" already has a registered adapter for provider \"{provider}\"");
         var registration = new Registration(adapter, adapter.ProviderInfo, adapter.ProviderRetryPolicy);
-        _sessionAdapters[key] = registration;
+        lock (_gate)
+        {
+            if (_sessionAdapters.ContainsKey(key))
+                throw new InvalidOperationException($"session \"{sessionId}\" already has a registered adapter for provider \"{provider}\"");
+            _sessionAdapters[key] = registration;
+        }
         // 同 RegisterAdapter: 只移除自己登记的那一条, 不误删后来重新绑定的同名 provider。
         return new AdapterRegistrationHandle(() =>
         {
-            if (_sessionAdapters.TryGetValue(key, out var current) && ReferenceEquals(current, registration))
-                _sessionAdapters.Remove(key);
+            lock (_gate)
+            {
+                if (_sessionAdapters.TryGetValue(key, out var current) && ReferenceEquals(current, registration))
+                    _sessionAdapters.Remove(key);
+            }
         });
     }
 
     public void UnregisterSessionAdapter(string sessionId, string provider)
-        => _sessionAdapters.Remove((sessionId, provider));
+    {
+        lock (_gate)
+            _sessionAdapters.Remove((sessionId, provider));
+    }
 
     /** 记录客户端解析出的模型元数据; 适配器自己知道的部分不覆盖, 只补空缺。 */
     public void RegisterSessionModelInfo(string sessionId, LlmResolvedModelInfo info)
-        => _sessionModels[(sessionId, info.Provider, info.Id)] = info;
+    {
+        lock (_gate)
+            _sessionModels[(sessionId, info.Provider, info.Id)] = info;
+    }
 
     public void UnregisterSessionModelInfos(string sessionId)
     {
-        foreach (var key in _sessionModels.Keys.Where(key => string.Equals(key.SessionId, sessionId, StringComparison.Ordinal)).ToList())
-            _sessionModels.Remove(key);
+        lock (_gate)
+        {
+            foreach (var key in _sessionModels.Keys.Where(key => string.Equals(key.SessionId, sessionId, StringComparison.Ordinal)).ToList())
+                _sessionModels.Remove(key);
+        }
     }
 
     /** 会话级模型元数据: 同样沿会话树上溯, 子代理才能拿到客户端解析出的推理档位。 */
     private LlmResolvedModelInfo? SessionModelInfoOf(string sessionId, string provider, string model)
     {
-        if (_sessionModels.TryGetValue((sessionId, provider, model), out var exact))
-            return exact;
+        lock (_gate)
+        {
+            if (_sessionModels.TryGetValue((sessionId, provider, model), out var exact))
+                return exact;
+        }
         var root = Lineage()?.RootOf(sessionId);
-        return root is { Length: > 0 } && !string.Equals(root, sessionId, StringComparison.Ordinal)
-            ? _sessionModels.GetValueOrDefault((root, provider, model))
-            : null;
+        if (root is not { Length: > 0 } || string.Equals(root, sessionId, StringComparison.Ordinal))
+            return null;
+        lock (_gate)
+            return _sessionModels.GetValueOrDefault((root, provider, model));
     }
 
     private LlmResolvedModelInfo WithSessionModelInfo(LlmResolvedModelInfo info, string provider, string model, string? sessionId)
@@ -139,14 +171,18 @@ public sealed class LlmRuntime : Service
     /** 该会话可见的 provider: 进程级 + 按会话绑定的(客户端随会话带来的端点/key 只属于它自己和它的子会话)。 */
     public IReadOnlyList<LlmProviderInfo> ProvidersFor(string? sessionId = null)
     {
-        IEnumerable<LlmProviderInfo> providers = _adapters.Values.Select(registration => registration.Provider);
-        if (sessionId is not null)
+        var root = sessionId is null ? null : Lineage()?.RootOf(sessionId);
+        List<LlmProviderInfo> providers;
+        lock (_gate)
         {
-            var root = Lineage()?.RootOf(sessionId);
-            providers = providers.Concat(_sessionAdapters
-                .Where(entry => string.Equals(entry.Key.SessionId, sessionId, StringComparison.Ordinal)
-                    || (root is { Length: > 0 } && string.Equals(entry.Key.SessionId, root, StringComparison.Ordinal)))
-                .Select(entry => entry.Value.Provider));
+            providers = [.. _adapters.Values.Select(registration => registration.Provider)];
+            if (sessionId is not null)
+            {
+                providers.AddRange(_sessionAdapters
+                    .Where(entry => string.Equals(entry.Key.SessionId, sessionId, StringComparison.Ordinal)
+                        || (root is { Length: > 0 } && string.Equals(entry.Key.SessionId, root, StringComparison.Ordinal)))
+                    .Select(entry => entry.Value.Provider));
+            }
         }
         return providers.DistinctBy(provider => provider.Id).ToList();
     }
@@ -168,7 +204,10 @@ public sealed class LlmRuntime : Service
             return null;
         if (sessionId is not null && TrySessionAdapter(sessionId, provider, out var scoped))
             return scoped.Adapter.Connection;
-        return _adapters.TryGetValue(provider, out var registration) ? registration.Adapter.Connection : null;
+        Registration? registration;
+        lock (_gate)
+            _adapters.TryGetValue(provider, out registration);
+        return registration?.Adapter.Connection;
     }
 
     /**
@@ -186,12 +225,19 @@ public sealed class LlmRuntime : Service
     /** 会话级绑定的实际键: 先认自己, 再认它所属的根会话。 */
     private bool TrySessionAdapter(string sessionId, string provider, out Registration registration)
     {
-        if (_sessionAdapters.TryGetValue((sessionId, provider), out registration!))
-            return true;
+        lock (_gate)
+        {
+            if (_sessionAdapters.TryGetValue((sessionId, provider), out registration!))
+                return true;
+        }
         var root = Lineage()?.RootOf(sessionId);
-        return root is { Length: > 0 }
-            && !string.Equals(root, sessionId, StringComparison.Ordinal)
-            && _sessionAdapters.TryGetValue((root, provider), out registration!);
+        if (root is not { Length: > 0 } || string.Equals(root, sessionId, StringComparison.Ordinal))
+        {
+            registration = null!;
+            return false;
+        }
+        lock (_gate)
+            return _sessionAdapters.TryGetValue((root, provider), out registration!);
     }
 
     private ISessionLineage? Lineage()
@@ -211,9 +257,11 @@ public sealed class LlmRuntime : Service
         }
         if (sessionId is not null && TrySessionAdapter(sessionId, provider, out var scoped))
             return scoped;
-        return _adapters.TryGetValue(provider, out var registration)
-            ? registration
-            : throw new LlmException(new LlmFailure($"no adapter registered for provider \"{provider}\"", LlmFailureCodes.NoAdapter));
+        Registration? registration;
+        lock (_gate)
+            _adapters.TryGetValue(provider, out registration);
+        return registration
+            ?? throw new LlmException(new LlmFailure($"no adapter registered for provider \"{provider}\"", LlmFailureCodes.NoAdapter));
     }
 
     public Task<PreparedLlmCall> PrepareCall(LlmCallConfig config, CancellationToken signal = default, string? sessionId = null)
