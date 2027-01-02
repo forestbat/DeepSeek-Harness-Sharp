@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Dsh.Plugins.Abstractions\Dsh.Plugins.Abstractions.csproj" />
+    <ProjectReference Include="..\Dsh.Plugins.Host\Dsh.Plugins.Host.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\sdk\typescript\dsh-plugin.ts" LogicalName="Dsh.TsSdk.dsh-plugin.ts" />
+    <EmbeddedResource Include="..\..\sdk\typescript\compat\*.ts" LogicalName="Dsh.TsSdk.compat.%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(SharpTSCommit)' != ''">
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>SharpTSCommit</_Parameter1>
+      <_Parameter2>$(SharpTSCommit)</_Parameter2>
+    </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>SharpTSVersion</_Parameter1>
+      <_Parameter2>$(SharpTSVersion)</_Parameter2>
+    </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>SharpTSBuildSdk</_Parameter1>
+      <_Parameter2>$(SharpTSBuildSdk)</_Parameter2>
+    </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>SharpTSCompilerSha256</_Parameter1>
+      <_Parameter2>$(SharpTSCompilerSha256)</_Parameter2>
+    </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>SharpTSHostingAbstractionsSha256</_Parameter1>
+      <_Parameter2>$(SharpTSHostingAbstractionsSha256)</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+</Project>

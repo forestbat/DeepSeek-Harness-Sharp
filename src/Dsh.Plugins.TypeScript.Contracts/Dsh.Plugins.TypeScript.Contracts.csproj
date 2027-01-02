@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>15</LangVersion>
+    <IsPublishable>false</IsPublishable>
+  </PropertyGroup>
+
+  <!--
+    宿主 NativeAOT 发布会把全局 PublishAot 属性传入整个项目图;
+    netstandard2.0 的契约库不参与发布, 在框架引用检查前清掉 AOT 开关, 避免误报 NETSDK1207。
+  -->
+  <Target Name="ClearAotForTypeScriptContracts" BeforeTargets="ProcessFrameworkReferences">
+    <PropertyGroup>
+      <PublishAot>false</PublishAot>
+      <PublishTrimmed>false</PublishTrimmed>
+      <SelfContained>false</SelfContained>
+    </PropertyGroup>
+  </Target>
+
+</Project>

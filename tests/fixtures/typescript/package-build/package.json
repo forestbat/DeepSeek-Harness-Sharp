@@ -1,0 +1,7 @@
+{
+  "name": "test/built-ts-plugin",
+  "version": "1.2.3",
+  "type": "module",
+  "exports": { ".": "./index.mjs", "./client": "./client.js" },
+  "dsh": { "inject": ["commands", "webServer"] }
+}

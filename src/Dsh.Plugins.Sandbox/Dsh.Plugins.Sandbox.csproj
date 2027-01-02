@@ -8,7 +8,9 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Dsh.Tests" />
     <ProjectReference Include="..\Dsh.Agent\Dsh.Agent.csproj" />
+    <ProjectReference Include="..\Dsh.Compaction\Dsh.Compaction.csproj" />
     <ProjectReference Include="..\Dsh.Subprocess\Dsh.Subprocess.csproj" />
+    <ProjectReference Include="..\Dsh.Skills\Dsh.Skills.csproj" />
     <ProjectReference Include="..\Dsh.Boot\Dsh.Boot.csproj" />
     <ProjectReference Include="..\Dsh.Core\Dsh.Core.csproj" />
     <ProjectReference Include="..\Dsh.Plugins.Host\Dsh.Plugins.Host.csproj" />

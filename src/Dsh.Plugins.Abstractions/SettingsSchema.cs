@@ -57,15 +57,30 @@ public static class DshPluginSettingsRegistry
         var context = AssemblyLoadContext.GetLoadContext(provider.GetType().Assembly) ?? AssemblyLoadContext.Default;
         var owner = Owners.GetValue(context, static _ => new object());
         var snapshot = new Snapshot(provider.Package, provider.IsPlugin, [.. provider.Settings], owner);
-        lock (Gate)
-        {
-            Providers.RemoveAll(existing => ReferenceEquals(existing.Owner, owner)
-                && string.Equals(existing.Package, snapshot.Package, StringComparison.Ordinal));
-            Providers.Add(snapshot);
-        }
+        Add(snapshot);
         // A plugin's settings leave with its load context; only the context references the handler, so the context stays collectible.
         if (context.IsCollectible)
             context.Unloading += _ => Forget(snapshot);
+    }
+
+    /** 运行期登记的临时配置面(例如编译型 TS 插件启动时上报): 由调用方在插件停用时释放。 */
+    public static IDisposable RegisterScoped(string package, IReadOnlyList<PluginSettingSpec> settings)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(package);
+        ArgumentNullException.ThrowIfNull(settings);
+        var snapshot = new Snapshot(package, true, [.. settings], new object());
+        Add(snapshot);
+        return new Registration(snapshot);
+    }
+
+    private static void Add(Snapshot snapshot)
+    {
+        lock (Gate)
+        {
+            Providers.RemoveAll(existing => ReferenceEquals(existing.Owner, snapshot.Owner)
+                && string.Equals(existing.Package, snapshot.Package, StringComparison.Ordinal));
+            Providers.Add(snapshot);
+        }
     }
 
     private static void Forget(Snapshot snapshot)
@@ -91,6 +106,17 @@ public static class DshPluginSettingsRegistry
     }
 
     private sealed record Snapshot(string Package, bool IsPlugin, IReadOnlyList<PluginSettingSpec> Settings, object Owner) : ISettingsSchemaProvider;
+
+    private sealed class Registration(Snapshot snapshot) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                Forget(snapshot);
+        }
+    }
 }
 
 /**

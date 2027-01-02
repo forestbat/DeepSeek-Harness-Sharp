@@ -22,6 +22,8 @@ internal sealed class PluginSandboxSupervisor(Context context, PluginExecutionEn
     private Domain? _domain;
     private bool _disposed;
 
+    internal Context Context => context;
+
     internal sealed class Domain
     {
         internal string Directory { get; } = System.IO.Directory.CreateTempSubdirectory("dsh-plugin-worker-").FullName;
@@ -195,7 +197,8 @@ internal sealed class PluginSandboxSupervisor(Context context, PluginExecutionEn
             || name.Contains(".so.", StringComparison.OrdinalIgnoreCase)
             || name.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase)
             || name.EndsWith(".deps.json", StringComparison.OrdinalIgnoreCase)
-            || name.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase);
+            || name.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase)
+            || name.Equals(TypeScriptPluginManifest.FileName, StringComparison.OrdinalIgnoreCase);
     }
 
     private static void CopyFile(string source, string destination)

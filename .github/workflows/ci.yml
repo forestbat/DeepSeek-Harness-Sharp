@@ -250,6 +250,59 @@ jobs:
       native-cc-alt: ${{ matrix.platform.native-cc-alt }}
       quick-cohort: ${{ matrix.cohort }}
 
+  typescript-corpus:
+    name: TypeScript 插件语料门禁
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.number) || github.sha }}
+          fetch-depth: 0
+      - name: 校验检出提交包含当前 PR head
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git merge-base --is-ancestor "$EXPECTED_HEAD_SHA" HEAD
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            11.0.x
+            10.0.405
+      - name: 缓存 NuGet 包
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: dotnet-cache-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+      - name: 拉取并打包最新 SharpTS main 到本地 NuGet feed
+        shell: pwsh
+        run: '& ./scripts/fetch-sharpts-toolchain.ps1'
+      - name: 缓存语料源码
+        id: corpus-cache
+        uses: actions/cache@v4
+        with:
+          path: artifacts/typescript-corpus-sources
+          key: typescript-corpus-${{ runner.os }}-${{ hashFiles('tests/fixtures/typescript/corpus-packages.json', 'scripts/fetch-typescript-plugin-corpus.ps1') }}
+      - name: 拉取真实市场插件语料
+        if: steps.corpus-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: '& ./scripts/fetch-typescript-plugin-corpus.ps1 -Manifest tests/fixtures/typescript/corpus-packages.json -Destination artifacts/typescript-corpus-sources'
+      - name: 构建 dsharp CLI
+        run: dotnet build DeepSeek-Harness-Sharp/DeepSeek-Harness-Sharp.csproj -c Debug --nologo
+      - name: 运行 TypeScript 插件语料门禁
+        shell: pwsh
+        run: |
+          $compiler = (Get-Content artifacts/sharpts-toolchain/compiler-path.txt -Raw).Trim()
+          & ./scripts/typescript-plugin-corpus.ps1 `
+            -SourceRoot artifacts/typescript-corpus-sources `
+            -Compiler $compiler `
+            -OutputRoot artifacts/typescript-corpus-build `
+            -CacheDirectory artifacts/typescript-corpus-cache `
+            -Cli DeepSeek-Harness-Sharp/bin/Debug/net11.0/dsharp `
+            -Baseline tests/fixtures/typescript/corpus-baseline.json `
+            -MinimumPackages 40
+
   aot:
     name: AOT 构建（${{ matrix.rid }}）
     # AOT 一次要跑几十分钟, 只给 PR 与手动运行, master 推送不跑:
@@ -279,7 +332,7 @@ jobs:
 
   result:
     name: CI 结果
-    needs: [validate, iroh-fixture, test-quick, aot, android]
+    needs: [validate, iroh-fixture, test-quick, typescript-corpus, aot, android]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -289,6 +342,7 @@ jobs:
         env:
           VALIDATE: ${{ needs.validate.result }}
           QUICK: ${{ needs.test-quick.result }}
+          TYPESCRIPT_CORPUS: ${{ needs.typescript-corpus.result }}
           AOT: ${{ needs.aot.result }}
           ANDROID: ${{ needs.android.result }}
           IROH: ${{ needs.iroh-fixture.result }}
@@ -296,12 +350,12 @@ jobs:
           set -euo pipefail
           # 这个列表就是"必需校验"的全部: 真实 Iroh 夹具与端到端是可选的, 单独判定, 只提示不判红。
           failed=""
-          for state in "$VALIDATE" "$QUICK" "$AOT" "$ANDROID"; do
+          for state in "$VALIDATE" "$QUICK" "$TYPESCRIPT_CORPUS" "$AOT" "$ANDROID"; do
             case "$state" in
               failure|cancelled) failed="$failed $state" ;;
             esac
           done
-          echo "必需校验: 工作流校验=$VALIDATE 测试=$QUICK AOT=$AOT APK=$ANDROID | iroh-fixture: $IROH"
+          echo "必需校验: 工作流校验=$VALIDATE 测试=$QUICK TS语料=$TYPESCRIPT_CORPUS AOT=$AOT APK=$ANDROID | iroh-fixture: $IROH"
           if [ "$IROH" = "failure" ]; then
             echo "::warning::真实 Iroh 测试夹具准备失败; 依赖它的用例已跳过, 不判红"
           fi

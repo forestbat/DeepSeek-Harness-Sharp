@@ -55,6 +55,11 @@ public class PluginHost
         global::Dsh.Runtime.FilePathAccess.DemandOrdinaryFile(artifactPath, allowMissing: false);
         if (!Path.GetExtension(artifactPath).Equals(".dll", StringComparison.OrdinalIgnoreCase))
             return PluginForm.NativeLibrary;
+        if (Path.GetDirectoryName(artifactPath) is { } directory
+            && TypeScriptPluginManifest.ExistsIn(directory)
+            && TypeScriptPluginManifest.TryRead(directory, out _) is { } manifest
+            && string.Equals(manifest.Artifact, Path.GetFileName(artifactPath), StringComparison.OrdinalIgnoreCase))
+            return PluginForm.CompiledTypeScript;
         try
         {
             return PluginLoadContext.InspectPe(artifactPath).HasMetadata
@@ -217,6 +222,17 @@ public class PluginHost
         {
             if (Path.GetFileName(subdirectory) == SharedPoolDirectoryName)
                 continue;
+            if (TypeScriptPluginManifest.ExistsIn(subdirectory))
+            {
+                var typeScript = TryLoadTypeScriptPackage(subdirectory);
+                skipped.AddRange(typeScript.Skipped);
+                if (typeScript.Managed is { } managedPlugin)
+                {
+                    managed.Add(managedPlugin);
+                    packages.Add(managedPlugin.Package);
+                }
+                continue;
+            }
             foreach (var file in Directory.EnumerateFiles(subdirectory).OrderBy(path => path, StringComparer.Ordinal))
                 LoadArtifact(file, subdirectory, seenAssemblies, nativeBridge, packages, managed, nativePlugins, skipped, flatLayout: false);
         }
@@ -224,6 +240,10 @@ public class PluginHost
             LoadArtifact(file, directory, seenAssemblies, nativeBridge, packages, managed, nativePlugins, skipped, flatLayout: true);
         return new PluginScanResult(managed, nativePlugins, skipped);
     }
+
+    /** Loads one `plugins/<directory>/dsh-plugin.json` compiled TypeScript package. */
+    public TypeScriptPluginLoad TryLoadTypeScriptPackage(string packageDirectory)
+        => TypeScriptPluginPackage.Load(this, packageDirectory);
 
     private void LoadArtifact(
         string file,

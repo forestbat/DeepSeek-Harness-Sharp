@@ -1,5 +1,6 @@
 using Dsh.Boot;
 using Dsh.Plugins;
+using Dsh.Plugins.TypeScript.Build;
 
 using Dsh.Runtime;
 using Dsh.ScriptHost;
@@ -96,10 +97,15 @@ public static class HarnessEntrypoint
                     gpuCard = args[++index];
                     break;
                 // 子命令自己的选项(config schema / storage 等): 原样透传给子命令解析, 不当未知选项报错。
-                case "--write-template" or "--verify" or "--json" or "--markdown" or "--md":
+                case "--write-template" or "--verify" or "--json" or "--markdown" or "--md"
+                    or "--allow-unverified-compiler":
                     positional.Add(args[index]);
                     break;
                 case "--path" when index + 1 < args.Length:
+                    positional.Add(args[index]);
+                    positional.Add(args[++index]);
+                    break;
+                case "--out" or "--sharpts" or "--esbuild" or "--contract" or "--entry" or "--plugins" or "--cache" when index + 1 < args.Length:
                     positional.Add(args[index]);
                     positional.Add(args[++index]);
                     break;
@@ -135,7 +141,7 @@ public static class HarnessEntrypoint
             };
             lines.AddRange(discovery.Descriptors
                 .OrderBy(descriptor => descriptor.Package, StringComparer.Ordinal)
-                .Select(descriptor => $"plugin: {descriptor.Package} ({descriptor.Form}, "
+                .Select(descriptor => $"plugin: {descriptor.Package} ({HarnessPluginManager.FormatForm(descriptor.Form) ?? descriptor.Form.ToString()}, "
                     + $"enabled={(settings.Plugins.TryGetValue(descriptor.Package, out var setting) ? setting.Enabled : true)})"));
             lines.AddRange(discovery.Skipped.Select(skip => $"skipped: {Path.GetFileName(skip.File)}: {skip.Reason}"));
             await Console.Out.WriteLineAsync(string.Join('\n', lines));
@@ -213,6 +219,8 @@ public static class HarnessEntrypoint
                 return await RunStorageCommandAsync(harnessHome, positional.Skip(1).ToList());
             case "config":
                 return await RunConfigCommandAsync(positional.Skip(1).ToList());
+            case "plugin":
+                return await RunPluginCommandAsync(harnessHome, positional.Skip(1).ToList());
             case "register-terminal":
                 return await TerminalEntryRegistration.RegisterAsync(Console.Out);
             case null:
@@ -220,6 +228,153 @@ public static class HarnessEntrypoint
             default:
                 return await BootCli.RunHeadlessAsync(harnessHome, string.Join(' ', positional), runtimeFactory:
                     global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+        }
+    }
+
+    private static async Task<int> RunPluginCommandAsync(HarnessHome harnessHome, List<string> arguments)
+    {
+        var action = arguments.FirstOrDefault();
+        if (action is not ("build" or "pack"))
+        {
+            await Console.Error.WriteLineAsync("dsharp: plugin requires a subcommand (build | pack)");
+            return 2;
+        }
+        var pack = action == "pack";
+        string? source = null;
+        string? output = null;
+        string? entry = null;
+        string? sharpts = null;
+        string? esbuild = null;
+        string? contract = null;
+        string? plugins = null;
+        string? cache = null;
+        var allowUnverifiedCompiler = false;
+        for (var index = 1; index < arguments.Count; index++)
+        {
+            var argument = arguments[index];
+            if (argument == "--allow-unverified-compiler")
+            {
+                allowUnverifiedCompiler = true;
+                continue;
+            }
+            if (argument.StartsWith("--", StringComparison.Ordinal))
+            {
+                if (index + 1 >= arguments.Count)
+                {
+                    await Console.Error.WriteLineAsync($"dsharp: option {argument} requires a value");
+                    return 2;
+                }
+                var value = arguments[++index];
+                switch (argument)
+                {
+                    case "--out": output = value; break;
+                    case "--entry": entry = value; break;
+                    case "--sharpts": sharpts = value; break;
+                    case "--esbuild": esbuild = value; break;
+                    case "--contract": contract = value; break;
+                    case "--plugins": plugins = value; break;
+                    case "--cache": cache = value; break;
+                    default:
+                        await Console.Error.WriteLineAsync($"dsharp: unknown option \"{argument}\"");
+                        return 2;
+                }
+            }
+            else if (source is null)
+            {
+                source = argument;
+            }
+            else
+            {
+                await Console.Error.WriteLineAsync($"dsharp: unexpected argument \"{argument}\"");
+                return 2;
+            }
+        }
+        if (source is null)
+        {
+            await Console.Error.WriteLineAsync(pack
+                ? "usage: dsharp plugin pack <built-dir|package-dir|npm-spec|github:owner/repo> [--sharpts <SharpTS.dll>] [--out <archive.tar.gz>] [--entry <file>] [--esbuild <command>] [--contract <dll>] [--cache <dir>] [--allow-unverified-compiler]"
+                : "usage: dsharp plugin build <package-dir|npm-spec|github:owner/repo> --sharpts <SharpTS.dll> [--out <dir>] [--plugins <dir>] [--entry <file>] [--esbuild <command>] [--contract <dll>] [--cache <dir>] [--allow-unverified-compiler]");
+            return 2;
+        }
+        var sourceDirectory = Path.GetFullPath(source);
+        if (pack && sharpts is null && TypeScriptPluginManifest.ExistsIn(sourceDirectory))
+        {
+            try
+            {
+                var manifest = TypeScriptPluginManifest.TryRead(sourceDirectory, out var failure)
+                    ?? throw new InvalidOperationException(failure ?? "invalid TypeScript plugin manifest");
+                var archive = output is not null
+                    ? Path.GetFullPath(output)
+                    : Path.Combine(Environment.CurrentDirectory, $"{manifest.Package.Replace('/', '-')}.tar.gz");
+                TypeScriptPluginBuilder.Pack(sourceDirectory, archive);
+                await Console.Out.WriteLineAsync($"packed {manifest.Package}: {archive}");
+                return 0;
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException
+                or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                await Console.Error.WriteLineAsync($"dsharp: plugin pack failed: {error.Message}");
+                return 1;
+            }
+        }
+        if (sharpts is null)
+        {
+            await Console.Error.WriteLineAsync($"dsharp: plugin {action} requires --sharpts <SharpTS.dll>");
+            return 2;
+        }
+        var packArchive = pack
+            ? output is not null ? Path.GetFullPath(output) : null
+            : null;
+        var outputDirectory = pack
+            ? Path.Combine(packArchive is not null ? Path.GetDirectoryName(packArchive)! : Environment.CurrentDirectory,
+                $".dsh-pack-build-{Guid.NewGuid():N}")
+            : output is not null
+                ? Path.GetFullPath(output)
+                : Directory.Exists(sourceDirectory)
+                    ? Path.Combine(sourceDirectory, "dsh-build")
+                    : Path.Combine(Environment.CurrentDirectory, "dsh-build");
+        var cacheDirectory = cache is not null
+            ? Path.GetFullPath(cache)
+            : Path.Combine(harnessHome.CachePath, "typescript-plugins");
+        try
+        {
+            using var fetched = await TypeScriptPluginBuilder.FetchSourceAsync(source, outputDirectory,
+                CancellationToken.None);
+            var options = new TypeScriptPluginBuildOptions(
+                fetched.DirectoryPath,
+                outputDirectory,
+                Path.GetFullPath(sharpts),
+                contract ?? Path.Combine(AppContext.BaseDirectory, "Dsh.Plugins.TypeScript.Contracts.dll"),
+                entry,
+                esbuild ?? "npx --yes esbuild",
+                VerifyToolchain: !allowUnverifiedCompiler,
+                CacheDirectory: cacheDirectory);
+            var result = await TypeScriptPluginBuilder.BuildAsync(options);
+            if (pack)
+            {
+                var archive = packArchive ?? Path.Combine(Environment.CurrentDirectory, $"{result.Package.Replace('/', '-')}.tar.gz");
+                TypeScriptPluginBuilder.Pack(result.OutputDirectory, archive);
+                await Console.Out.WriteLineAsync($"packed {result.Package}: {archive}");
+                try { Directory.Delete(result.OutputDirectory, recursive: true); } catch (IOException) { }
+                return 0;
+            }
+            await Console.Out.WriteLineAsync($"built {result.Package}: {result.OutputDirectory}{(result.CacheHit ? " (cached)" : "")}");
+            if (plugins is not null)
+            {
+                var installed = PluginInstall.InstallTypeScriptPackage(result.OutputDirectory,
+                    Path.GetFullPath(plugins), overwrite: true,
+                    directoryName: result.Package.Replace('/', '-'));
+                HarnessSettings.UpdatePlugin(harnessHome, result.Package,
+                    existing => (existing ?? new PluginSetting()) with { Enabled = true });
+                await Console.Out.WriteLineAsync($"installed {result.Package}: {installed}");
+            }
+            return 0;
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException
+            or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            await Console.Error.WriteLineAsync($"dsharp: plugin {action} failed: {error.Message}");
+            return 1;
         }
     }
 

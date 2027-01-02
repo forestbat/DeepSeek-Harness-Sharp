@@ -5,10 +5,18 @@
   <ItemGroup>
     <ProjectReference Include="..\Dsh.Plugins.Abstractions\Dsh.Plugins.Abstractions.csproj" />
     <ProjectReference Include="..\Dsh.Plugins.Native\Dsh.Plugins.Native.csproj" />
+    <ProjectReference Include="..\Dsh.Plugins.TypeScript.Contracts\Dsh.Plugins.TypeScript.Contracts.csproj" />
+    <ProjectReference Include="..\Dsh.Llm\Dsh.Llm.csproj" />
     <ProjectReference Include="..\Dsh.Runtime\Dsh.Runtime.csproj" />
+    <PackageReference Include="SharpTS" Version="$(SharpTSVersion)" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
+    <Reference Include="SharpTS.Hosting.Abstractions">
+      <HintPath>$(PkgSharpTS)\tools\net10.0\any\SharpTS.Hosting.Abstractions.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Dsh.Plugins.Sandbox" />
     <None Include="buildTransitive\Dsh.Plugins.Host.props" Pack="true" PackagePath="buildTransitive/Dsh.Plugins.Host.props" Visible="false" />
     <None Include="..\..\native\plugin_guard\PluginGuard.props" Pack="true" PackagePath="buildTransitive/guard/" Visible="false" />
     <None Include="..\..\native\plugin_guard\guard.c" Pack="true" PackagePath="buildTransitive/guard/" Visible="false" />

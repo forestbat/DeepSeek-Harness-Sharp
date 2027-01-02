@@ -35,7 +35,7 @@
               <Button Grid.Column="2" Classes="Primary" Margin="2,0,0,0" Content="安装"
                       Command="{Binding Preferences.AddPluginCommand}" IsEnabled="{Binding !Preferences.IsWorking}" />
             </Grid>
-            <TextBlock Text="从本地插件库（.dll/.so/.dylib）或包名安装；启用/禁用立即写入 settings.yaml。" Classes="Tertiary" TextWrapping="Wrap" />
+            <TextBlock Text="从本地插件库（.dll/.so/.dylib 或含 dsh-plugin.json 的 TypeScript 插件目录）或包名安装；启用/禁用立即写入 settings.yaml。" Classes="Tertiary" TextWrapping="Wrap" />
           </StackPanel>
         </Border>
 
@@ -48,6 +48,7 @@
                   <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto" Margin="0,4">
                     <StackPanel Spacing="2">
                       <TextBlock Text="{Binding Package}" Classes="Mono" />
+                      <TextBlock Text="{Binding Form}" Classes="Tertiary Mono" IsVisible="{Binding HasForm}" />
                       <TextBlock Text="{Binding Description}" Classes="Tertiary" TextWrapping="Wrap" />
                       <StackPanel Orientation="Horizontal" Spacing="12">
                         <CheckBox Content="读" IsChecked="{Binding CanRead, Mode=TwoWay}" ToolTip.Tip="permissions.read" />

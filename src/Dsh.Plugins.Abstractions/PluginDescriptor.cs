@@ -11,6 +11,9 @@ public enum PluginForm
     /** 运行期从托管 dll 装载的插件(需要可回收 ALC 的主机)。 */
     ManagedAssembly,
 
+    /** 构建期由 SharpTS 编译为托管 DLL 的 TypeScript 插件(需要可回收 ALC 与 hosted runtime)。 */
+    CompiledTypeScript,
+
     /** 由 ilc 编译、经原生 ABI 装载的共享库插件。 */
     NativeLibrary,
 }
@@ -42,7 +45,7 @@ public sealed record PluginDescriptor(
     public static PluginDescriptor For(string package, PluginForm form)
         => new(package, form, form switch
         {
-            PluginForm.ManagedAssembly when RuntimeFeature.IsDynamicCodeSupported
+            PluginForm.ManagedAssembly or PluginForm.CompiledTypeScript when RuntimeFeature.IsDynamicCodeSupported
                 => PluginCapabilities.Unload,
             _ => PluginCapabilities.None,
         });

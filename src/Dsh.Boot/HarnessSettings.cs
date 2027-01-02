@@ -2,6 +2,7 @@ using System.Globalization;
 using Dsh.Plugins;
 using Dsh.Runtime;
 using System.Text.Encodings.Web;
+using Dsh.Runtime.Composition;
 using Dsh.Runtime.Logging;
 using YamlDotNet.Core;
 using YamlDotNet.Serialization;
@@ -304,6 +305,43 @@ public sealed class HarnessSettings
             settings._savedPath = canonical;
             return update(settings) ? settings.PrepareSnapshot(existing, canonical) : null;
         });
+
+    /** Reads one raw YAML path without materializing the typed document; unknown top-level sections stay addressable. */
+    public static object? ReadPath(HarnessHome home, IReadOnlyList<string> path)
+    {
+        if (!File.Exists(home.SettingsFile))
+            return null;
+        var mapping = YamlConfig.LoadMapping(ReadSettingsTextShared(home.SettingsFile));
+        return ReadPathValue(mapping, path);
+    }
+
+    /** Mutates one raw YAML path under the settings writer transaction and returns a caller result. */
+    public static T MutatePath<T>(HarnessHome home, IReadOnlyList<string> path,
+        Func<object?, (object? Replacement, T Result)> mutate)
+    {
+        Directory.CreateDirectory(home.Root);
+        T result = default!;
+        MutateDocument(home.SettingsFile, (existing, _) =>
+        {
+            var current = ReadPathValue(YamlConfig.LoadMapping(existing), path);
+            var (replacement, computed) = mutate(current);
+            result = computed;
+            return SettingsDocument.ReplacePath(existing, path,
+                replacement is null ? null : SettingsDocument.FlowValue(replacement));
+        });
+        return result;
+    }
+
+    private static object? ReadPathValue(object? root, IReadOnlyList<string> path)
+    {
+        var current = root;
+        foreach (var segment in path)
+        {
+            if (current is not IDictionary<string, object?> mapping || !mapping.TryGetValue(segment, out current))
+                return null;
+        }
+        return current;
+    }
 
     /** Initializes a migration destination without racing another settings writer or locking the source. */
     internal static void CopyIfMissing(HarnessHome source, HarnessHome destination)

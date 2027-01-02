@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using Dsh.Plugins;
 using Dsh.Runtime;
 
 namespace Dsh.Boot;
@@ -21,6 +22,31 @@ public static class PluginInstall
         foreach (var file in ArtifactFiles(sourcePath))
             CopyIfChanged(file, Path.Combine(staging, Path.GetFileName(file)), overwrite);
         return installed;
+    }
+
+    /** Installs one compiled TypeScript package directory (dsh-plugin.json + compiled DLL and its files). */
+    public static string InstallTypeScriptPackage(string sourceDirectory, string pluginsRoot, bool overwrite = false,
+        string? directoryName = null)
+    {
+        var source = Path.GetFullPath(sourceDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (!TypeScriptPluginManifest.ExistsIn(source))
+            throw new InvalidOperationException($"TypeScript plugin directory has no {TypeScriptPluginManifest.FileName}: {source}");
+        var name = directoryName ?? Path.GetFileName(source);
+        if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new InvalidOperationException($"TypeScript plugin directory name is invalid: {name}");
+        var destination = Path.Combine(Path.GetFullPath(pluginsRoot), name);
+        if (string.Equals(Path.GetFullPath(source), Path.GetFullPath(destination),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            return destination;
+        Directory.CreateDirectory(destination);
+        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+        {
+            var relative = Path.GetRelativePath(source, file);
+            var target = Path.Combine(destination, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            CopyIfChanged(file, target, overwrite);
+        }
+        return destination;
     }
 
     /** Selects the artifact and its declared runtime dependencies for installation. */

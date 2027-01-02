@@ -62,12 +62,27 @@ public static class PluginCommand
                 if (tokens[0] == "doctor")
                 {
                     var failures = manager?.LoadFailures ?? [];
+                    var typeScript = (manager?.GetInstalledPlugins(includePaths: false) ?? [])
+                        .Where(plugin => plugin.Form == "compiled-typescript")
+                        .ToArray();
+                    var typeScriptLines = typeScript.Length == 0
+                        ? ""
+                        : "\ncompiled-typescript 插件:\n" + string.Join('\n', typeScript.Select(plugin =>
+                        {
+                            var extras = new List<string>();
+                            if (plugin.DirectCapabilities is { Count: > 0 } capabilities)
+                                extras.Add("direct=" + string.Join(",", capabilities));
+                            if (plugin.IgnoredClientEntry is { Length: > 0 } client)
+                                extras.Add("ignored-client-entry=" + client);
+                            return $"  {plugin.Package}: {plugin.Status}"
+                                + (extras.Count == 0 ? "" : $" ({string.Join("; ", extras)})");
+                        }));
                     var report = failures.Count == 0
                         ? "plugins doctor: 未发现跳过或装载失败的制品"
                         : "plugins doctor: 发现 " + failures.Count + " 个跳过/失败制品\n"
                             + string.Join('\n', failures.Select(skip => $"  {skip.File}: {skip.Reason}"));
                     return Task.FromResult<CommandResult>(new CommandResult.Success(
-                        report + "\n排查顺序: 导出符号(dsh_plugin_package/dsh_plugin_entry) → ABI 版本 → 是否 NativeLib=Shared 产物;"
+                        report + typeScriptLines + "\n排查顺序: 导出符号(dsh_plugin_package/dsh_plugin_entry) → ABI 版本 → 是否 NativeLib=Shared 产物;"
                         + "运行期装载仅支持原生共享库(.so/.dylib,或 Windows 下的原生 .dll)"));
                 }
                 if (manager is null)

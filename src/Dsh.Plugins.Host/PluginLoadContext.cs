@@ -18,18 +18,20 @@ public sealed class PluginLoadContext : AssemblyLoadContext
     private readonly AssemblyDependencyResolver _resolver;
     private readonly string _pluginPath;
     private readonly bool _mapManagedFiles;
+    private readonly bool _probePluginDirectory;
     private SharedAssemblyPool? _pool;
     private HashSet<string> _sharedNames = new(StringComparer.OrdinalIgnoreCase);
 
     public PluginLoadContext(string pluginPath, string? name = null)
         : this(pluginPath, name, mapManagedFiles: true) { }
 
-    internal PluginLoadContext(string pluginPath, string? name, bool mapManagedFiles)
+    internal PluginLoadContext(string pluginPath, string? name, bool mapManagedFiles, bool probePluginDirectory = false)
         : base(name ?? $"dsh-plugin:{Path.GetFileNameWithoutExtension(pluginPath)}", isCollectible: true)
     {
         _pluginPath = Path.GetFullPath(pluginPath);
         _resolver = new AssemblyDependencyResolver(pluginPath);
         _mapManagedFiles = mapManagedFiles;
+        _probePluginDirectory = probePluginDirectory;
     }
 
     internal Assembly LoadManagedAssembly(string path)
@@ -90,6 +92,12 @@ public sealed class PluginLoadContext : AssemblyLoadContext
         if (_pool is not null && _sharedNames.Contains(name))
             return _pool.ResolveOrLoad(assemblyName, () => _resolver.ResolveAssemblyToPath(assemblyName));
         var path = _resolver.ResolveAssemblyToPath(assemblyName);
+        if (path is null && _probePluginDirectory)
+        {
+            var candidate = Path.Combine(Path.GetDirectoryName(_pluginPath)!, $"{name}.dll");
+            if (File.Exists(candidate))
+                path = candidate;
+        }
         return path is null ? null : LoadManagedAssembly(path);
     }
 

@@ -19,8 +19,7 @@ public static class ToolCreative
         "List the inspectable runtime directory in four categories: service (plugin-provided services and their "
         + "provider state), event (notification listener table), config (settings.yaml sections), and tool (tool "
         + "schemas visible to this agent; each config item is prefixed [set]/[default]/[unknown] and uses path keys " 
-        + "like logging.keep_days or plugins.\"@deepseek-ai/dsh-toon\".input). Read-only; the event category is " 
-        + "not wired yet. Call "
+        + "like logging.keep_days or plugins.\"@deepseek-ai/dsh-toon\".input). Read-only. Call "
         + "creative_inspect_query with a category and a name from the result for details.";
 
     private const string QueryDescription =
@@ -29,7 +28,7 @@ public static class ToolCreative
         + "returns the settings.yaml value, or the schema default when unset.";
 
     private const string SectionText = """
-        Use creative_inspect_list and creative_inspect_query for read-only inspection of services, settings, and scope-visible tools; event inspection is unavailable.
+        Use creative_inspect_list and creative_inspect_query for read-only inspection of services, events, settings, and scope-visible tools.
         Apply the same development workflow to custom user plugins and preinstalled Dsh.* plugins.
         Build and validate in fresh subprocesses with separate output and intermediate directories, for example dotnet build <project> --artifacts-path <isolated-build-root>, never over binaries held by an existing daemon or GUI.
         Launch the isolated built executable directly with a fresh DSH_HOME, clear inherited DSH_HARNESS_HOME, DSH_PTY_CHILD and DSH_PTY_SESSION_ID, and keep storage.root, storage.run and any .storage-root marker from redirecting into existing state.
