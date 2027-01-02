@@ -9,63 +9,24 @@ internal static class AnthropicSse
 {
     public static async IAsyncEnumerable<StreamChunk> Translate(
         Stream stream,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        [EnumeratorCancellation] CancellationToken cancellationToken = default,
+        Func<string, string>? mapToolName = null)
     {
-        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-        var eventName = "";
-        var data = new StringBuilder();
         var state = new StreamState();
-
-        while (true)
+        await foreach (var sse in SseFrameReader.ReadAsync(stream, cancellationToken).ConfigureAwait(false))
         {
-            var line = await reader.ReadLineAsync(cancellationToken);
-            if (line is null)
+            var root = ParseFrame(sse.Data);
+            foreach (var chunk in ProcessFrame(sse.EventName, root, state, mapToolName))
+                yield return chunk;
+            if (root.TryGetProperty("type", out var type) && type.GetString() == "message_stop")
             {
-                throw new LlmException(new LlmFailure(
-                    "Anthropic SSE stream ended without message_stop",
-                    LlmFailureCodes.StreamClosed));
-            }
-
-            if (line.Length == 0)
-            {
-                if (data.Length == 0)
-                    continue;
-
-                var payload = data.ToString();
-                data.Clear();
-                var root = ParseFrame(payload);
-
-                foreach (var chunk in ProcessFrame(eventName, root, state))
-                    yield return chunk;
-
-                var isStop = root.TryGetProperty("type", out var type)
-                             && type.GetString() == "message_stop";
-                eventName = "";
-                if (isStop)
-                {
-                    yield return Finish(state);
-                    yield break;
-                }
-                continue;
-            }
-
-            if (line[0] == ':')
-                continue;
-
-            if (line.StartsWith("event:", StringComparison.Ordinal))
-            {
-                eventName = line["event:".Length..].Trim();
-            }
-            else if (line.StartsWith("data:", StringComparison.Ordinal))
-            {
-                var value = line["data:".Length..];
-                if (value.StartsWith(' '))
-                    value = value[1..];
-                if (data.Length > 0)
-                    data.Append('\n');
-                data.Append(value);
+                yield return Finish(state);
+                yield break;
             }
         }
+        throw new LlmException(new LlmFailure(
+            "Anthropic SSE stream ended without message_stop",
+            LlmFailureCodes.StreamClosed));
     }
 
     private static JsonElement ParseFrame(string payload)
@@ -86,7 +47,8 @@ internal static class AnthropicSse
     private static IEnumerable<StreamChunk> ProcessFrame(
         string eventName,
         JsonElement frame,
-        StreamState state)
+        StreamState state,
+        Func<string, string>? mapToolName)
     {
         var openBlocks = state.OpenBlocks;
         var type = frame.TryGetProperty("type", out var typeProperty)
@@ -119,11 +81,12 @@ internal static class AnthropicSse
                             yield return new StreamChunk.BlockStart(index, "reasoning");
                             break;
                         case "tool_use":
+                            var rawName = contentBlock.TryGetProperty("name", out var name) ? name.GetString() : null;
                             openBlocks[index] = new OpenBlock
                             {
                                 Type = "tool-call",
                                 Id = contentBlock.TryGetProperty("id", out var id) ? id.GetString() : null,
-                                Name = contentBlock.TryGetProperty("name", out var name) ? name.GetString() : null,
+                                Name = rawName is null ? null : mapToolName?.Invoke(rawName) ?? rawName,
                             };
                             yield return new StreamChunk.BlockStart(index, "tool-call");
                             break;

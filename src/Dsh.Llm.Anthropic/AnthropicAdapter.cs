@@ -11,6 +11,8 @@ public sealed class AnthropicAdapter : LlmAdapter
     /** 探测端点认不认 `output_config.effort` 时用的取值: 故意非法的串, 网关通常会在报错里列出合法取值。 */
     private const string ProbeEffort = "__dsh_probe__";
     private const int ProbeMaxTokens = 16;
+    private const string ClaudeCodeUserAgent = "claude-cli/2.1.322";
+    private const string OAuthBetaHeader = "claude-code-20250219,oauth-2025-04-20";
 
     /** 网关不校验(非法值也 200)时给的档位: Anthropic 族的通用取值。 */
     private static readonly IReadOnlyList<string> StandardEfforts = ["low", "medium", "high", "max", "xhigh"];
@@ -27,6 +29,7 @@ public sealed class AnthropicAdapter : LlmAdapter
     private readonly ReasoningEffortsCache _effortsCache;
     private readonly JsonObject? _requestBody;
     private readonly bool _modelsOnly;
+    private readonly Action<string>? _warn;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, BackgroundRefreshGate> _probeGates =
         new(StringComparer.Ordinal);
 
@@ -40,7 +43,8 @@ public sealed class AnthropicAdapter : LlmAdapter
         ReasoningEffortsCache? reasoningEfforts = null,
         Func<CancellationToken, Task<LlmCredential>>? resolveCredential = null,
         JsonObject? requestBody = null,
-        bool modelsOnly = false)
+        bool modelsOnly = false,
+        Action<string>? warn = null)
     {
         ProviderInfo = new LlmProviderInfo(providerId, "Anthropic");
         _baseUrl = baseUrl.TrimEnd('/');
@@ -52,6 +56,7 @@ public sealed class AnthropicAdapter : LlmAdapter
         _effortsCache = reasoningEfforts ?? new ReasoningEffortsCache(null);
         _requestBody = requestBody;
         _modelsOnly = modelsOnly;
+        _warn = warn;
         if (metadataSource is not null)
         {
             _metadataSource = metadataSource;
@@ -75,12 +80,15 @@ public sealed class AnthropicAdapter : LlmAdapter
         ConnectionCredentialAsync,
         RequestBody: _requestBody);
 
-    /** Messages API 的联网搜索按 x-api-key 提交 API key: 把适配器内部回退用的 Bearer 换成 ApiKey 方案。 */
+    /**
+     * Messages API 的联网搜索按 x-api-key 提交 API key: 把适配器内部回退用的 Bearer 换成 ApiKey 方案。
+     * OAuth 订阅令牌不换: 它不是 API key, 塞进 x-api-key 只会得到 401, 保持 Bearer 原样交给上层。
+     */
     private async Task<LlmCredential> ConnectionCredentialAsync(CancellationToken cancellationToken)
     {
         var credential = await ResolveCredentialAsync(cancellationToken).ConfigureAwait(false);
         // 用 with 只换 Scheme: 位置构造重建会静默丢掉 BaseUrl/AccountId/AccountKey 等 init-only 字段。
-        return credential.Scheme == LlmCredentialScheme.Bearer
+        return credential.Scheme == LlmCredentialScheme.Bearer && !credential.IsOAuthSubscription
             ? credential with { Scheme = LlmCredentialScheme.ApiKey }
             : credential;
     }
@@ -165,9 +173,8 @@ public sealed class AnthropicAdapter : LlmAdapter
         RequestBodyOverrides.Merge(payload, _requestBody);
         var credential = await ResolveCredentialAsync(cancellationToken).ConfigureAwait(false);
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/messages");
-        ApplyCredential(request, credential);
+        ApplyCredential(request, credential, IsOAuthCredential(credential));
         request.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
-        request.Headers.TryAddWithoutValidation("user-agent", AppIdentity.Default.UserAgent);
         request.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
         using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
         if (response.IsSuccessStatusCode)
@@ -188,12 +195,16 @@ public sealed class AnthropicAdapter : LlmAdapter
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         var credential = await ResolveCredentialAsync(cancellationToken).ConfigureAwait(false);
-        var payload = AnthropicWire.SerializeRequest(options, _requestBody);
+        var isOAuth = IsOAuthCredential(credential);
+        var payload = AnthropicWire.SerializeRequest(
+            options,
+            _requestBody,
+            prependClaudeCodeIdentity: isOAuth,
+            useClaudeCodeToolNames: isOAuth);
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/messages");
-        ApplyCredential(request, credential);
+        ApplyCredential(request, credential, isOAuth);
         request.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
-        request.Headers.TryAddWithoutValidation("user-agent", AppIdentity.Default.UserAgent);
         request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
 
         HttpResponseMessage response;
@@ -223,21 +234,39 @@ public sealed class AnthropicAdapter : LlmAdapter
             }
 
             var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            await foreach (var chunk in AnthropicSse.Translate(stream, cancellationToken))
+            Func<string, string>? mapToolName = isOAuth
+                ? name => AnthropicWire.FromClaudeCodeName(name, options.Tools, _warn)
+                : null;
+            await foreach (var chunk in AnthropicSse.Translate(stream, cancellationToken, mapToolName))
                 yield return chunk;
         }
     }
 
-    /** Anthropic 的 API Key 走 x-api-key, 账号登录令牌走 x-dsh-auth-token: 两种凭据的请求头不同。 */
-    private static void ApplyCredential(HttpRequestMessage request, LlmCredential credential)
+    // 判据只留一处且显式: 凭据来源在构造 LlmCredential 时标 IsOAuthSubscription,
+    // 不再按 token 前缀(sk-ant-oat)或 ExtraHeaders 里有没有 x-app 嗅探 ——
+    // 上游 token 格式一变, 嗅探会静默切换伪装头行为。
+    private static bool IsOAuthCredential(LlmCredential credential)
+        => credential.Scheme == LlmCredentialScheme.Bearer && credential.IsOAuthSubscription;
+
+    /** Applies x-api-key for standard API keys, x-dsh-auth-token for account tokens, or Claude Code OAuth bearer headers. */
+    private static void ApplyCredential(HttpRequestMessage request, LlmCredential credential, bool isOAuth = false)
     {
-        if (credential.Scheme == LlmCredentialScheme.DshAuthToken)
-            request.Headers.TryAddWithoutValidation(LlmCredential.DshAuthTokenHeader, credential.Token);
-        else
-            request.Headers.TryAddWithoutValidation("x-api-key", credential.Token);
+        credential.Apply(request);
+        if (isOAuth)
+        {
+            if (!request.Headers.Contains("anthropic-beta"))
+                request.Headers.TryAddWithoutValidation("anthropic-beta", OAuthBetaHeader);
+            if (!request.Headers.Contains("x-app"))
+                request.Headers.TryAddWithoutValidation("x-app", "cli");
+            if (!request.Headers.Contains("anthropic-dangerous-direct-browser-access"))
+                request.Headers.TryAddWithoutValidation("anthropic-dangerous-direct-browser-access", "true");
+            request.Headers.TryAddWithoutValidation("user-agent", ClaudeCodeUserAgent);
+            return;
+        }
+        if (!request.Headers.Contains("user-agent"))
+            request.Headers.TryAddWithoutValidation("user-agent", AppIdentity.Default.UserAgent);
     }
 
-    /** 凭据来源: 有注入的解析器就用它(账号令牌走 x-dsh-auth-token), 否则用构造时的 API Key。 */
     private async Task<LlmCredential> ResolveCredentialAsync(CancellationToken cancellationToken)
     {
         if (_resolveCredential is { } resolve)
@@ -246,7 +275,7 @@ public sealed class AnthropicAdapter : LlmAdapter
             throw new LlmException(new LlmFailure(
                 "Anthropic API key is missing",
                 LlmFailureCodes.MissingCredential));
-        return new LlmCredential(_apiKey, LlmCredentialScheme.Bearer);
+        return new LlmCredential(_apiKey, LlmCredentialScheme.ApiKey);
     }
 
     private LlmFailure BuildHttpFailure(HttpResponseMessage response, string rawResponse, LlmCredential credential)

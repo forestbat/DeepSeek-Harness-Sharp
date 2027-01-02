@@ -48,7 +48,9 @@ public sealed record OAuthAccountSlot(
     IReadOnlyDictionary<string, string>? Extra = null,
     OAuthDpopKey? DpopKey = null,
     long? CooldownUntilUnixMs = null,
-    long UpdatedAtUnixMs = 0)
+    long UpdatedAtUnixMs = 0,
+    /** Dynamically issued OAuth client_id (e.g. Sign-in with ChatGPT); distinct from AccountId. */
+    string? ClientId = null)
 {
     private bool PrintMembers(StringBuilder builder)
     {

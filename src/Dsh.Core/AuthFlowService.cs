@@ -135,6 +135,7 @@ public sealed class AuthFlowService : Service, IAuthFlowService, IDisposable
 
     public OAuthFlowSnapshot GetSnapshot(string providerId)
     {
+        providerId ??= "";
         OAuthProviderDescriptor? descriptor;
         OAuthFlowPhase phase;
         string? authorizeUrl;
@@ -166,7 +167,17 @@ public sealed class AuthFlowService : Service, IAuthFlowService, IDisposable
             failureCode = state?.FailureCode;
             failureDetail = state?.FailureDetail;
         }
-        var bucket = _store.ReadBucket(providerId);
+        // providerId 可能来自用户输入(/provider add 的名字、设置页输入框), 不合规时
+        // 视为"未登录"而不是抛 ArgumentException 打断调用方; 凭据存储那边保持严格校验。
+        OAuthProviderBucket? bucket;
+        try
+        {
+            bucket = string.IsNullOrWhiteSpace(providerId) ? null : _store.ReadBucket(providerId);
+        }
+        catch (ArgumentException)
+        {
+            bucket = null;
+        }
         IReadOnlyList<OAuthAccountSummary> accounts = bucket is null
             ? []
             : [.. bucket.Accounts.Select(slot => new OAuthAccountSummary(
@@ -327,7 +338,17 @@ public sealed class AuthFlowService : Service, IAuthFlowService, IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         await CancelAsync(providerId).ConfigureAwait(false);
         var provider = FindProvider(providerId);
-        var bucket = _store.ReadBucket(providerId);
+        // providerId 可能来自用户输入(/provider add 的名字、设置页输入框), 不合规时
+        // 视为"未登录"而不是抛 ArgumentException 打断调用方; 凭据存储那边保持严格校验。
+        OAuthProviderBucket? bucket;
+        try
+        {
+            bucket = string.IsNullOrWhiteSpace(providerId) ? null : _store.ReadBucket(providerId);
+        }
+        catch (ArgumentException)
+        {
+            bucket = null;
+        }
         if (bucket is not null)
         {
             var toRevoke = accountKey is null
@@ -340,7 +361,7 @@ public sealed class AuthFlowService : Service, IAuthFlowService, IDisposable
             if (provider is not null)
                 await NotifyProviderLogoutAsync(provider, toRevoke, cancellationToken).ConfigureAwait(false);
         }
-        var remaining = _store.ReadBucket(providerId);
+        var remaining = bucket is null ? null : _store.ReadBucket(providerId);
         ResetTransientState(providerId, remaining is { Accounts.Count: > 0 } ? OAuthFlowPhase.SignedIn : OAuthFlowPhase.SignedOut, null, null);
     }
 
