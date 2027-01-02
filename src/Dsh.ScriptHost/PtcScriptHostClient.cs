@@ -74,7 +74,7 @@ public sealed class PtcScriptHostClient
         var command = ResolveHostCommand();
         if (command is null)
             return new PtcRunOutcome(false, PtcFailureKinds.SandboxUnavailable, "the harness executable path is unavailable", null, null, "");
-        using var handle = await _subprocess.SpawnConfinedAsync(new SubprocessSpawnSpec
+        using var handle = await _subprocess.SpawnAsync(new SubprocessSpawnSpec
         {
             Argv = [command.Value.FileName, .. command.Value.Arguments],
             Cwd = _cwd,

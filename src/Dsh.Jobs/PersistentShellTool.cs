@@ -143,7 +143,7 @@ internal static class PersistentShellTool
                 shells.Reset(owner);
             var argv = dialect.StartArgv(CancellationToken.None);
             var cwd = owner.Session.WorkingDirectory ?? Environment.CurrentDirectory;
-            var handle = await subprocess.SpawnConfinedAsync(new SubprocessSpawnSpec
+            var handle = await subprocess.SpawnAsync(new SubprocessSpawnSpec
             {
                 Argv = argv,
                 Cwd = cwd,

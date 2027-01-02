@@ -10,7 +10,7 @@ namespace Dsh.Plugins.Sandbox;
 public sealed class ScriptExecutionPolicy(PluginExecutionEnvironment environment)
 {
     public Task<SubprocessHandle> SpawnAsync(SubprocessService subprocess, SubprocessSpawnSpec spec)
-        => environment.ReadSettings().SandboxEnabled ? subprocess.SpawnAsync(spec, StartAsync) : subprocess.SpawnAsync(spec);
+        => environment.ReadSettings().SandboxEnabled ? subprocess.SpawnAsync(spec, StartAsync) : Task.FromResult(subprocess.Spawn(spec));
 
     private Task<OwnedProcess> StartAsync(SubprocessSpawnSpec spec, string executable, string temporaryDirectory)
     {
