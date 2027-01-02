@@ -381,16 +381,15 @@ public sealed class ScriptPermissionBoundaryTests
         var outputPath = Path.Combine(fixture.Workspace, "pwsh-sandbox.txt");
         var result = await fixture.Execute("pwsh", new
         {
-            command = "Write-Output 'pwsh-sandbox-ok'; [IO.File]::WriteAllText('pwsh-sandbox.txt', 'written'); [IO.File]::ReadAllText('pwsh-sandbox.txt')",
+            command = "$cwd = [Environment]::CurrentDirectory; $location = (Get-Location).Path; if ([IO.Path]::GetFullPath($location) -ne [IO.Path]::GetFullPath($cwd)) { throw \"location=$location expected=$cwd\" }; Write-Output 'pwsh-sandbox-ok'; Set-Content -LiteralPath 'pwsh-sandbox.txt' -Value 'written'; $value = Get-Content -LiteralPath 'pwsh-sandbox.txt'; Remove-Item -LiteralPath 'pwsh-sandbox.txt'; Write-Output \"provider=$value\"",
             description = "Verify sandboxed pwsh output and write access",
             workdir = fixture.Workspace,
         });
         Assert.False(result.IsError, TextOf(result));
         var stdout = StdoutOf(result);
         Assert.True(stdout.Contains("pwsh-sandbox-ok", StringComparison.Ordinal), TextOf(result));
-        Assert.True(stdout.Contains("written", StringComparison.Ordinal), TextOf(result));
-        Assert.Equal("written", await File.ReadAllTextAsync(outputPath,
-            TestContext.Current.CancellationToken));
+        Assert.True(stdout.Contains("provider=written", StringComparison.Ordinal), TextOf(result));
+        Assert.False(File.Exists(outputPath), TextOf(result));
     }
 
     [Fact(Timeout = 120000)]

@@ -21,11 +21,13 @@ internal sealed class WindowsAclLease : IDisposable
     private static readonly Dictionary<GrantKey, PersistentEntry> PersistentGrants = [];
     private static readonly Dictionary<GrantKey, BatchPersistentEntry> PersistentBatchGrants = [];
     private static readonly List<BatchPersistentEntry> PersistentBatches = [];
+    private static readonly Dictionary<SharedGrantKey, SharedEntry> SharedGrants = [];
     private static readonly SecurityIdentifier RestrictedPackages = new("S-1-15-2-2");
     private readonly List<Entry> _entries = [];
     private readonly List<WindowsAclBatchResult> _batchEntries = [];
     private readonly List<PersistentEntry> _persistentUsed = [];
     private readonly List<BatchPersistentEntry> _persistentBatchesUsed = [];
+    private readonly List<SharedEntry> _sharedUsed = [];
     private readonly SecurityIdentifier _sid;
     private readonly bool _persistent;
     private bool _disposed;
@@ -77,6 +79,11 @@ internal sealed class WindowsAclLease : IDisposable
         foreach (var entry in plan.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (entry.Ancestor)
+            {
+                GrantAncestor(entry, cancellationToken);
+                continue;
+            }
             if (entry.Directory && !entry.Ephemeral && !entry.Writable
                 && Entry.HasRestrictedPackageReadFor(entry.Path, _sid))
                 continue;
@@ -156,6 +163,37 @@ internal sealed class WindowsAclLease : IDisposable
         }
     }
 
+    private void GrantAncestor(WindowsAclPlanEntry entry, CancellationToken cancellationToken)
+    {
+        var key = new GrantKey(entry.Path, entry.Access, entry.DeniedAccess, entry.Directory, entry.Writable);
+        var sharedKey = new SharedGrantKey(key, _sid.Value);
+        lock (AclGate)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (SharedGrants.TryGetValue(sharedKey, out var existing))
+            {
+                existing.Users++;
+                _sharedUsed.Add(existing);
+                return;
+            }
+            var aclEntry = new Entry(entry.Path, persistent: false);
+            try
+            {
+                aclEntry.GrantUnderLock(_sid, entry.Access, entry.DeniedAccess, entry.Directory, entry.Writable,
+                    inheritToChildren: false, cancellationToken);
+            }
+            catch (Exception error) when (error is UnauthorizedAccessException
+                or System.ComponentModel.Win32Exception { NativeErrorCode: 5 })
+            {
+                // Non-elevated hosts cannot stamp ancestors such as C:\Users; keep the rest of the sandbox usable.
+                return;
+            }
+            var record = new SharedEntry(sharedKey, aclEntry);
+            SharedGrants.Add(sharedKey, record);
+            _sharedUsed.Add(record);
+        }
+    }
+
     private void Grant(string path, int access, int deniedAccess, bool directory, bool writable,
         bool ephemeral, bool inheritToChildren, CancellationToken cancellationToken, bool durable = false)
     {
@@ -207,6 +245,7 @@ internal sealed class WindowsAclLease : IDisposable
         _disposed = true;
         List<Exception>? failures = null;
         RestoreBatchResults(_batchEntries.AsEnumerable().Reverse(), ref failures);
+        ReleaseShared(ref failures);
         for (var index = _entries.Count - 1; index >= 0; index--)
         {
             try { _entries[index].Remove(_sid); }
@@ -232,6 +271,7 @@ internal sealed class WindowsAclLease : IDisposable
         {
             List<Exception>? removeFailures = null;
             RestoreBatchResults(_batchEntries.AsEnumerable().Reverse(), ref removeFailures);
+            ReleaseShared(ref removeFailures);
             for (var index = _entries.Count - 1; index >= 0; index--)
             {
                 try { _entries[index].Remove(_sid); }
@@ -306,6 +346,14 @@ internal sealed class WindowsAclLease : IDisposable
     }
 
     private readonly record struct GrantKey(string Path, int Access, int DeniedAccess, bool Directory, bool Writable);
+    private readonly record struct SharedGrantKey(GrantKey Grant, string Sid);
+
+    private sealed class SharedEntry(SharedGrantKey key, Entry entry)
+    {
+        public SharedGrantKey Key { get; } = key;
+        public Entry Entry { get; } = entry;
+        public int Users { get; set; } = 1;
+    }
 
     private sealed class PersistentEntry(GrantKey key, Entry entry)
     {
@@ -320,6 +368,23 @@ internal sealed class WindowsAclLease : IDisposable
         public WindowsAclBatchResult Result { get; } = result;
         public WindowsAclUsnCursor? UsnCursor { get; } = usnCursor;
         public int Users { get; set; } = 1;
+    }
+
+    private void ReleaseShared(ref List<Exception>? failures)
+    {
+        lock (AclGate)
+        {
+            for (var index = _sharedUsed.Count - 1; index >= 0; index--)
+            {
+                var record = _sharedUsed[index];
+                if (--record.Users > 0)
+                    continue;
+                SharedGrants.Remove(record.Key);
+                try { record.Entry.RemoveUnderLock(record.Entry.GrantedSid); }
+                catch (Exception exception) { (failures ??= []).Add(exception); }
+            }
+            _sharedUsed.Clear();
+        }
     }
 
     private sealed class WritableLabel(byte[]? original)
