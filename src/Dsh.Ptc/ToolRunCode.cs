@@ -43,7 +43,7 @@ public sealed class ToolRunCode
     private ToolDefinition BuildRunCodeDefinition() => new()
     {
         Name = ToolName,
-        Description = $"{Description}\n{PtcSdkRenderer.BatchingInstructions}",
+        Description = $"{Description}{SubprocessService.ScriptPermissionsNotice}\n{PtcSdkRenderer.BatchingInstructions}",
         Parameters = BuildParameters(),
         Output = new ToolOutputDefinition(BuildOutputSchema(), RenderRunCode),
         Execute = ExecuteRunCodeAsync,

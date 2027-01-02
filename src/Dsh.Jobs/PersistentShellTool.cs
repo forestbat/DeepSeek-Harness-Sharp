@@ -111,7 +111,7 @@ internal static class PersistentShellTool
         PersistentShellDialect Dialect,
         PersistentShellSettings Settings,
         ShellRegistry Shells,
-        Func<IAgent, Task<PersistentShell>> GetShell)
+        Func<IAgent, ToolRunContext, Task<PersistentShell>> GetShell)
     {
         public string ResetMessage => $"The persistent {Dialect.ShellLabel} shell was reset; the next {Dialect.ShellLabel} call starts from the workspace with a fresh current directory and environment.";
 
@@ -134,7 +134,7 @@ internal static class PersistentShellTool
         var shells = new ShellRegistry();
         var effect = ctx.Effect(() => (Action)(() => shells.Dispose()), $"{dialect.PackageLabel} shell cleanup");
 
-        async Task<PersistentShell> GetOrCreateShell(IAgent owner)
+        async Task<PersistentShell> GetOrCreateShell(IAgent owner, ToolRunContext exec)
         {
             var existing = shells.Get(owner);
             if (existing is not null && !existing.Handle.Done.IsCompleted)
@@ -151,7 +151,7 @@ internal static class PersistentShellTool
                 Stdout = new SubprocessCollect(Math.Max(MinStdoutCaptureBytes, settings.MaxOutputChars * StdoutBytesPerChar), null),
                 Stderr = new SubprocessCollect(StderrCaptureBytes, null),
                 KeepStandardInputOpen = true,
-            });
+            }, exec);
             var shell = new PersistentShell { Handle = handle, Cursor = 0 };
             shells.Set(owner, shell);
             owner.Ctx.Effect(() => (Action)(() => shells.Reset(owner)), $"{dialect.PackageLabel} owner cache cleanup");
@@ -162,7 +162,7 @@ internal static class PersistentShellTool
         var registration = tools.Register(new ToolDefinition
         {
             Name = dialect.ToolName,
-            Description = settings.Description,
+            Description = settings.Description + SubprocessService.ScriptPermissionsNotice,
             Parameters = new JsonObject
             {
                 ["type"] = "object",
@@ -200,7 +200,7 @@ internal static class PersistentShellTool
         try
         {
             exec.Signal.ThrowIfCancellationRequested();
-            return await ExecuteCommand(context, owner, command, exec.Signal);
+            return await ExecuteCommand(context, owner, command, exec);
         }
         finally
         {
@@ -208,9 +208,10 @@ internal static class PersistentShellTool
         }
     }
 
-    private static async Task<string> ExecuteCommand(CommandContext context, IAgent owner, string command, CancellationToken upstream)
+    private static async Task<string> ExecuteCommand(CommandContext context, IAgent owner, string command, ToolRunContext exec)
     {
-        var shell = await context.GetShell(owner);
+        var upstream = exec.Signal;
+        var shell = await context.GetShell(owner, exec);
         var marker = MakeMarkers(context.Dialect.ShellLabel);
         var wrapped = context.Dialect.WrapCommand(command, marker);
         var budget = TimeSpan.FromMilliseconds(context.Settings.TimeoutMs);
