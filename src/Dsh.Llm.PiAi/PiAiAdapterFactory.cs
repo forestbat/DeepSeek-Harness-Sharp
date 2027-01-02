@@ -17,8 +17,6 @@ public sealed class PiAiAdapterFactory(
     ReasoningEffortsCache reasoningEfforts,
     Func<HttpMessageHandler>? handlerFactory = null) : ILlmAdapterFactory
 {
-    private const string DelegatedCredentialSentinel = "oauth-delegated";
-
     private sealed record CopilotRequestHints(string Initiator, bool HasVision);
 
     private static readonly AsyncLocal<CopilotRequestHints?> ActiveCopilotHints = new();
@@ -67,37 +65,37 @@ public sealed class PiAiAdapterFactory(
                 baseUrl,
                 isAntigravity ? "antigravity" : "gemini-cli",
                 models,
-                http,
-                async ct => await authFlows.ResolveValidCredentialAsync(provider.ProviderId, cancellationToken: ct).ConfigureAwait(false)
-                    ?? throw new LlmException(new LlmFailure(
-                        $"No active OAuth credential is available for '{provider.ProviderId}'.",
-                        LlmFailureCodes.AccountSignInRequired)));
+                http);
         }
 
         if (string.Equals(provider.ProviderId, PiAiCatalog.AnthropicId, StringComparison.OrdinalIgnoreCase))
         {
             var http = CreateOAuthHttpClient(provider.ProviderId, authFlows, baseUrl);
-            return new AnthropicAdapter(provider.ProviderId, baseUrl, null, modelIds, http, reasoningEfforts: reasoningEfforts, resolveCredential: resolveCredential);
+            return new AnthropicAdapter(provider.ProviderId, baseUrl, null, modelIds, http, reasoningEfforts: reasoningEfforts, resolveCredential: resolveCredential, warn: Warn);
         }
 
-        var useResponses = string.Equals(provider.ApiStyle, ProviderApiStyles.Responses, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(preset?.ApiStyle, ProviderApiStyles.Responses, StringComparison.OrdinalIgnoreCase);
+        // 显式 ApiStyle 优先: 用户写了 chat-completions 就不被预设改成 Responses;
+        // 只有没写风格时才用预设兜底。
+        var useResponses = provider.ApiStyle is { Length: > 0 } explicitStyle
+            ? string.Equals(explicitStyle, ProviderApiStyles.Responses, StringComparison.OrdinalIgnoreCase)
+            : string.Equals(preset?.ApiStyle, ProviderApiStyles.Responses, StringComparison.OrdinalIgnoreCase);
 
         if (string.Equals(preset?.Wire, ProviderTypes.AnthropicMessages, StringComparison.OrdinalIgnoreCase))
         {
             var anthropicHttp = CreateOAuthHttpClient(provider.ProviderId, authFlows, baseUrl);
-            return new AnthropicAdapter(provider.ProviderId, baseUrl, provider.ApiKey, modelIds, anthropicHttp, reasoningEfforts: reasoningEfforts, resolveCredential: resolveCredential);
+            return new AnthropicAdapter(provider.ProviderId, baseUrl, provider.ApiKey, modelIds, anthropicHttp, reasoningEfforts: reasoningEfforts, resolveCredential: resolveCredential, warn: Warn);
         }
 
         var openAiHttp = CreateOAuthHttpClient(provider.ProviderId, authFlows, baseUrl);
         return new OpenAiCompatibleAdapter(
             provider.ProviderId,
             baseUrl,
-            DelegatedCredentialSentinel,
+            provider.ApiKey,
             models,
             openAiHttp,
             useResponses: useResponses,
-            reasoningEfforts: reasoningEfforts);
+            reasoningEfforts: reasoningEfforts,
+            resolveCredential: resolveCredential);
     }
 
     private PiAiMultiProtocolAdapter CreateCopilotAdapter(
@@ -116,27 +114,30 @@ public sealed class PiAiAdapterFactory(
             [.. modelIds.Where(id => id.StartsWith("claude-", StringComparison.OrdinalIgnoreCase))],
             anthropicHttp,
             reasoningEfforts: reasoningEfforts,
-            resolveCredential: resolveCredential);
+            resolveCredential: resolveCredential,
+            warn: Warn);
 
         var chatHttp = CreateOAuthHttpClient(provider.ProviderId, authFlows, baseUrl, ConfigureCopilotRequest, finishNormalizing: true);
         var chatAdapter = new OpenAiCompatibleAdapter(
             provider.ProviderId,
             baseUrl,
-            DelegatedCredentialSentinel,
+            null,
             [.. models.Where(m => !m.Id.StartsWith("claude-", StringComparison.OrdinalIgnoreCase) && !UsesCopilotResponses(m.Id))],
             chatHttp,
             useResponses: false,
-            reasoningEfforts: reasoningEfforts);
+            reasoningEfforts: reasoningEfforts,
+            resolveCredential: resolveCredential);
 
         var responsesHttp = CreateOAuthHttpClient(provider.ProviderId, authFlows, baseUrl, ConfigureCopilotRequest);
         var responsesAdapter = new OpenAiCompatibleAdapter(
             provider.ProviderId,
             baseUrl,
-            DelegatedCredentialSentinel,
+            null,
             [.. models.Where(m => UsesCopilotResponses(m.Id))],
             responsesHttp,
             useResponses: true,
-            reasoningEfforts: reasoningEfforts);
+            reasoningEfforts: reasoningEfforts,
+            resolveCredential: resolveCredential);
 
         return new PiAiMultiProtocolAdapter(
             provider.ProviderId,
@@ -170,7 +171,8 @@ public sealed class PiAiAdapterFactory(
             inner,
             defaultBaseUrl,
             configureRequest,
-            rewriteBody: rewriteBody);
+            rewriteBody: rewriteBody,
+            logWarn: Warn);
         return new HttpClient(oauthHandler);
     }
 
@@ -182,7 +184,9 @@ public sealed class PiAiAdapterFactory(
         {
             if (System.Text.Json.Nodes.JsonNode.Parse(body) is not System.Text.Json.Nodes.JsonObject root)
                 return null;
-            if (string.Equals(root["project"]?.GetValue<string>(), slot.ProjectId, StringComparison.Ordinal))
+            if (root["project"] is System.Text.Json.Nodes.JsonValue projectValue
+                && projectValue.TryGetValue<string>(out var currentProject)
+                && string.Equals(currentProject, slot.ProjectId, StringComparison.Ordinal))
                 return null;
             root["project"] = slot.ProjectId;
             return System.Text.Encoding.UTF8.GetBytes(root.ToJsonString());
@@ -203,17 +207,18 @@ public sealed class PiAiAdapterFactory(
             ?? throw new LlmException(new LlmFailure(
                 $"No active OAuth credential is available for '{providerId}'.",
                 LlmFailureCodes.AccountSignInRequired));
-        IReadOnlyDictionary<string, string>? extraHeaders = string.Equals(providerId, PiAiCatalog.AnthropicId, StringComparison.OrdinalIgnoreCase)
-            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["x-app"] = "cli" }
-            : null;
         return new LlmCredential(slot.AccessToken, LlmCredentialScheme.Bearer)
         {
             BaseUrl = slot.BaseUrl,
             AccountId = slot.AccountId,
             AccountKey = slot.AccountKey,
-            ExtraHeaders = extraHeaders,
+            // Anthropic 订阅令牌需要 Claude Code 客户端身份头; 用显式标志表达,
+            // 不再往 ExtraHeaders 塞 x-app 让适配器靠嗅探头部判定。
+            IsOAuthSubscription = string.Equals(providerId, PiAiCatalog.AnthropicId, StringComparison.OrdinalIgnoreCase),
         };
     }
+
+    private void Warn(string message) => ctx.LoggerFor("llm-piai").Warn("%s", message);
 
     private static void CaptureCopilotHints(GenerateOptions options)
     {

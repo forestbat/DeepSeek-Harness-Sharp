@@ -26,8 +26,12 @@ public static class OAuthPkce
         return left.Length == right.Length && CryptographicOperations.FixedTimeEquals(left, right);
     }
 
-    /** Extracts a single non-empty query parameter value from a URL query string. */
-    internal static string? TryGetSingleQueryParameter(string query, string name)
+    /**
+     * Extracts a single non-empty query parameter value from a URL query string.
+     * A repeated key returns null: ambiguous callback parameters (code/state/client_id)
+     * must be rejected rather than silently taking the first occurrence.
+     */
+    public static string? TryGetSingleQueryParameter(string query, string name)
     {
         string? found = null;
         foreach (var pair in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))

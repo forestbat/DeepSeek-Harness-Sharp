@@ -83,15 +83,8 @@ public sealed class GoogleAiUltraOAuthProvider(
 
         ui.ReportProgress("Exchanging authorization code with DPoP proof...");
         var jti = Base64Url.EncodeToString(SHA256.HashData(Encoding.UTF8.GetBytes(capture.Code)));
-        var exchangeProof = OAuthDpop.CreateProof(
-            dpopKey,
-            "POST",
-            TokenUrl,
-            issuedAt: _clock.GetUtcNow(),
-            jti: jti);
-
         using var http = PiAiOAuthHttp.CreateClient(handlerFactory);
-        var response = await PostDpopTokenAsync(
+        var (response, loginNonce) = await PostDpopTokenWithRetryAsync(
             http,
             clientId,
             clientCredential,
@@ -101,26 +94,30 @@ public sealed class GoogleAiUltraOAuthProvider(
                 new("code_verifier", verifier),
                 new("redirect_uri", callbackServer.RedirectUri),
             ],
-            exchangeProof,
+            dpopKey,
+            initialNonce: null,
+            jti: jti,
             cancellationToken).ConfigureAwait(false);
 
         if ((int)response.Status < 200 || (int)response.Status >= 300 || response.Json is not { } json)
             throw DescribeTokenFailure(response.Status, response.Json, "Google sign-in failed");
 
-        var accessToken = PiAiOAuthHttp.RequireString(json, "access_token", ProviderId);
-        var refreshToken = PiAiOAuthHttp.RequireString(json, "refresh_token", ProviderId);
-        var grantedScope = PiAiOAuthHttp.ReadString(json, "scope") ?? "";
+        var accessToken = OAuthDeviceFlow.RequireString(json, "access_token", ProviderId);
+        var refreshToken = OAuthDeviceFlow.RequireString(json, "refresh_token", ProviderId);
+        var grantedScope = OAuthDeviceFlow.ReadString(json, "scope") ?? "";
         if (!grantedScope.Split(' ', StringSplitOptions.RemoveEmptyEntries).Contains(QuotaScope, StringComparer.Ordinal))
             throw new OAuthException(OAuthFailure.AccessDenied, ProviderId, "Google grant omitted required AI Ultra quota scope.");
 
-        var idToken = PiAiOAuthHttp.RequireString(json, "id_token", ProviderId);
+        var idToken = OAuthDeviceFlow.RequireString(json, "id_token", ProviderId);
         var email = ValidateIdTokenAndExtractEmail(idToken, clientId, nonce);
-        var expiresIn = PiAiOAuthHttp.ReadLong(json, "expires_in") ?? 3599L;
+        var expiresIn = OAuthDeviceFlow.ReadLong(json, "expires_in") ?? 3599L;
         var extra = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             [ExtraClientIdKey] = clientId,
             [ExtraClientSecretKey] = clientCredential,
         };
+        if (loginNonce is { Length: > 0 })
+            extra[ExtraDpopNonceKey] = loginNonce;
         var accountKey = !string.IsNullOrWhiteSpace(request.AccountKey)
             ? request.AccountKey
             : !string.IsNullOrWhiteSpace(email) ? email : $"google-ultra-{Guid.NewGuid():N}";
@@ -152,60 +149,31 @@ public sealed class GoogleAiUltraOAuthProvider(
         }
 
         slot.Extra.TryGetValue(ExtraDpopNonceKey, out var dpopNonce);
-        DateTimeOffset? serverTime = null;
         using var http = PiAiOAuthHttp.CreateClient(handlerFactory);
-
-        TokenPostResult? result = null;
-        for (var attempt = 0; attempt < 3; attempt++)
-        {
-            var proof = OAuthDpop.CreateProof(
-                slot.DpopKey,
-                "POST",
-                TokenUrl,
-                nonce: dpopNonce,
-                issuedAt: serverTime ?? _clock.GetUtcNow());
-
-            result = await PostDpopTokenAsync(
-                http,
-                clientId,
-                clientCredential,
-                [
-                    new("grant_type", "refresh_token"),
-                    new("refresh_token", slot.RefreshToken),
-                ],
-                proof,
-                cancellationToken).ConfigureAwait(false);
-
-            var error = PiAiOAuthHttp.ReadString(result.Json, "error");
-            if (string.Equals(error, "use_dpop_nonce", StringComparison.Ordinal)
-                && result.DpopNonce is { Length: > 0 } nextNonce
-                && !string.Equals(dpopNonce, nextNonce, StringComparison.Ordinal))
-            {
-                dpopNonce = nextNonce;
-                continue;
-            }
-            if (string.Equals(error, "invalid_dpop_proof", StringComparison.Ordinal)
-                && serverTime is null
-                && result.ServerDate is { } headerDate)
-            {
-                serverTime = headerDate;
-                continue;
-            }
-            break;
-        }
+        var (result, latestNonce) = await PostDpopTokenWithRetryAsync(
+            http,
+            clientId,
+            clientCredential,
+            [
+                new("grant_type", "refresh_token"),
+                new("refresh_token", slot.RefreshToken),
+            ],
+            slot.DpopKey,
+            dpopNonce,
+            jti: null,
+            cancellationToken).ConfigureAwait(false);
 
         if (result is null || (int)result.Status < 200 || (int)result.Status >= 300 || result.Json is not { } json)
         {
-            var errCode = PiAiOAuthHttp.ReadString(result?.Json, "error");
+            var errCode = OAuthDeviceFlow.ReadString(result?.Json, "error");
             if (errCode is "invalid_grant" or "unauthorized_client" || result?.Status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 throw new OAuthException(OAuthFailure.Expired, ProviderId, "Google AI Ultra session expired; sign in again.");
             throw DescribeTokenFailure(result?.Status ?? HttpStatusCode.InternalServerError, result?.Json, "Google token refresh failed");
         }
 
-        var accessToken = PiAiOAuthHttp.RequireString(json, "access_token", ProviderId);
-        var expiresIn = PiAiOAuthHttp.ReadLong(json, "expires_in") ?? 3599L;
+        var accessToken = OAuthDeviceFlow.RequireString(json, "access_token", ProviderId);
+        var expiresIn = OAuthDeviceFlow.ReadLong(json, "expires_in") ?? 3599L;
         var updatedExtra = new Dictionary<string, string>(slot.Extra, StringComparer.Ordinal);
-        var latestNonce = result.DpopNonce ?? dpopNonce;
         if (latestNonce is { Length: > 0 })
             updatedExtra[ExtraDpopNonceKey] = latestNonce;
 
@@ -233,6 +201,7 @@ public sealed class GoogleAiUltraOAuthProvider(
         return (clientId.Trim(), clientCredential.Trim());
     }
 
+    // id_token 只取自 TLS 的 token 响应, 这里不验签; iss/aud/nonce/exp 校验是纵深防御, 不是安全边界。
     private string? ValidateIdTokenAndExtractEmail(string idToken, string expectedClientId, string expectedNonce)
     {
         var iss = OAuthJwt.TryGetStringClaim(idToken, "iss");
@@ -240,7 +209,8 @@ public sealed class GoogleAiUltraOAuthProvider(
         var nonce = OAuthJwt.TryGetStringClaim(idToken, "nonce");
         var exp = OAuthJwt.TryGetLongClaim(idToken, "exp") ?? 0L;
         var issuerOk = iss is "https://accounts.google.com" or "accounts.google.com";
-        var notExpired = DateTimeOffset.FromUnixTimeSeconds(exp) > _clock.GetUtcNow().AddSeconds(-60);
+        var notExpired = exp is > 0 and < 253402300800L
+            && DateTimeOffset.FromUnixTimeSeconds(exp) > _clock.GetUtcNow().AddSeconds(-60);
         if (!issuerOk
             || !string.Equals(aud, expectedClientId, StringComparison.Ordinal)
             || !string.Equals(nonce, expectedNonce, StringComparison.Ordinal)
@@ -249,6 +219,55 @@ public sealed class GoogleAiUltraOAuthProvider(
             throw new OAuthException(OAuthFailure.Protocol, ProviderId, "Google ID token failed validation.");
         }
         return OAuthJwt.TryGetStringClaim(idToken, "email");
+    }
+
+
+    /// <summary>
+    /// 登录与刷新共用的 DPoP token POST: RFC 9449 允许服务器以 400 use_dpop_nonce + DPoP-Nonce
+    /// 要求带 nonce 重试, 也可因时钟偏差返回 invalid_dpop_proof + Date 校正后重试。
+    /// </summary>
+    private async Task<(TokenPostResult Result, string? Nonce)> PostDpopTokenWithRetryAsync(
+        HttpClient http,
+        string clientId,
+        string clientCredential,
+        IReadOnlyList<KeyValuePair<string, string>> parameters,
+        OAuthDpopKey key,
+        string? initialNonce,
+        string? jti,
+        CancellationToken cancellationToken)
+    {
+        var dpopNonce = initialNonce;
+        DateTimeOffset? serverTime = null;
+        TokenPostResult? result = null;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var proof = OAuthDpop.CreateProof(
+                key,
+                "POST",
+                TokenUrl,
+                nonce: dpopNonce,
+                issuedAt: serverTime ?? _clock.GetUtcNow(),
+                jti: jti);
+            result = await PostDpopTokenAsync(http, clientId, clientCredential, parameters, proof, cancellationToken)
+                .ConfigureAwait(false);
+            var error = OAuthDeviceFlow.ReadString(result.Json, "error");
+            if (string.Equals(error, "use_dpop_nonce", StringComparison.Ordinal)
+                && result.DpopNonce is { Length: > 0 } nextNonce
+                && !string.Equals(dpopNonce, nextNonce, StringComparison.Ordinal))
+            {
+                dpopNonce = nextNonce;
+                continue;
+            }
+            if (string.Equals(error, "invalid_dpop_proof", StringComparison.Ordinal)
+                && serverTime is null
+                && result.ServerDate is { } headerDate)
+            {
+                serverTime = headerDate;
+                continue;
+            }
+            break;
+        }
+        return (result!, result!.DpopNonce ?? dpopNonce);
     }
 
     private async Task<TokenPostResult> PostDpopTokenAsync(
@@ -310,7 +329,7 @@ public sealed class GoogleAiUltraOAuthProvider(
 
     private OAuthException DescribeTokenFailure(HttpStatusCode status, JsonElement? json, string prefix)
     {
-        var err = PiAiOAuthHttp.ReadString(json, "error");
+        var err = OAuthDeviceFlow.ReadString(json, "error");
         return new OAuthException(OAuthFailure.Protocol, ProviderId, err is { Length: > 0 } ? $"{prefix}: {err}" : $"{prefix} (HTTP {(int)status}).");
     }
 

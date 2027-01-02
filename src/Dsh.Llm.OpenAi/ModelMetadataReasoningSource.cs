@@ -12,7 +12,8 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
     private static readonly TimeSpan RefreshCooldown = TimeSpan.FromSeconds(10);
 
     private readonly string _baseUrl;
-    private readonly string _apiKey;
+    private readonly string? _apiKey;
+    private readonly Func<CancellationToken, Task<LlmCredential>>? _resolveCredential;
     private readonly HttpClient _http;
     private readonly OpenRouterProviderRouting? _routing;
     private readonly BackgroundRefreshGate _gate = new(RefreshCooldown);
@@ -32,12 +33,31 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
     private long _failedAt;
     private volatile IReadOnlyList<string> _modelIds = [];
 
-    public ModelMetadataReasoningSource(string baseUrl, string apiKey, HttpClient http, OpenRouterProviderRouting? routing = null)
+    public ModelMetadataReasoningSource(
+        string baseUrl,
+        string? apiKey,
+        HttpClient http,
+        OpenRouterProviderRouting? routing = null,
+        Func<CancellationToken, Task<LlmCredential>>? resolveCredential = null)
     {
         _baseUrl = baseUrl.TrimEnd('/');
         _apiKey = apiKey;
         _http = http;
         _routing = routing;
+        _resolveCredential = resolveCredential;
+    }
+
+    /** 凭据按需解析(OAuth 订阅令牌会刷新/轮换); 无解析器时用静态 API key。 */
+    private async Task ApplyCredentialAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (_resolveCredential is { } resolve)
+        {
+            var credential = await resolve(cancellationToken).ConfigureAwait(false);
+            credential.Apply(request);
+            return;
+        }
+        if (!string.IsNullOrWhiteSpace(_apiKey))
+            request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_apiKey}");
     }
 
     public LlmModelReasoningInfo? ReasoningFor(string model)
@@ -122,7 +142,7 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
             {
                 Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json"),
             };
-            request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_apiKey}");
+            await ApplyCredentialAsync(request, cancellationToken).ConfigureAwait(false);
             using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
             var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             return response.IsSuccessStatusCode ? null : ParseDeclaredLimit(body);
@@ -215,7 +235,7 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
     public async Task RefreshAsync(CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/models");
-        request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_apiKey}");
+        await ApplyCredentialAsync(request, cancellationToken).ConfigureAwait(false);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(ProbeTimeout);
         using var response = await _http.SendAsync(request, timeout.Token).ConfigureAwait(false);
@@ -257,7 +277,7 @@ public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
         {
             var path = string.Join('/', model.Trim('/').Split('/').Select(Uri.EscapeDataString));
             using var request = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/models/{path}/endpoints");
-            request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_apiKey}");
+            await ApplyCredentialAsync(request, CancellationToken.None).ConfigureAwait(false);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken.None);
             timeout.CancelAfter(ProbeTimeout);
             using var response = await _http.SendAsync(request, timeout.Token).ConfigureAwait(false);

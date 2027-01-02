@@ -46,7 +46,7 @@ public sealed class Plugin : IDshPlugin
             authFlows.RegisterProvider(new OpenAiCodexOAuthProvider(handlerFactory)),
             authFlows.RegisterProvider(new OpenAiChatGptOAuthProvider(store, handlerFactory)),
             authFlows.RegisterProvider(new AnthropicOAuthProvider(handlerFactory)),
-            authFlows.RegisterProvider(new GitHubCopilotOAuthProvider(handlerFactory)),
+            authFlows.RegisterProvider(new GitHubCopilotOAuthProvider(handlerFactory, logWarn: message => ctx.LoggerFor("llm-piai").Warn("%s", message))),
             authFlows.RegisterProvider(new OpenRouterOAuthProvider(handlerFactory)),
             authFlows.RegisterProvider(CreateKimiCodingProvider(handlerFactory)),
             authFlows.RegisterProvider(CreateXaiProvider(handlerFactory)),

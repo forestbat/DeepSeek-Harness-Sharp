@@ -29,6 +29,7 @@ public sealed class AnthropicAdapter : LlmAdapter
     private readonly ReasoningEffortsCache _effortsCache;
     private readonly JsonObject? _requestBody;
     private readonly bool _modelsOnly;
+    private readonly Action<string>? _warn;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, BackgroundRefreshGate> _probeGates =
         new(StringComparer.Ordinal);
 
@@ -42,7 +43,8 @@ public sealed class AnthropicAdapter : LlmAdapter
         ReasoningEffortsCache? reasoningEfforts = null,
         Func<CancellationToken, Task<LlmCredential>>? resolveCredential = null,
         JsonObject? requestBody = null,
-        bool modelsOnly = false)
+        bool modelsOnly = false,
+        Action<string>? warn = null)
     {
         ProviderInfo = new LlmProviderInfo(providerId, "Anthropic");
         _baseUrl = baseUrl.TrimEnd('/');
@@ -54,6 +56,7 @@ public sealed class AnthropicAdapter : LlmAdapter
         _effortsCache = reasoningEfforts ?? new ReasoningEffortsCache(null);
         _requestBody = requestBody;
         _modelsOnly = modelsOnly;
+        _warn = warn;
         if (metadataSource is not null)
         {
             _metadataSource = metadataSource;
@@ -77,12 +80,15 @@ public sealed class AnthropicAdapter : LlmAdapter
         ConnectionCredentialAsync,
         RequestBody: _requestBody);
 
-    /** Messages API 的联网搜索按 x-api-key 提交 API key: 把适配器内部回退用的 Bearer 换成 ApiKey 方案。 */
+    /**
+     * Messages API 的联网搜索按 x-api-key 提交 API key: 把适配器内部回退用的 Bearer 换成 ApiKey 方案。
+     * OAuth 订阅令牌不换: 它不是 API key, 塞进 x-api-key 只会得到 401, 保持 Bearer 原样交给上层。
+     */
     private async Task<LlmCredential> ConnectionCredentialAsync(CancellationToken cancellationToken)
     {
         var credential = await ResolveCredentialAsync(cancellationToken).ConfigureAwait(false);
         // 用 with 只换 Scheme: 位置构造重建会静默丢掉 BaseUrl/AccountId/AccountKey 等 init-only 字段。
-        return credential.Scheme == LlmCredentialScheme.Bearer
+        return credential.Scheme == LlmCredentialScheme.Bearer && !credential.IsOAuthSubscription
             ? credential with { Scheme = LlmCredentialScheme.ApiKey }
             : credential;
     }
@@ -228,16 +234,19 @@ public sealed class AnthropicAdapter : LlmAdapter
             }
 
             var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            Func<string, string>? mapToolName = isOAuth ? name => AnthropicWire.FromClaudeCodeName(name, options.Tools) : null;
+            Func<string, string>? mapToolName = isOAuth
+                ? name => AnthropicWire.FromClaudeCodeName(name, options.Tools, _warn)
+                : null;
             await foreach (var chunk in AnthropicSse.Translate(stream, cancellationToken, mapToolName))
                 yield return chunk;
         }
     }
 
+    // 判据只留一处且显式: 凭据来源在构造 LlmCredential 时标 IsOAuthSubscription,
+    // 不再按 token 前缀(sk-ant-oat)或 ExtraHeaders 里有没有 x-app 嗅探 ——
+    // 上游 token 格式一变, 嗅探会静默切换伪装头行为。
     private static bool IsOAuthCredential(LlmCredential credential)
-        => credential.Scheme == LlmCredentialScheme.Bearer
-            && (credential.Token.Contains("sk-ant-oat", StringComparison.Ordinal)
-                || credential.ExtraHeaders?.ContainsKey("x-app") is true);
+        => credential.Scheme == LlmCredentialScheme.Bearer && credential.IsOAuthSubscription;
 
     /** Applies x-api-key for standard API keys, x-dsh-auth-token for account tokens, or Claude Code OAuth bearer headers. */
     private static void ApplyCredential(HttpRequestMessage request, LlmCredential credential, bool isOAuth = false)

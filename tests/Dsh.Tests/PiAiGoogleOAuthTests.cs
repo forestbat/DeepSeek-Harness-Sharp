@@ -23,7 +23,7 @@ public sealed class PiAiGoogleOAuthTests
         using var core = new Dsh.Core.Plugin(Dsh.Core.Plugin.Core).Apply(ctx, null);
         var authFlows = ctx.Get<IAuthFlowService>(IAuthFlowService.ServiceName)!;
         var now = new DateTimeOffset(2026, 10, 15, 12, 0, 0, TimeSpan.Zero);
-        var clock = new FixedClock(now);
+        var clock = new ManualClock(now);
         var cancellationToken = TestContext.Current.CancellationToken;
 
         const string sampleClientId = "sample-desktop-client-id.apps.googleusercontent.com";
@@ -41,11 +41,17 @@ public sealed class PiAiGoogleOAuthTests
             {
                 var dpopJwt = req.Headers["DPoP"];
                 var parts = dpopJwt.Split('.');
-                var payload = JsonDocument.Parse(Base64UrlDecode(parts[1])).RootElement;
+                var payload = JsonDocument.Parse(Base64Url.DecodeFromChars(parts[1])).RootElement;
                 var bodyPairs = ParseForm(req.Body ?? "");
                 if (bodyPairs["grant_type"] == "authorization_code")
                 {
                     capturedExchangeJti = payload.GetProperty("jti").GetString();
+                    if (!payload.TryGetProperty("nonce", out var loginNonce) || loginNonce.GetString() != "login-nonce-1")
+                    {
+                        var nonceRes = GoogleStubHandler.Json(HttpStatusCode.BadRequest, """{"error":"use_dpop_nonce"}""");
+                        nonceRes.Headers.TryAddWithoutValidation("DPoP-Nonce", "login-nonce-1");
+                        return nonceRes;
+                    }
                     return GoogleStubHandler.Json(HttpStatusCode.OK, new JsonObject
                     {
                         ["access_token"] = "ultra-sample-val-1",
@@ -116,7 +122,7 @@ public sealed class PiAiGoogleOAuthTests
                 if (id == PiAiCatalog.GoogleAiUltraId && authFlows.GetSnapshot(id).AuthorizeUrl is { } url)
                 {
                     capturedAuthorizeUrl = url;
-                    handler.NextNonce = PiAiOAuthHttp.ExtractSingleQuery(new Uri(url).Query, "nonce") ?? "";
+                    handler.NextNonce = OAuthPkce.TryGetSingleQueryParameter(new Uri(url).Query, "nonce") ?? "";
                 }
             };
 
@@ -125,8 +131,8 @@ public sealed class PiAiGoogleOAuthTests
                 new OAuthFlowLoginRequest(ClientId: sampleClientId, ClientSecret: sampleClientCred),
                 (_, _, _, _) =>
                 {
-                    var state = PiAiOAuthHttp.ExtractSingleQuery(new Uri(capturedAuthorizeUrl!).Query, "state");
-                    var redirect = PiAiOAuthHttp.ExtractSingleQuery(new Uri(capturedAuthorizeUrl!).Query, "redirect_uri");
+                    var state = OAuthPkce.TryGetSingleQueryParameter(new Uri(capturedAuthorizeUrl!).Query, "state");
+                    var redirect = OAuthPkce.TryGetSingleQueryParameter(new Uri(capturedAuthorizeUrl!).Query, "redirect_uri");
                     return Task.FromResult<string?>($"{redirect}?code=google-auth-code-1&state={state}");
                 },
                 cancellationToken);
@@ -150,7 +156,7 @@ public sealed class PiAiGoogleOAuthTests
         Assert.Equal("nonce-step-2", refreshed.Extra!["dpop_nonce"]);
         Assert.Equal(3, refreshCalls);
 
-        // Verify PiAiGoogleInteractionsAdapter sends stateless payload (no DPoP header on inference endpoint) and skips unsigned thought on foreign tool turn
+        // Verify PiAiGoogleInteractionsAdapter sends stateless payload with DPoP proof on inference endpoint and skips unsigned thought on foreign tool turn
         var factory = new PiAiAdapterFactory(
             ctx,
             OutboundProxy.FromContext(ctx),
@@ -276,8 +282,8 @@ public sealed class PiAiGoogleOAuthTests
                 new OAuthFlowLoginRequest(ClientId: agClientId, ClientSecret: agClientCred),
                 (_, _, _, _) =>
                 {
-                    var state = PiAiOAuthHttp.ExtractSingleQuery(new Uri(capturedUrl!).Query, "state");
-                    var redirect = PiAiOAuthHttp.ExtractSingleQuery(new Uri(capturedUrl!).Query, "redirect_uri");
+                    var state = OAuthPkce.TryGetSingleQueryParameter(new Uri(capturedUrl!).Query, "state");
+                    var redirect = OAuthPkce.TryGetSingleQueryParameter(new Uri(capturedUrl!).Query, "redirect_uri");
                     return Task.FromResult<string?>($"{redirect}?code=ag-code-1&state={state}");
                 },
                 cancellationToken);
@@ -343,6 +349,39 @@ public sealed class PiAiGoogleOAuthTests
         Assert.IsType<FinishReason.ToolCalls>(chunks.OfType<StreamChunk.Finish>().Single().Reason);
     }
 
+
+    [Fact]
+    public async Task GoogleProviders_MissingClientCredentials_ThrowConfiguration()
+    {
+        var ui = new NullPromptUi();
+        var ultra = new GoogleAiUltraOAuthProvider();
+        var ultraError = await Assert.ThrowsAsync<OAuthException>(() =>
+            ultra.LoginAsync(ui, new OAuthFlowLoginRequest(), TestContext.Current.CancellationToken));
+        Assert.Equal(OAuthFailure.Configuration, ultraError.Failure);
+
+        var antigravity = new GoogleCloudCodeAssistOAuthProvider(GoogleCloudCodeAssistOAuthProvider.AntigravityDefaults);
+        var agError = await Assert.ThrowsAsync<OAuthException>(() =>
+            antigravity.LoginAsync(ui, new OAuthFlowLoginRequest(), TestContext.Current.CancellationToken));
+        Assert.Equal(OAuthFailure.Configuration, agError.Failure);
+    }
+
+    [Fact]
+    public void GoogleGeminiCli_DescriptorSmoke()
+    {
+        var provider = new GoogleCloudCodeAssistOAuthProvider(GoogleCloudCodeAssistOAuthProvider.GeminiCliDefaults);
+        Assert.Equal(PiAiCatalog.GoogleGeminiCliId, provider.Descriptor.ProviderId);
+        Assert.False(provider.Descriptor.BuiltInClientCredentials);
+    }
+
+    private sealed class NullPromptUi : IOAuthFlowUi
+    {
+        public void ShowAuthorizationUrl(string authorizeUrl, string? redirectUri = null) { }
+        public void ShowDeviceCode(string userCode, string verificationUri, DateTimeOffset? expiresAt = null, string? verificationUriComplete = null) { }
+        public void ReportProgress(string message) { }
+        public Task<string?> PromptAsync(string message, bool isSecret = false, string? placeholder = null, CancellationToken cancellationToken = default)
+            => Task.FromResult<string?>(null);
+    }
+
     private static string CreateGoogleIdToken(string clientId, string nonce, string email, DateTimeOffset now)
     {
         var header = Base64Url.EncodeToString("""{"alg":"none","typ":"JWT"}"""u8);
@@ -369,14 +408,6 @@ public sealed class PiAiGoogleOAuthTests
         return map;
     }
 
-    private static byte[] Base64UrlDecode(string segment)
-    {
-        var padded = segment.Replace('-', '+').Replace('_', '/');
-        var mod = padded.Length % 4;
-        if (mod > 0)
-            padded += new string('=', 4 - mod);
-        return Convert.FromBase64String(padded);
-    }
 
     private sealed record StubReq(string Method, string Url, Dictionary<string, string> Headers, string? Body);
 
@@ -407,8 +438,4 @@ public sealed class PiAiGoogleOAuthTests
         }
     }
 
-    private sealed class FixedClock(DateTimeOffset initial) : TimeProvider
-    {
-        public override DateTimeOffset GetUtcNow() => initial;
-    }
 }

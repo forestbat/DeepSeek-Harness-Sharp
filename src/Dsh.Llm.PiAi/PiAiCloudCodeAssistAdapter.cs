@@ -12,7 +12,13 @@ namespace Dsh.Llm.PiAi;
  */
 public sealed class PiAiCloudCodeAssistAdapter : LlmAdapter
 {
+    // 降级说明: ToolCallBlock 没有签名字段, functionCall part 上的 thoughtSignature 无法保留,
+    // 回放时只能用 skip_thought_signature_validator 哨兵, 不是签名已保留。
     private const string SkipThoughtSignatureSentinel = "skip_thought_signature_validator";
+
+    /// <summary>请求体里的 project 占位符: 真实 project 由 OAuth handler 按最终选中的账号填入,
+    /// 避免适配器与 handler 各解析一次凭据导致 body 用 A 账号、token 用 B 账号。</summary>
+    internal const string ProjectPlaceholder = "__dsh_cloud_code_project__";
 
     private static readonly IReadOnlyList<string> StandardEfforts = ["low", "medium", "high"];
 
@@ -21,7 +27,6 @@ public sealed class PiAiCloudCodeAssistAdapter : LlmAdapter
     private readonly string _clientUserAgent;
     private readonly IReadOnlyList<ProviderModelSpec> _models;
     private readonly HttpClient _http;
-    private readonly Func<CancellationToken, Task<OAuthAccountSlot>>? _resolveSlot;
 
     public PiAiCloudCodeAssistAdapter(
         string providerId,
@@ -29,8 +34,7 @@ public sealed class PiAiCloudCodeAssistAdapter : LlmAdapter
         string baseUrl,
         string clientUserAgent,
         IReadOnlyList<ProviderModelSpec>? models = null,
-        HttpClient? httpClient = null,
-        Func<CancellationToken, Task<OAuthAccountSlot>>? resolveSlot = null)
+        HttpClient? httpClient = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(providerId);
         _providerId = providerId;
@@ -43,7 +47,6 @@ public sealed class PiAiCloudCodeAssistAdapter : LlmAdapter
         _clientUserAgent = clientUserAgent;
         _models = models ?? [];
         _http = httpClient ?? new HttpClient();
-        _resolveSlot = resolveSlot;
         ProviderInfo = new LlmProviderInfo(providerId, displayName);
     }
 
@@ -77,11 +80,7 @@ public sealed class PiAiCloudCodeAssistAdapter : LlmAdapter
         GenerateOptions options,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var slot = _resolveSlot is not null
-            ? await _resolveSlot(cancellationToken).ConfigureAwait(false)
-            : null;
-        var projectId = slot?.ProjectId;
-        var payload = BuildRequestJson(options, projectId, _clientUserAgent);
+        var payload = BuildRequestJson(options, ProjectPlaceholder, _clientUserAgent);
         using var request = new HttpRequestMessage(HttpMethod.Post, _endpointUrl)
         {
             Content = new StringContent(payload, Encoding.UTF8, "application/json"),
@@ -112,7 +111,7 @@ public sealed class PiAiCloudCodeAssistAdapter : LlmAdapter
             {
                 var raw = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 throw new LlmException(
-                    PiAiOAuthHttp.BuildGoogleHttpFailure(response, raw, "Cloud Code Assist error"),
+                    LlmHttpFailure.FromResponse(response, raw, "Cloud Code Assist error"),
                     new Exception(raw));
             }
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
