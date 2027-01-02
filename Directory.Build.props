@@ -31,4 +31,9 @@
   <ItemGroup>
     <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
   </ItemGroup>
+  <Import Project="$(MSBuildThisFileDirectory)artifacts\sharpts-toolchain.props" Condition="Exists('$(MSBuildThisFileDirectory)artifacts\sharpts-toolchain.props')" />
+  <PropertyGroup>
+    <SharpTSVersion Condition="'$(SharpTSVersion)' == ''">1.0.12</SharpTSVersion>
+    <RestoreAdditionalProjectSources Condition="'$(SharpTSCommit)' != ''">$(RestoreAdditionalProjectSources);$(MSBuildThisFileDirectory)artifacts/sharpts-feed</RestoreAdditionalProjectSources>
+  </PropertyGroup>
 </Project>

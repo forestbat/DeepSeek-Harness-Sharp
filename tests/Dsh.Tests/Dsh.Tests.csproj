@@ -29,7 +29,7 @@
     </PackageReference>
     <PackageReference Include="xunit.v3" Version="4.0.3" />
     <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.4.0" />
-    <PackageReference Include="SharpTS" Version="1.0.12" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
+    <PackageReference Include="SharpTS" Version="$(SharpTSVersion)" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
   </ItemGroup>
 
   <ItemGroup>

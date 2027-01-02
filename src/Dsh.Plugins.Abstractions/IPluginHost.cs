@@ -18,10 +18,11 @@ public interface IPluginHostFactory
     IPluginHost Create(string package, Context context);
 }
 
-/** Optional worker bridge for event subscriptions whose notification pipeline lives in the host. */
-public interface IPluginHostRemoteEvents
+/** Optional worker bridge for callbacks whose pipeline lives in the host. */
+public interface IPluginHostRemoteCalls
 {
     IDisposable RegisterEventDispatcher(Func<string, string, Task<string>> dispatch);
+    IDisposable RegisterCallbackDispatcher(Func<string, string, Task<string>> dispatch);
 }
 
 public sealed record PluginToolDefinition(

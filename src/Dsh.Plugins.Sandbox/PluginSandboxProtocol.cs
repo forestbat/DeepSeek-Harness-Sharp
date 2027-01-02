@@ -19,6 +19,7 @@ internal static class PluginSandboxMethods
     internal const string Log = "sandbox/log";
     internal const string ToolCallback = "sandbox/toolCallback";
     internal const string Event = "sandbox/event";
+    internal const string Callback = "sandbox/callback";
     internal const int MaximumFrameBytes = PluginHostOperations.MaximumFrameBytes;
     internal const int MaximumTools = PluginHostOperations.MaximumTools;
     internal const int MaximumPendingRequests = 16;
@@ -43,6 +44,7 @@ public sealed record PluginSandboxHostCall(string Package, string? Invocation, s
 public sealed record PluginSandboxToolCallbackRequest(string Package, int ToolId, string Kind, JsonElement Arguments,
     JsonElement? Value = null, JsonElement? Execution = null, JsonElement? Result = null);
 public sealed record PluginSandboxEventRequest(string Package, string EventName, string PayloadJson);
+public sealed record PluginSandboxCallbackRequest(string Package, string Operation, string PayloadJson);
 public sealed record PluginSandboxLog(string Package, int Level, string Message);
 public sealed record PluginSandboxAck(bool Success = true);
 
@@ -59,6 +61,7 @@ public sealed record PluginSandboxAck(bool Success = true);
 [JsonSerializable(typeof(PluginSandboxHostCall))]
 [JsonSerializable(typeof(PluginSandboxToolCallbackRequest))]
 [JsonSerializable(typeof(PluginSandboxEventRequest))]
+[JsonSerializable(typeof(PluginSandboxCallbackRequest))]
 [JsonSerializable(typeof(PluginSandboxLog))]
 [JsonSerializable(typeof(PluginSandboxAck))]
 // JSON-RPC 外壳本身也要这两样: 错误数据与原始 JSON 载荷, 缺了会让应答序列化失败并把连接带走。

@@ -436,15 +436,16 @@ public static class TypeScriptPluginBuilder
             ["artifact"] = "Plugin.dll",
             ["inject"] = new JsonArray([.. package.Inject.Select(value => JsonValue.Create(value))]),
             ["directCapabilities"] = new JsonArray([.. directCapabilities.Select(value => JsonValue.Create(value))]),
-            ["toolchain"] = new JsonObject
-            {
-                ["compiler"] = toolchain.CompilerSlug,
-                ["compilerSha256"] = toolchain.CompilerSha256,
-                ["hostingAbstractionsSha256"] = toolchain.HostingAbstractionsSha256,
-                ["pinnedCommit"] = SharpTsToolchain.PinnedCommit,
-                ["sdk"] = SharpTsToolchain.PinnedSdk,
-                ["verified"] = toolchain.Verified,
-            },
+        ["toolchain"] = new JsonObject
+        {
+            ["compiler"] = toolchain.CompilerSlug,
+            ["compilerSha256"] = toolchain.CompilerSha256,
+            ["hostingAbstractionsSha256"] = toolchain.HostingAbstractionsSha256,
+            ["commit"] = SharpTsToolchain.Commit,
+            ["version"] = SharpTsToolchain.Version,
+            ["sdk"] = SharpTsToolchain.BuildSdk,
+            ["verified"] = toolchain.Verified,
+        },
         };
         if (package.ClientEntry is not null)
             manifest["clientEntry"] = Path.GetFileName(package.ClientEntry);

@@ -1,8 +1,9 @@
+using System.Reflection;
 using System.Security.Cryptography;
 
 namespace Dsh.Plugins.TypeScript.Build;
 
-/** Pinned SharpTS compiler build used for production TypeScript plugin compilation. */
+/** Result of comparing a SharpTS compiler directory with the toolchain metadata generated at build time. */
 public sealed record SharpTsToolchainCheck(
     string CompilerSlug,
     string CompilerSha256,
@@ -19,20 +20,21 @@ public sealed record SharpTsToolchainCheck(
             Path.GetFileName(compiler),
             compilerHash,
             companionHash,
-            string.Equals(compilerHash, SharpTsToolchain.CompilerSha256, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(companionHash, SharpTsToolchain.HostingAbstractionsSha256, StringComparison.OrdinalIgnoreCase));
+            SharpTsToolchain.Matches(compilerHash, companionHash));
     }
 }
 
+/** Toolchain provenance embedded from the SharpTS NuGet package selected by fetch-sharpts-toolchain.ps1. */
 public static class SharpTsToolchain
 {
-    /** GitHub main commit verified for hosted TypeScript plugin compilation. */
-    public const string PinnedCommit = "5c627a3fdcc1748c3052eaf3e6f0fd64b155688c";
+    public static string? Commit => Metadata("SharpTSCommit");
+    public static string? Version => Metadata("SharpTSVersion");
+    public static string? BuildSdk => Metadata("SharpTSBuildSdk");
+    public static string? CompilerSha256 => Metadata("SharpTSCompilerSha256");
+    public static string? HostingAbstractionsSha256 => Metadata("SharpTSHostingAbstractionsSha256");
 
-    /** .NET SDK used to build the pinned SharpTS toolchain. */
-    public const string PinnedSdk = "10.0.405";
-    public const string CompilerSha256 = "2C197F70DEC80AEE8A531DC0355C5E025FB3CFE24D2AF328D63C0FA803720582";
-    public const string HostingAbstractionsSha256 = "14294AF1E520C820B521D7EBEB9D4A0B3058FB35693ADE02DFF2856CD830CEFF";
+    private static bool HasMetadata
+        => CompilerSha256 is not null && HostingAbstractionsSha256 is not null;
 
     public static string CompanionPath(string compilerPath)
         => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(compilerPath))!, "SharpTS.Hosting.Abstractions.dll");
@@ -43,14 +45,34 @@ public static class SharpTsToolchain
         return Convert.ToHexString(SHA256.HashData(stream));
     }
 
+    internal static bool Matches(string compilerHash, string? companionHash)
+        => HasMetadata
+            && string.Equals(compilerHash, CompilerSha256, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(companionHash, HostingAbstractionsSha256, StringComparison.OrdinalIgnoreCase);
+
     public static void RequireVerified(SharpTsToolchainCheck check)
     {
         if (check.Verified)
             return;
+        if (!HasMetadata)
+            throw new InvalidOperationException(
+                "SharpTS compiler is not verified because this build has no SharpTS toolchain metadata. "
+                + "Run scripts/fetch-sharpts-toolchain.ps1 to provision the latest SharpTS main NuGet package, "
+                + "or pass --allow-unverified-compiler only to build against an explicitly untrusted compiler.");
+        var identity = string.Join(", ", new[]
+        {
+            Commit is null ? null : $"commit {Commit}",
+            Version is null ? null : $"version {Version}",
+            BuildSdk is null ? null : $".NET SDK {BuildSdk}",
+        }.Where(part => part is not null));
         throw new InvalidOperationException(
-            $"SharpTS compiler is not the pinned toolchain build ({PinnedCommit}, .NET SDK {PinnedSdk}): "
+            $"SharpTS compiler is not the provisioned toolchain build ({identity}): "
             + $"expected SharpTS.dll SHA-256 {CompilerSha256}, got {check.CompilerSha256}; "
             + $"expected SharpTS.Hosting.Abstractions.dll SHA-256 {HostingAbstractionsSha256}, got {check.HostingAbstractionsSha256 ?? "missing"}. "
-            + "Pass --allow-unverified-compiler only to build against an explicitly untrusted compiler.");
+            + "Run scripts/fetch-sharpts-toolchain.ps1 to refresh the toolchain, or pass --allow-unverified-compiler only to build against an explicitly untrusted compiler.");
     }
+
+    private static string? Metadata(string key)
+        => typeof(SharpTsToolchain).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(attribute => string.Equals(attribute.Key, key, StringComparison.Ordinal))?.Value;
 }

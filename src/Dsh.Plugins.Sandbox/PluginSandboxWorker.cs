@@ -138,6 +138,7 @@ internal static class PluginSandboxWorker
             (PluginSandboxMethods.Invoke, (Func<PluginSandboxInvokeRequest, CancellationToken, Task<JsonElement>>)InvokeAsync),
             (PluginSandboxMethods.ToolCallback, (Func<PluginSandboxToolCallbackRequest, CancellationToken, Task<JsonElement>>)ToolCallbackAsync),
             (PluginSandboxMethods.Event, (Func<PluginSandboxEventRequest, CancellationToken, Task<string>>)EventAsync),
+            (PluginSandboxMethods.Callback, (Func<PluginSandboxCallbackRequest, CancellationToken, Task<string>>)CallbackAsync),
         ];
 
         public async Task<PluginSandboxReady> ReadyAsync(PluginSandboxAck request, CancellationToken cancellationToken)
@@ -290,6 +291,16 @@ internal static class PluginSandboxWorker
                     throw new InvalidOperationException("Plugin package is not loaded.");
             cancellationToken.ThrowIfCancellationRequested();
             return package.Host.DispatchEventAsync(request.EventName, request.PayloadJson);
+        }
+
+        private Task<string> CallbackAsync(PluginSandboxCallbackRequest request, CancellationToken cancellationToken)
+        {
+            LoadedPackage package;
+            lock (_gate)
+                if (!_packages.TryGetValue(request.Package, out package!))
+                    throw new InvalidOperationException("Plugin package is not loaded.");
+            cancellationToken.ThrowIfCancellationRequested();
+            return package.Host.DispatchCallbackAsync(request.Operation, request.PayloadJson);
         }
 
         private async Task LoadCoreAsync(PluginSandboxLoadRequest request, CancellationToken cancellationToken)

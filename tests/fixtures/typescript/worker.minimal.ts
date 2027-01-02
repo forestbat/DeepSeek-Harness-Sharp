@@ -22,6 +22,18 @@ export default definePlugin({
     }
     return next();
   });
+  ctx.commands.register({
+    name: "worker-cmd",
+    description: "Run a command through the sandboxed TypeScript plugin",
+    input: { hint: "<text>" },
+    handler: (invocation: any) => {
+      const providers = ctx.llm.listProviders();
+      return {
+        kind: "success",
+        text: "worker-cmd:" + String(invocation.rawInput || "") + ":" + String(providers.length),
+      };
+    },
+  });
   ctx.tools.register(defineTool({
     name: "worker_echo",
     description: "Echo text through a sandboxed compiled TypeScript plugin",

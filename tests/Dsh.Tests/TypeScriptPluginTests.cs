@@ -570,7 +570,8 @@ namespace Dsh.Tests;
                 await File.ReadAllTextAsync(result.ManifestPath, TestContext.Current.CancellationToken)))
             {
                 var toolchain = manifestDocument.RootElement.GetProperty("toolchain");
-                Assert.Equal(SharpTsToolchain.PinnedCommit, toolchain.GetProperty("pinnedCommit").GetString());
+                Assert.Equal(SharpTsToolchain.Commit, toolchain.GetProperty("commit").GetString());
+                Assert.Equal(SharpTsToolchain.Version, toolchain.GetProperty("version").GetString());
                 Assert.Equal(SharpTsToolchain.Sha256(compiler), toolchain.GetProperty("compilerSha256").GetString());
                 var capabilities = manifestDocument.RootElement.GetProperty("directCapabilities")
                     .EnumerateArray().Select(item => item.GetString()).ToArray();
@@ -892,7 +893,14 @@ namespace Dsh.Tests;
             Assert.Equal("worker host file", await Run("worker_fs_read", new { path = input }));
             var direct = await Run("worker_direct_fs", new { path = input });
             Assert.DoesNotContain("worker host file", direct);
+            var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
+            var commandExecution = await commands.Execute(agent, "/worker-cmd hello",
+                TestContext.Current.CancellationToken);
+            var commandResult = Assert.IsType<CommandResult.Success>(commandExecution!.Result);
+            Assert.StartsWith("worker-cmd: hello:", commandResult.Text);
+            Assert.NotNull(commands.Find(agent, "worker-cmd"));
             await activation.DeactivateAsync();
+            Assert.Null(commands.Find(agent, "worker-cmd"));
             Assert.Null(tools.Get("worker_echo"));
         }
         finally { TempTree.Delete(root); }
@@ -948,8 +956,11 @@ namespace Dsh.Tests;
     {
         var check = new SharpTsToolchainCheck("SharpTS.dll", "unexpected", null, Verified: false);
         var error = Assert.Throws<InvalidOperationException>(() => SharpTsToolchain.RequireVerified(check));
-        Assert.Contains(SharpTsToolchain.PinnedCommit, error.Message);
-        Assert.Contains(SharpTsToolchain.CompilerSha256, error.Message);
+        Assert.Contains("SharpTS compiler", error.Message);
+        if (SharpTsToolchain.CompilerSha256 is { } compilerSha256)
+            Assert.Contains(compilerSha256, error.Message);
+        else
+            Assert.Contains("fetch-sharpts-toolchain.ps1", error.Message);
     }
 
     private static bool CommandExists(string command)

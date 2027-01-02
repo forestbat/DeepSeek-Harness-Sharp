@@ -70,6 +70,7 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     private readonly List<SharpTSHostedError> _errors = [];
     private IDisposable? _settingsSchema;
     private IDisposable? _remoteEvents;
+    private IDisposable? _remoteCallbacks;
     private Func<bool>? _settingsChangedSubscription;
     private ISharpTSHostedRuntime? _runtime;
     private Func<string, string>? _dispatch;
@@ -128,8 +129,11 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             if (Volatile.Read(ref _dispatch) is null)
                 throw new RuntimeException("PLUGIN_TS_BRIDGE_MISSING",
                     $"TypeScript plugin {_package} did not call HostBridge.initialize; the bundle is not a DSH TypeScript plugin.");
-            if (_host is IPluginHostRemoteEvents remote)
+            if (_host is IPluginHostRemoteCalls remote)
+            {
                 _remoteEvents = remote.RegisterEventDispatcher(DispatchRemoteEventAsync);
+                _remoteCallbacks = remote.RegisterCallbackDispatcher(DispatchRemoteCallbackAsync);
+            }
             ThrowIfErrors("initialize");
             RequireDirectCapabilities();
             _settingsChangedSubscription = _context.OnAsync<PluginHostSettingsChangedNotification>(
@@ -577,8 +581,9 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
 
     private string ListLlmProviders()
     {
-        var service = _context.Get("llm", strict: false)
-            ?? throw MissingService("llm");
+        var service = _context.Get("llm", strict: false);
+        if (service is null)
+            return ForwardHostCall("host.llm.providers", "{}");
         var method = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .SingleOrDefault(candidate => candidate.Name == "ListProviders"
                 && candidate.GetParameters().Length == 0)
@@ -603,8 +608,9 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         var sessionId = document.RootElement.TryGetProperty("sessionId", out var sessionProperty)
             ? sessionProperty.GetString()
             : null;
-        var service = _context.Get("llm", strict: false)
-            ?? throw MissingService("llm");
+        var service = _context.Get("llm", strict: false);
+        if (service is null)
+            return ForwardHostCall("host.llm.models", payloadJson);
         var method = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .SingleOrDefault(candidate => candidate.Name == "ListModels"
                 && candidate.GetParameters().Length == 2
@@ -633,8 +639,9 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         var sessionId = document.RootElement.TryGetProperty("sessionId", out var sessionProperty)
             ? sessionProperty.GetString()
             : null;
-        var service = _context.Get("llm", strict: false)
-            ?? throw MissingService("llm");
+        var service = _context.Get("llm", strict: false);
+        if (service is null)
+            return ForwardHostCall("host.llm.resolve", payloadJson);
         var method = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .SingleOrDefault(candidate => candidate.Name == "ResolveModelInfo"
                 && candidate.GetParameters().Length == 3
@@ -652,45 +659,38 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
 
     private string RegisterLlmAdapter(string payloadJson)
     {
+        if (_context.Get<LlmRuntime>(LlmRuntime.ServiceName, false) is null)
+            return ForwardHostLlmAdapter(payloadJson);
         using var document = JsonDocument.Parse(payloadJson);
-        var root = document.RootElement;
-        if (!root.TryGetProperty("providers", out var providersProperty)
-            || providersProperty.ValueKind != JsonValueKind.Array)
-            return ErrorJson("llm.registerAdapter requires providers");
-        var providers = providersProperty.EnumerateArray()
-            .Where(item => item.ValueKind == JsonValueKind.String)
-            .Select(item => item.GetString() ?? "")
-            .Where(item => item.Length > 0)
-            .ToList();
-        if (providers.Count == 0)
-            return ErrorJson("llm.registerAdapter requires at least one provider");
-        var adapterId = root.TryGetProperty("adapterId", out var idProperty) ? idProperty.GetString() : null;
-        if (string.IsNullOrWhiteSpace(adapterId))
-            return ErrorJson("llm.registerAdapter requires an adapterId");
-        var providerId = providers[0];
-        var providerName = providerId;
-        if (root.TryGetProperty("providerInfo", out var info) && info.ValueKind == JsonValueKind.Object)
-        {
-            providerId = StringProperty(info, "id") ?? providerId;
-            providerName = StringProperty(info, "name") ?? providerName;
-        }
-        var service = _context.Get<LlmRuntime>(LlmRuntime.ServiceName, false)
-            ?? throw MissingService("llm");
-        var adapter = new TypeScriptLlmAdapter(this, adapterId, providerId,
-            new LlmProviderInfo(providerId, providerName));
-        var registration = service.RegisterAdapter(providers, adapter);
+        var registration = TypeScriptLlmRegistration.Register(_context, document.RootElement,
+            (operation, payload) => SendGuestOperationAsync(operation, payload, CancellationToken.None));
         var handle = Interlocked.Increment(ref _nextService);
         lock (_sync)
             _services[handle] = registration;
         return new JsonObject { ["ok"] = true, ["handle"] = handle }.ToJsonString();
     }
 
-    private static string? StringProperty(JsonElement element, string name)
-        => element.ValueKind == JsonValueKind.Object
-            && element.TryGetProperty(name, out var property)
-            && property.ValueKind == JsonValueKind.String
-                ? property.GetString()
-                : null;
+    private string ForwardHostLlmAdapter(string payloadJson)
+    {
+        var response = ForwardHostCall("host.llm.registerAdapter", payloadJson);
+        using var document = JsonDocument.Parse(response);
+        var root = document.RootElement;
+        if (!root.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+            return ErrorJson(root.TryGetProperty("error", out var error)
+                ? error.GetString() ?? "llm.registerAdapter failed"
+                : "llm.registerAdapter failed");
+        var remoteHandle = root.TryGetProperty("handle", out var handleProperty) && handleProperty.TryGetInt32(out var parsed)
+            ? parsed
+            : throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "llm.registerAdapter returned no handle.");
+        var handle = Interlocked.Increment(ref _nextService);
+        lock (_sync)
+        {
+            _services[handle] = new DelegateDisposable(() =>
+                ForwardHostCall("host.llm.unregisterAdapter",
+                    new JsonObject { ["handle"] = remoteHandle }.ToJsonString()));
+        }
+        return new JsonObject { ["ok"] = true, ["handle"] = handle }.ToJsonString();
+    }
 
     private async Task<JsonElement> SendGuestOperationAsync(string operation, JsonObject payload,
         CancellationToken cancellationToken)
@@ -709,312 +709,49 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
                 : default;
     }
 
-    private sealed class TypeScriptLlmAdapter(
-        TypeScriptPluginRuntime runtime,
-        string adapterId,
-        string provider,
-        LlmProviderInfo providerInfo) : LlmAdapter
-    {
-        public override LlmProviderInfo ProviderInfo => providerInfo;
-
-        public override ResolvedRetryPolicy ProviderRetryPolicy
-            => ResolvedRetryPolicy.Resolve(null, "plugin llm adapter");
-
-        public override IReadOnlyList<LlmModelInfo> ListModels()
-        {
-            var result = runtime.CallGuestOperation(LlmAdapterListModelsOperation, new JsonObject
-            {
-                ["adapterId"] = adapterId,
-                ["provider"] = provider,
-            });
-            var models = new List<LlmModelInfo>();
-            if (result.ValueKind != JsonValueKind.Array)
-                return models;
-            foreach (var item in result.EnumerateArray())
-            {
-                if (item.ValueKind != JsonValueKind.Object)
-                    continue;
-                var id = StringProperty(item, "id") ?? "";
-                models.Add(new LlmModelInfo(
-                    StringProperty(item, "provider") ?? provider,
-                    id,
-                    StringProperty(item, "name") ?? id,
-                    StringProperty(item, "description"),
-                    StringArray(item, "inputModalities")));
-            }
-            return models;
-        }
-
-        public override LlmResolvedModelInfo? ResolveModel(string model)
-        {
-            var result = runtime.CallGuestOperation(LlmAdapterResolveModelOperation, new JsonObject
-            {
-                ["adapterId"] = adapterId,
-                ["provider"] = provider,
-                ["model"] = model,
-            });
-            if (result.ValueKind != JsonValueKind.Object)
-                return null;
-            var id = StringProperty(result, "id") ?? model;
-            var name = StringProperty(result, "name") ?? id;
-            return new LlmResolvedModelInfo(
-                StringProperty(result, "provider") ?? provider,
-                id,
-                name,
-                StringProperty(result, "description"),
-                StringArray(result, "inputModalities"),
-                IntProperty(result, "contextWindow"),
-                IntProperty(result, "defaultMaxTokens"),
-                Reasoning(result),
-                StringProperty(result, "systemPromptUpdate"),
-                StringProperty(result, "toolUpdate"));
-        }
-
-        public override async IAsyncEnumerable<StreamChunk> Stream(GenerateOptions options,
-            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            var payload = SerializeOptions(options);
-            payload["adapterId"] = adapterId;
-            var result = await runtime.SendGuestOperationAsync(LlmAdapterStreamOperation, payload, cancellationToken)
-                .ConfigureAwait(false);
-            if (result.ValueKind != JsonValueKind.Array)
-                yield break;
-            foreach (var item in result.EnumerateArray())
-            {
-                var chunk = DshJson.Deserialize<StreamChunk>(item);
-                if (chunk is not null)
-                    yield return chunk;
-            }
-        }
-
-        private static JsonObject SerializeOptions(GenerateOptions options)
-        {
-            var payload = new JsonObject
-            {
-                ["provider"] = options.Provider,
-                ["model"] = options.Model,
-                ["messages"] = DshJson.ToNode(options.Messages),
-            };
-            if (options.ReasoningEffort is { } effort)
-                payload["reasoningEffort"] = effort.Value;
-            if (options.System is { } system)
-                payload["system"] = system;
-            if (options.Tools is { } tools)
-                payload["tools"] = DshJson.ToNode(tools);
-            if (options.Temperature is { } temperature)
-                payload["temperature"] = temperature;
-            if (options.MaxTokens is { } maxTokens)
-                payload["maxTokens"] = maxTokens;
-            if (options.Stop is { } stop)
-                payload["stop"] = new JsonArray(stop.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray());
-            if (options.SessionId is { } sessionId)
-                payload["sessionId"] = sessionId.Value;
-            if (options.Purpose is { } purpose)
-                payload["purpose"] = purpose.ToString();
-            return payload;
-        }
-
-        private static IReadOnlyList<string>? StringArray(JsonElement element, string name)
-        {
-            if (!element.TryGetProperty(name, out var property) || property.ValueKind != JsonValueKind.Array)
-                return null;
-            return [.. property.EnumerateArray()
-                .Where(item => item.ValueKind == JsonValueKind.String)
-                .Select(item => item.GetString() ?? "")];
-        }
-
-        private static int? IntProperty(JsonElement element, string name)
-            => element.TryGetProperty(name, out var property)
-                && property.ValueKind == JsonValueKind.Number
-                && property.TryGetInt32(out var value)
-                    ? value
-                    : null;
-
-        private static LlmModelReasoningInfo? Reasoning(JsonElement element)
-        {
-            if (!element.TryGetProperty("reasoning", out var reasoning) || reasoning.ValueKind != JsonValueKind.Object)
-                return null;
-            var efforts = new List<LlmReasoningEffortInfo>();
-            if (reasoning.TryGetProperty("efforts", out var list) && list.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var effort in list.EnumerateArray())
-                {
-                    var id = StringProperty(effort, "id");
-                    if (id is null)
-                        continue;
-                    efforts.Add(new LlmReasoningEffortInfo(
-                        ReasoningEffortId.Create(id),
-                        StringProperty(effort, "name") ?? id,
-                        StringProperty(effort, "description")));
-                }
-            }
-            if (efforts.Count == 0)
-                return null;
-            var defaultEffort = StringProperty(reasoning, "defaultEffort");
-            return new LlmModelReasoningInfo(efforts,
-                defaultEffort is null ? null : ReasoningEffortId.Create(defaultEffort));
-        }
-    }
-
     private string RegisterCommand(string payloadJson)
     {
+        if (_context.Get("commands", strict: false) is null)
+            return ForwardHostCommand(payloadJson);
         using var document = JsonDocument.Parse(payloadJson);
-        var root = document.RootElement;
-        var name = root.TryGetProperty("name", out var nameProperty) ? nameProperty.GetString() : null;
-        var description = root.TryGetProperty("description", out var descriptionProperty)
-            ? descriptionProperty.GetString() ?? ""
-            : "";
-        if (string.IsNullOrWhiteSpace(name))
-            return ErrorJson("commands.register requires a name");
-        if (string.IsNullOrWhiteSpace(description))
-            return ErrorJson("commands.register requires a description");
-        var service = _context.Get("commands", strict: false)
-            ?? throw MissingService("commands");
-        var assembly = service.GetType().Assembly;
-        var definitionType = assembly.GetType("Dsh.Interaction.CommandDefinition")
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandDefinition type was not found.");
-        var invocationType = assembly.GetType("Dsh.Interaction.CommandInvocation")
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandInvocation type was not found.");
-        var definition = Activator.CreateInstance(definitionType)
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandDefinition could not be constructed.");
-        definitionType.GetProperty("Name")!.SetValue(definition, name);
-        definitionType.GetProperty("Description")!.SetValue(definition, description);
-        var recordInput = !root.TryGetProperty("recordInput", out var recordProperty)
-            || recordProperty.ValueKind != JsonValueKind.False;
-        definitionType.GetProperty("RecordInput")!.SetValue(definition, recordInput);
-        if (root.TryGetProperty("acceptsPrompt", out var acceptsProperty)
-            && acceptsProperty.ValueKind == JsonValueKind.True)
-            definitionType.GetProperty("AcceptsPrompt")!.SetValue(definition, true);
-        if (root.TryGetProperty("input", out var inputProperty)
-            && inputProperty.ValueKind == JsonValueKind.Object
-            && inputProperty.TryGetProperty("hint", out var hintProperty)
-            && hintProperty.GetString() is { Length: > 0 } hint)
-        {
-            var inputType = assembly.GetType("Dsh.Interaction.CommandInputDescriptor")
-                ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandInputDescriptor type was not found.");
-            var images = inputProperty.TryGetProperty("images", out var imagesProperty)
-                && imagesProperty.ValueKind == JsonValueKind.True;
-            var input = Activator.CreateInstance(inputType, [hint, images]);
-            definitionType.GetProperty("Input")!.SetValue(definition, input);
-        }
-        var handlerSlot = definitionType.GetProperty("Handler")!.PropertyType;
-        var handlerReturn = handlerSlot.GetMethod("Invoke")?.ReturnType
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandDefinition.Handler has no Invoke method.");
-        var invocationParameter = Expression.Parameter(invocationType, "invocation");
-        var execute = typeof(TypeScriptPluginRuntime).GetMethod(nameof(ExecuteCommandHandler),
-            BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var handlerBody = Expression.Convert(
-            Expression.Call(Expression.Constant(this), execute,
-                Expression.Constant(name), Expression.Convert(invocationParameter, typeof(object))),
-            handlerReturn);
-        var handler = Expression.Lambda(handlerSlot, handlerBody, invocationParameter).Compile();
-        definitionType.GetProperty("Handler")!.SetValue(definition, handler);
-        var register = service.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
-            .SingleOrDefault(method => method.Name == "Register"
-                && method.GetParameters().Length == 2
-                && method.GetParameters()[0].ParameterType == definitionType);
-        if (register is null)
-            return ErrorJson("the commands service does not expose Register(CommandDefinition, ScopeKey?)");
-        var lease = (IDisposable)register.Invoke(service, [definition, null])!;
+        var lease = TypeScriptCommands.Register(_context, document.RootElement, ExecuteCommandGuestAsync);
         var handle = Interlocked.Increment(ref _nextService);
         lock (_sync)
             _services[handle] = lease;
         return new JsonObject { ["ok"] = true, ["handle"] = handle }.ToJsonString();
     }
 
-    private object ExecuteCommandHandler(string name, object invocation)
-    {
-        var invocationJson = SerializeCommandInvocation(invocation);
-        var task = ExecuteCommandRequestAsync(name, invocationJson);
-        var resultType = invocation.GetType().Assembly.GetType("Dsh.Interaction.CommandResult")!;
-        var adapt = typeof(TypeScriptPluginRuntime)
-            .GetMethod(nameof(AdaptTask), BindingFlags.Static | BindingFlags.NonPublic)!
-            .MakeGenericMethod(resultType);
-        return adapt.Invoke(null, [task])!;
-    }
-
-    private static async Task<T> AdaptTask<T>(Task<object> source)
-        where T : class
-        => (T)(await source.ConfigureAwait(false));
-
-    private async Task<object> ExecuteCommandRequestAsync(string name, string invocationJson)
+    private async Task<string> ExecuteCommandGuestAsync(string name, string invocationJson)
     {
         var payload = new JsonObject
         {
             ["name"] = name,
             ["invocation"] = JsonNode.Parse(invocationJson),
         }.ToJsonString();
-        var response = await SendRequestAsync(CommandExecuteOperation, payload, CancellationToken.None)
+        return await SendRequestAsync(CommandExecuteOperation, payload, CancellationToken.None)
             .ConfigureAwait(false);
+    }
+
+    private string ForwardHostCommand(string payloadJson)
+    {
+        var response = ForwardHostCall("host.commands.register", payloadJson);
         using var document = JsonDocument.Parse(response);
         var root = document.RootElement;
         if (!root.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
-            throw new InvalidOperationException(root.TryGetProperty("error", out var error)
-                ? error.GetString() ?? "TypeScript command failed"
-                : "TypeScript command failed");
-        var result = root.TryGetProperty("result", out var resultProperty)
-            ? resultProperty.Clone()
-            : default;
-        return BuildCommandResult(result);
-    }
-
-    private object BuildCommandResult(JsonElement result)
-    {
-        var commandsService = _context.Get("commands", strict: false)
-            ?? throw MissingService("commands");
-        var resultType = commandsService.GetType().Assembly.GetType("Dsh.Interaction.CommandResult")
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandResult type was not found.");
-        string? kind = null;
-        string? text = null;
-        string? followup = null;
-        if (result.ValueKind == JsonValueKind.Object)
+            return ErrorJson(root.TryGetProperty("error", out var error)
+                ? error.GetString() ?? "commands.register failed"
+                : "commands.register failed");
+        var remoteHandle = root.TryGetProperty("handle", out var handleProperty) && handleProperty.TryGetInt32(out var parsed)
+            ? parsed
+            : throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "commands.register returned no handle.");
+        var handle = Interlocked.Increment(ref _nextService);
+        lock (_sync)
         {
-            if (result.TryGetProperty("kind", out var kindProperty) && kindProperty.ValueKind == JsonValueKind.String)
-                kind = kindProperty.GetString();
-            if (result.TryGetProperty("text", out var textProperty) && textProperty.ValueKind == JsonValueKind.String)
-                text = textProperty.GetString();
-            if (result.TryGetProperty("followupPrompt", out var followupProperty)
-                && followupProperty.ValueKind == JsonValueKind.String)
-                followup = followupProperty.GetString();
+            _services[handle] = new DelegateDisposable(() =>
+                ForwardHostCall("host.commands.unregister",
+                    new JsonObject { ["handle"] = remoteHandle }.ToJsonString()));
         }
-        if (string.Equals(kind, "error", StringComparison.OrdinalIgnoreCase))
-        {
-            var errorType = resultType.GetNestedType("Error")
-                ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandResult.Error type was not found.");
-            return Activator.CreateInstance(errorType, [text ?? "", followup])!;
-        }
-        var successType = resultType.GetNestedType("Success")
-            ?? throw new RuntimeException("PLUGIN_TS_SERVICE_INCOMPATIBLE", "CommandResult.Success type was not found.");
-        return Activator.CreateInstance(successType, [text, null, followup])!;
-    }
-
-    private static string SerializeCommandInvocation(object invocation)
-    {
-        var type = invocation.GetType();
-        object? Read(string name) => type.GetProperty(name)?.GetValue(invocation);
-        var payload = new JsonObject
-        {
-            ["commandId"] = Read("CommandId") as string ?? "",
-            ["rawInput"] = Read("RawInput") as string ?? "",
-        };
-        if (Read("Agent") is { } agent)
-        {
-            var agentType = agent.GetType();
-            object? ReadAgent(string name) => agentType.GetProperty(name)?.GetValue(agent);
-            var id = ReadAgent("Id");
-            if (id is not null)
-                id = id.GetType().GetProperty("Value")?.GetValue(id) ?? id;
-            var agentId = ReadAgent("AgentId");
-            if (agentId is not null)
-                agentId = agentId.GetType().GetProperty("Value")?.GetValue(agentId) ?? agentId;
-            payload["agent"] = new JsonObject
-            {
-                ["id"] = id?.ToString(),
-                ["agentId"] = agentId?.ToString(),
-                ["status"] = ReadAgent("Status")?.ToString(),
-            };
-        }
-        return payload.ToJsonString();
+        return new JsonObject { ["ok"] = true, ["handle"] = handle }.ToJsonString();
     }
 
     private string RegisterSystemPromptSection(string payloadJson)
@@ -1583,6 +1320,8 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
         return args;
     }
 
+    internal static JsonNode? SerializeHostValue(object? value) => EventValue(value, [], 0);
+
     private static JsonNode? EventValue(object? value, HashSet<object> visited, int depth)
     {
         if (value is null)
@@ -1912,6 +1651,8 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
             _settingsSchema = null;
             _remoteEvents?.Dispose();
             _remoteEvents = null;
+            _remoteCallbacks?.Dispose();
+            _remoteCallbacks = null;
             _settingsChangedSubscription?.Invoke();
             _settingsChangedSubscription = null;
             _dispatcher.Dispose();
@@ -1921,6 +1662,14 @@ internal sealed class TypeScriptPluginRuntime : ITypeScriptPluginSession, IAsync
     }
 
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
+
+    private async Task<string> DispatchRemoteCallbackAsync(string operation, string payloadJson)
+    {
+        if (operation is not (CommandExecuteOperation or LlmAdapterListModelsOperation
+            or LlmAdapterResolveModelOperation or LlmAdapterStreamOperation))
+            throw new InvalidOperationException($"unsupported remote TypeScript callback: {operation}");
+        return await SendRequestAsync(operation, payloadJson, CancellationToken.None).ConfigureAwait(false);
+    }
 
     private async Task<string> DispatchRemoteEventAsync(string eventName, string payloadJson)
     {

@@ -8,7 +8,7 @@ namespace Dsh.Plugins.Sandbox;
 
 /** Each package has callbacks and broker policy; the shared process is co-trusted. */
 internal sealed class PluginSandboxWorkerHost(PluginSandboxWorker.Session session, string package, bool native)
-    : IPluginHost, INativePluginHost, IPluginHostFactory, IPluginHostRemoteEvents
+    : IPluginHost, INativePluginHost, IPluginHostFactory, IPluginHostRemoteCalls
 {
     private readonly Lock _gate = new();
     private readonly Dictionary<int, Tool> _tools = [];
@@ -21,6 +21,7 @@ internal sealed class PluginSandboxWorkerHost(PluginSandboxWorker.Session sessio
     private int _activeCalls;
     private TaskCompletionSource? _drained;
     private Func<string, string, Task<string>>? _eventDispatcher;
+    private Func<string, string, Task<string>>? _callbackDispatcher;
 
     internal CancellationTokenSource Lifetime { get; } = new();
 
@@ -39,6 +40,21 @@ internal sealed class PluginSandboxWorkerHost(PluginSandboxWorker.Session sessio
         });
     }
 
+    public IDisposable RegisterCallbackDispatcher(Func<string, string, Task<string>> dispatch)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_stopped, this);
+            _callbackDispatcher = dispatch;
+        }
+        return new ActionDisposable(() =>
+        {
+            lock (_gate)
+                if (ReferenceEquals(_callbackDispatcher, dispatch))
+                    _callbackDispatcher = null;
+        });
+    }
+
     internal Task<string> DispatchEventAsync(string eventName, string payloadJson)
     {
         Func<string, string, Task<string>>? dispatcher;
@@ -50,6 +66,19 @@ internal sealed class PluginSandboxWorkerHost(PluginSandboxWorker.Session sessio
         return dispatcher is null
             ? Task.FromException<string>(new InvalidOperationException("The isolated plugin has no event dispatcher."))
             : dispatcher(eventName, payloadJson);
+    }
+
+    internal Task<string> DispatchCallbackAsync(string operation, string payloadJson)
+    {
+        Func<string, string, Task<string>>? dispatcher;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_stopped, this);
+            dispatcher = _callbackDispatcher;
+        }
+        return dispatcher is null
+            ? Task.FromException<string>(new InvalidOperationException("The isolated plugin has no callback dispatcher."))
+            : dispatcher(operation, payloadJson);
     }
 
     public IPluginHost Create(string requestedPackage, Context context)
