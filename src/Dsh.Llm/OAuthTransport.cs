@@ -11,7 +11,8 @@ public sealed record LoopbackOAuthCallback(
     string? Code,
     string? State,
     string? Error = null,
-    string? ErrorDescription = null)
+    string? ErrorDescription = null,
+    string? IssuedClientId = null)
 {
     public bool IsSuccess => Code is { Length: > 0 } && Error is null;
 
@@ -187,6 +188,7 @@ public sealed class LoopbackOAuthServer : IAsyncDisposable
             return new LoopbackOAuthCallback(null, state, error, description);
         }
         var code = OAuthPkce.TryGetSingleQueryParameter(requestUri.Query, "code");
+        var issuedClientId = OAuthPkce.TryGetSingleQueryParameter(requestUri.Query, "client_id");
         var stateMissing = (_requireState || expectedState is not null) && state is null;
         var stateMismatch = expectedState is not null && state is not null && !OAuthPkce.FixedTimeEquals(expectedState, state);
         if (code is null || stateMissing || stateMismatch)
@@ -195,7 +197,7 @@ public sealed class LoopbackOAuthServer : IAsyncDisposable
             return null;
         }
         await RespondAsync(stream, 200, "OK", cancellationToken, _successPage).ConfigureAwait(false);
-        return new LoopbackOAuthCallback(code, state);
+        return new LoopbackOAuthCallback(code, state, IssuedClientId: issuedClientId);
     }
 
     private static Uri? TryParseTarget(string target)
@@ -327,7 +329,9 @@ public static class OAuthDeviceFlow
         OAuthDeviceCodePrompt prompt,
         Func<CancellationToken, Task<HttpResponseMessage>> pollStep,
         TimeProvider? timeProvider = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<JsonElement, bool>? isSuccess = null,
+        Func<HttpResponseMessage, JsonElement?, bool>? isPending = null)
     {
         var clock = timeProvider ?? TimeProvider.System;
         var deadline = clock.GetUtcNow() + TimeSpan.FromSeconds(prompt.ExpiresInSeconds);
@@ -338,10 +342,14 @@ public static class OAuthDeviceFlow
             using var response = await pollStep(cancellationToken).ConfigureAwait(false);
             var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             var root = TryParseJsonObject(body);
-            if (response.IsSuccessStatusCode && root is { } ok && ReadString(ok, "access_token") is { Length: > 0 })
+            // 成功判据默认是标准 token 响应(access_token); Codex 设备流成功时返回的是
+            // authorization_code + code_verifier, 由调用方用 isSuccess 参数化, 不再另写轮询循环。
+            if (response.IsSuccessStatusCode && root is { } ok
+                && (isSuccess?.Invoke(ok) ?? ReadString(ok, "access_token") is { Length: > 0 }))
                 return ok;
             var error = root is { } err ? ReadString(err, "error") : null;
-            if (string.Equals(error, "authorization_pending", StringComparison.Ordinal))
+            if (string.Equals(error, "authorization_pending", StringComparison.Ordinal)
+                || isPending?.Invoke(response, root) is true)
                 continue;
             if (string.Equals(error, "slow_down", StringComparison.Ordinal))
             {
@@ -353,13 +361,15 @@ public static class OAuthDeviceFlow
             if (string.Equals(error, "access_denied", StringComparison.Ordinal))
                 throw new OAuthException(OAuthFailure.AccessDenied, providerId, "Device authorization was denied.");
             if (response.IsSuccessStatusCode && root is not null && error is null)
-                throw new OAuthException(OAuthFailure.Protocol, providerId, "Token endpoint omitted access_token.");
+                throw new OAuthException(OAuthFailure.Protocol, providerId,
+                    isSuccess is null ? "Token endpoint omitted access_token." : "Device authorization response was incomplete.");
             throw new OAuthException(OAuthFailure.Protocol, providerId, error ?? $"HTTP {(int)response.StatusCode}");
         }
         throw new OAuthException(OAuthFailure.Expired, providerId, "Device code timed out before authorization completed.");
     }
 
-    private static JsonElement? TryParseJsonObject(string body)
+    /** 解析响应体为 JSON 对象; 非对象/非法 JSON 返回 null。OAuth provider 共用这一份。 */
+    public static JsonElement? TryParseJsonObject(string body)
     {
         if (string.IsNullOrWhiteSpace(body))
             return null;
@@ -374,13 +384,68 @@ public static class OAuthDeviceFlow
         }
     }
 
-    private static string? ReadString(JsonElement root, string name)
-        => root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String
-            ? prop.GetString()
-            : null;
+    /** 读 JSON 对象上的字符串字段; 缺失/类型不符返回 null。OAuth provider 共用这一份。 */
+    public static string? ReadString(JsonElement? root, string name)
+        => root is { ValueKind: JsonValueKind.Object } obj
+            && obj.TryGetProperty(name, out var prop)
+            && prop.ValueKind == JsonValueKind.String
+                ? prop.GetString()
+                : null;
+
+    /** 读必填字符串字段; 缺失/为空抛 Protocol, 不让半成品凭据落盘。 */
+    public static string RequireString(JsonElement root, string name, string providerId)
+    {
+        var value = ReadString(root, name);
+        return string.IsNullOrWhiteSpace(value)
+            ? throw new OAuthException(OAuthFailure.Protocol, providerId, $"OAuth response missing required field '{name}'.")
+            : value;
+    }
+
+    /** 读 JSON 对象上的整数字段(数字或数字字符串都认); 缺失/类型不符返回 null。 */
+    public static long? ReadLong(JsonElement? root, string name)
+    {
+        if (root is not { ValueKind: JsonValueKind.Object } obj || !obj.TryGetProperty(name, out var prop))
+            return null;
+        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt64(out var numeric))
+            return numeric;
+        if (prop.ValueKind == JsonValueKind.String && long.TryParse(prop.GetString(), out var parsed))
+            return parsed;
+        return null;
+    }
 
     private static int? ReadInt(JsonElement root, string name)
-        => root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out var value)
-            ? value
-            : null;
+        => ReadLong(root, name) is { } value && value is >= int.MinValue and <= int.MaxValue ? (int)value : null;
+}
+
+/**
+ * OAuth token 响应的公共字段解析: access_token 必填、refresh_token 省略时沿用旧值、
+ * expires_in 缺省 3600 秒、到期时刻扣掉 provider 自己的安全余量。
+ * 各 provider 只保留自己独有的部分(Meta 铸 key、Copilot 换票、OpenRouter 只返 key)。
+ */
+public sealed record OAuthTokenPayload(string AccessToken, string? RefreshToken, long ExpiresAtUnixMs)
+{
+    private const long DefaultExpiresInSeconds = 3600;
+
+    public static OAuthTokenPayload Parse(
+        JsonElement json,
+        string providerId,
+        TimeProvider clock,
+        TimeSpan expirySkew = default,
+        string? previousRefreshToken = null,
+        bool requireRefreshToken = true)
+    {
+        var accessToken = OAuthDeviceFlow.RequireString(json, "access_token", providerId);
+        var refreshToken = OAuthDeviceFlow.ReadString(json, "refresh_token");
+        if (string.IsNullOrWhiteSpace(refreshToken))
+            refreshToken = previousRefreshToken;
+        if (requireRefreshToken && string.IsNullOrWhiteSpace(refreshToken))
+            throw new OAuthException(OAuthFailure.Protocol, providerId, "Token response omitted refresh_token.");
+        var expiresIn = OAuthDeviceFlow.ReadLong(json, "expires_in") ?? DefaultExpiresInSeconds;
+        var expiresAtMs = (clock.GetUtcNow().AddSeconds(expiresIn) - expirySkew).ToUnixTimeMilliseconds();
+        return new OAuthTokenPayload(accessToken, refreshToken, expiresAtMs);
+    }
+
+    /** 账号键: 调用方指定优先, 否则用 provider 的兜底(账号 id 或 `{provider}-{guid}`)。 */
+    public static string ResolveAccountKey(string? requestedKey, Func<string> fallback)
+        => !string.IsNullOrWhiteSpace(requestedKey) ? requestedKey : fallback();
 }

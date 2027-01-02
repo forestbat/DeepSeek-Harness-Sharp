@@ -128,9 +128,21 @@ public sealed class ProviderRegistrar : IDisposable
         if (llm is null || factories is null || credentials is null)
             return new ProviderRegistrationResult(null, Error: "LLM runtime or adapter factory registry is not available");
 
-        var resolution = ProviderTypes.Parse(provider.Type);
+        var preset = ctx.Get<ILlmProviderPresetCatalog>(ILlmProviderPresetCatalog.ServiceName, false)?.Find(id);
+        var hasExplicitType = !string.IsNullOrWhiteSpace(provider.Type);
+        // 预设只在用户没写 type、也没写 baseUrl 时兜底决定协议风格: 写了自定义 baseUrl
+        // (如只支持 chat-completions 的中转端点)却没写 type 的既有配置, 不能被预设
+        // (如 providers.openai 的 Responses)悄悄改掉行为。
+        var hasExplicitBaseUrl = !string.IsNullOrWhiteSpace(provider.Options?.BaseUrl)
+            || (isDefault && !string.IsNullOrWhiteSpace(options.BaseUrl));
+        var presetDecidesStyle = preset is not null && !hasExplicitType && !hasExplicitBaseUrl;
+        var resolution = presetDecidesStyle
+            ? new ProviderTypes.Resolution(preset!.Wire, preset.ApiStyle, false)
+            : ProviderTypes.Parse(provider.Type);
         var wire = resolution.Wire;
-        var canonicalType = ProviderTypes.Canonical(provider.Type);
+        var canonicalType = presetDecidesStyle
+            ? ProviderTypes.Canonical(preset!.ApiStyle == ProviderApiStyles.Responses ? ProviderTypes.OpenAiCompatibleResponses : preset.Wire)
+            : ProviderTypes.Canonical(provider.Type);
         var configuredType = provider.Type?.Trim() ?? "";
         if (configuredType.Length > 0 && !string.Equals(configuredType, canonicalType, StringComparison.Ordinal))
         {
@@ -145,6 +157,7 @@ public sealed class ProviderRegistrar : IDisposable
         var definition = factories.DefinitionFor(wire);
         var baseUrl = (isDefault ? options.BaseUrl : null)
             ?? provider.Options?.BaseUrl
+            ?? preset?.BaseUrl
             ?? definition?.DefaultBaseUrl;
         if (string.IsNullOrWhiteSpace(baseUrl))
         {
@@ -153,31 +166,67 @@ public sealed class ProviderRegistrar : IDisposable
         }
         var apiKeyEnv = (isDefault ? options.ApiKeyEnv : null)
             ?? provider.Options?.ApiKeyEnv
+            ?? preset?.ApiKeyEnv
             ?? definition?.DefaultApiKeyEnv
             ?? $"{EnvironmentName(id)}_API_KEY";
         var apiKey = (isDefault ? options.ApiKey : null) ?? provider.Options?.ApiKey;
         var resolvedKey = string.IsNullOrWhiteSpace(apiKey) ? credentials.Get(apiKeyEnv) : apiKey;
-        // 缺 key 时只有"会用账号令牌补位"的 wire 才照常注册: 别的 wire 注册出来只会发一个没有凭据的请求
-        // (openai 族的客户端甚至不接受空 key), 因此照旧跳过并给出可执行的提示。
-        // 客户端带来了账号令牌时同理由它供凭据 —— 宿主自己没有登录态, 但这次请求有。
+        if (string.IsNullOrWhiteSpace(resolvedKey) && preset?.AlternateApiKeyEnv is { Length: > 0 } alternateEnv)
+            resolvedKey = credentials.Get(alternateEnv);
         var forwarded = authToken is { Length: > 0 };
-        if (string.IsNullOrWhiteSpace(resolvedKey) && !forwarded && !AccountCredentialRoute.Applies(ctx, definition, baseUrl))
+        // 只有预设/内置 provider 才可能有 OAuth 账号; 自定义 id 不去问 authFlows
+        // (id 是用户起的名字, 可能含空格/中文等不合规字符)。
+        var hasOAuthCredential = string.IsNullOrWhiteSpace(resolvedKey)
+            && !forwarded
+            && preset is not null
+            && (ctx.Get<IAuthFlowService>(IAuthFlowService.ServiceName, false)?.GetSnapshot(id).Accounts.Count > 0);
+        if (hasOAuthCredential
+            && !string.Equals(wire, ProviderTypes.PiAi, StringComparison.OrdinalIgnoreCase)
+            && factories.TryResolve(ProviderTypes.PiAi, out var piAiSource, out var piAiFactory))
+        {
+            wire = ProviderTypes.PiAi;
+            source = piAiSource;
+            factory = piAiFactory;
+            definition = factories.DefinitionFor(wire);
+        }
+        if (string.IsNullOrWhiteSpace(resolvedKey)
+            && !forwarded
+            && !hasOAuthCredential
+            && !AccountCredentialRoute.Applies(ctx, definition, baseUrl))
         {
             return new ProviderRegistrationResult(null, Wire: wire, Source: source,
                 Error: $"provider \"{id}\" skipped: API key is not configured "
                     + $"(set providers.{id}.options.apiKey or environment variable {apiKeyEnv}); requests using it will fail with NO_ADAPTER");
         }
-        // 有效模型 = settings 声明 ∪ models.dev 目录(目录已收录的模型不必落盘, 但运行时要能列出/选中)。
-        // 自描述端点(deepseek)例外: 它的模型清单只能来自端点 /models, 目录里的条目可能已经过期。
         var effective = provider.ModelsOnly is true || definition?.SelfDescribing is true
             ? provider.Models.Keys.ToList()
             : ProviderCatalog.EffectiveModels(id, baseUrl, provider.Models.Keys);
-        var specs = effective
-            .Select(modelId => provider.Models.TryGetValue(modelId, out var declared)
-                ? new ProviderModelSpec(modelId, declared.Name, declared.SystemPromptUpdate,
-                    declared.ContextWindow, declared.MaxOutputTokens, declared.ToolUpdate)
-                : new ProviderModelSpec(modelId))
-            .ToList();
+        var specsById = new Dictionary<string, ProviderModelSpec>(StringComparer.Ordinal);
+        // 用户显式声明了 models 时以声明为准, 不再把预设模型清单并集进来;
+        // 预设模型只在用户没写 models 时兜底。
+        if (preset is not null && provider.Models.Count == 0)
+        {
+            foreach (var modelSpec in preset.Models)
+                specsById[modelSpec.Id] = modelSpec;
+        }
+        foreach (var modelId in effective)
+        {
+            if (provider.Models.TryGetValue(modelId, out var declared))
+            {
+                specsById[modelId] = new ProviderModelSpec(
+                    modelId,
+                    declared.Name,
+                    declared.SystemPromptUpdate,
+                    declared.ContextWindow,
+                    declared.MaxOutputTokens,
+                    declared.ToolUpdate);
+            }
+            else if (!specsById.ContainsKey(modelId))
+            {
+                specsById[modelId] = new ProviderModelSpec(modelId);
+            }
+        }
+        var specs = specsById.Values.ToList();
 
         var resolved = new ResolvedLlmProvider(
             id,

@@ -150,6 +150,7 @@ public sealed partial class MainWindow : Window
                 return;
             _preparingClose = true;
             IsEnabled = false;
+            ViewModel?.Preferences.BeginNetworkShutdown();
             try
             {
                 if (ViewModel is { } viewModel)
