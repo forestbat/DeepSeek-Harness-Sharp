@@ -45,13 +45,19 @@ public sealed class GuiSettingsTests : IDisposable
             FontSize = 15,
             WorkspaceView = GuiSettings.ViewFilesystem,
             CloseAction = GuiSettings.CloseQuit,
-            GpuEnabled = false,
-            GpuBackend = "software",
-            GpuAdapter = "NVIDIA GeForce RTX 4060 Laptop GPU",
-            WindowWidth = 1180,
-            WindowHeight = 760,
-            WindowX = -12,
-            WindowMaximized = true,
+            Gpu = new GuiGpuSettings
+            {
+                Enabled = false,
+                Backend = "software",
+                Adapter = "NVIDIA GeForce RTX 4060 Laptop GPU",
+            },
+            Window = new GuiWindowSettings
+            {
+                Width = 1180,
+                Height = 760,
+                X = -12,
+                Maximized = true,
+            },
             SidebarVisible = false,
             SidebarNavigationCollapsed = true,
             DashboardLayout = GuiSettings.LayoutDetails,
@@ -74,6 +80,24 @@ public sealed class GuiSettingsTests : IDisposable
         Assert.True(reloaded.WindowMaximized);
         Assert.False(reloaded.SidebarVisible);
         Assert.True(reloaded.SidebarNavigationCollapsed);
+    }
+
+    [Fact]
+    public void ThemePaletteAndComposerHeight_RoundtripAndClamp()
+    {
+        var settings = new GuiSettings(new HarnessHome(_home));
+        Assert.Equal(GuiSettings.PaletteCoral, settings.Load().ThemePalette);
+
+        settings.Save(settings.Load() with { ThemePalette = GuiSettings.PaletteForest, ComposerHeight = 999, SidebarWidth = 360 });
+        var reloaded = settings.Load();
+        Assert.Equal(GuiSettings.PaletteForest, reloaded.ThemePalette);
+        Assert.Equal(320, reloaded.ComposerHeight);
+        Assert.Equal(360, reloaded.SidebarWidth);
+
+        settings.Save(settings.Load() with { ThemePalette = "bogus", ComposerHeight = 1 });
+        reloaded = settings.Load();
+        Assert.Equal(GuiSettings.PaletteCoral, reloaded.ThemePalette);
+        Assert.Equal(40, reloaded.ComposerHeight);
     }
 
     [Fact]

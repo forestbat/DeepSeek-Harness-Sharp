@@ -7,9 +7,10 @@
     <Setter Property="BorderBrush" Value="{DynamicResource Brush.Border.Subtle}" />
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Card}" />
-    <Setter Property="Padding" Value="12,10" />
-    <Setter Property="Margin" Value="0,0,10,10" />
-    <Setter Property="Width" Value="300" />
+    <Setter Property="Padding" Value="18,16" />
+    <Setter Property="Margin" Value="0,0,14,14" />
+    <Setter Property="Width" Value="320" />
+    <Setter Property="BoxShadow" Value="0 10 32 0 #26000000" />
   </Style>
   <Style Selector="Border.SessionCard.attention">
     <Setter Property="BorderBrush" Value="{DynamicResource Brush.Status.Warning}" />
@@ -44,9 +45,9 @@
 
   <!-- The agent badge: a colored square with the agent's short glyph. -->
   <Style Selector="Border.AgentBadge">
-    <Setter Property="Width" Value="28" />
-    <Setter Property="Height" Value="28" />
-    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="Width" Value="34" />
+    <Setter Property="Height" Value="34" />
+    <Setter Property="CornerRadius" Value="11" />
     <Setter Property="VerticalAlignment" Value="Center" />
   </Style>
   <Style Selector="Border.AgentBadge TextBlock">

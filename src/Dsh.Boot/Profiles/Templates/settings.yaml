@@ -864,6 +864,67 @@ plugins:
 #   defaultMaxGoalRounds:
 #   连续阻塞轮数后停止
 #   blockedAfterConsecutiveRounds:
+# @deepseek-ai/dsh-gui:
+#   主题: dark 深色, light 浅色, system 跟随系统
+#   theme: "dark"
+#   主题配色: coral 深海珊瑚, aurora 深海极光, graphite 石墨蓝, forest 松林绿; 与深浅主题正交组合
+#   themePalette: "coral"
+#   界面语言标签, 例如 zh-CN
+#   language: "zh-CN"
+#   窗口背景材质: none 纯色, acrylic 毛玻璃, mica 云母; 平台不支持时自动回退纯色
+#   backdrop: "none"
+#   自定义壁纸图片的本机绝对路径; 留空表示不用壁纸
+#   wallpaper:
+#   壁纸不透明度 0..1, 越低越透出主题底色
+#   wallpaperOpacity: 0.35
+#   界面字号, 取值 11..18
+#   fontSize: 13.5
+#   工作区视图: solution 解决方案视图, filesystem 文件系统视图
+#   workspaceView: "solution"
+#   新会话的默认工作区(本机绝对路径); 设置后新会话固定落在本机, 留空表示跟随当前会话的机器与目录, 已有会话的 cwd 不变
+#   defaultWorkspace:
+#   会话排序: updated 按最近更新, name 按名称
+#   sortSessions: "updated"
+#   仪表盘布局: cards 卡片, details 详情列表
+#   dashboardLayout: "cards"
+#   最近会话显示条数, 取值 1..100
+#   recentSessions: 20
+#   工作区列表只显示有会话的工作区
+#   showOnlyWithSessions:
+#   轨迹过滤: all 全部
+#   traceFilter: "all"
+#   关闭窗口时: tray 最小化到托盘, quit 退出, ask 每次询问
+#   closeAction: "tray"
+#   侧边栏是否可见
+#   sidebarVisible: true
+#   侧边栏导航是否折叠为图标条
+#   sidebarNavigationCollapsed:
+#   侧边栏宽度(像素), 取值 200..480
+#   sidebarWidth: 308
+#   输入区最小高度(像素), 取值 40..320; 内容更长时输入区仍会自动增高
+#   composerHeight: 56
+#   GPU 渲染设置, 重启生效
+#   gpu:
+#     是否启用 GPU 渲染; 关闭则用软件渲染
+#     enabled: true
+#     渲染后端: auto 自动, 或 opengl / vulkan / software
+#     backend: "auto"
+#     显卡选择: auto 系统默认, 或显卡名称
+#     adapter: "auto"
+#   主窗口位置与尺寸的记忆
+#   window:
+#     是否记住窗口位置与尺寸
+#     rememberBounds: true
+#     窗口宽度(像素)
+#     width: 1440
+#     窗口高度(像素)
+#     height: 900
+#     窗口左上角横坐标; 留空由系统决定
+#     x:
+#     窗口左上角纵坐标; 留空由系统决定
+#     y:
+#     窗口是否最大化
+#     maximized:
 # IDE 集成
 # @deepseek-ai/dsh-ide:
 #   编辑器列表

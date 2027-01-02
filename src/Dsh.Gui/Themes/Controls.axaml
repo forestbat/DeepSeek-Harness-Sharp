@@ -9,6 +9,7 @@
     <Setter Property="StrokeThickness" Value="1.5" />
     <Setter Property="StrokeLineCap" Value="Round" />
     <Setter Property="StrokeJoin" Value="Round" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
     <Setter Property="VerticalAlignment" Value="Center" />
   </Style>
 
@@ -81,11 +82,11 @@
   </Style>
 
   <Style Selector="Button.Primary">
-    <Setter Property="Background" Value="{DynamicResource Brush.Accent}" />
+    <Setter Property="Background" Value="{DynamicResource Brush.Accent.Gradient}" />
     <Setter Property="Foreground" Value="{DynamicResource Brush.Text.OnAccent}" />
     <Setter Property="BorderThickness" Value="0" />
     <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Control}" />
-    <Setter Property="Padding" Value="12,8" />
+    <Setter Property="Padding" Value="16,9" />
     <Setter Property="FontSize" Value="{DynamicResource FontSize.List}" />
     <Setter Property="HorizontalContentAlignment" Value="Center" />
   </Style>
@@ -117,8 +118,8 @@
   </Style>
 
   <Style Selector="ListBox.SidebarList ListBoxItem">
-    <Setter Property="Padding" Value="8,6" />
-    <Setter Property="Margin" Value="0,1" />
+    <Setter Property="Padding" Value="11,8" />
+    <Setter Property="Margin" Value="0,2" />
     <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Control}" />
     <Setter Property="Background" Value="Transparent" />
   </Style>
@@ -220,11 +221,11 @@
   </Style>
 
   <Style Selector="Button.Send">
-    <Setter Property="Width" Value="34" />
-    <Setter Property="Height" Value="34" />
+    <Setter Property="Width" Value="38" />
+    <Setter Property="Height" Value="38" />
     <Setter Property="Padding" Value="0" />
     <Setter Property="CornerRadius" Value="999" />
-    <Setter Property="Background" Value="{DynamicResource Brush.Accent}" />
+    <Setter Property="Background" Value="{DynamicResource Brush.Accent.Gradient}" />
     <Setter Property="BorderThickness" Value="0" />
     <Setter Property="HorizontalContentAlignment" Value="Center" />
     <Setter Property="VerticalContentAlignment" Value="Center" />
@@ -248,7 +249,7 @@
     <Setter Property="BorderBrush" Value="{DynamicResource Brush.Border.Subtle}" />
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Card}" />
-    <Setter Property="Padding" Value="12,8" />
+    <Setter Property="Padding" Value="16,9" />
   </Style>
 
   <Style Selector="Border.TabUnderline">
@@ -258,11 +259,11 @@
   </Style>
 
   <Style Selector="Button.Chip">
-    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Background" Value="{DynamicResource Brush.Bg.Card}" />
     <Setter Property="BorderBrush" Value="{DynamicResource Brush.Border.Subtle}" />
     <Setter Property="BorderThickness" Value="1" />
-    <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Control}" />
-    <Setter Property="Padding" Value="10,5" />
+    <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Pill}" />
+    <Setter Property="Padding" Value="13,6" />
     <Setter Property="FontSize" Value="{DynamicResource FontSize.List}" />
     <Setter Property="Foreground" Value="{DynamicResource Brush.Text.Secondary}" />
   </Style>
@@ -285,8 +286,11 @@
   </Style>
 
   <Style Selector="Button.TitleButton">
-    <Setter Property="Width" Value="44" />
-    <Setter Property="Height" Value="32" />
+    <Setter Property="Width" Value="46" />
+    <Setter Property="VerticalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="Padding" Value="0" />
     <Setter Property="CornerRadius" Value="0" />
     <Setter Property="Background" Value="Transparent" />
     <Setter Property="BorderThickness" Value="0" />
@@ -302,11 +306,11 @@
 
   <!-- 标题栏里带文字的按钮(如账号按钮): 与最小化/关闭同高, 宽度随内容, 文字垂直居中。 -->
   <Style Selector="Button.TitleAction">
-    <Setter Property="Height" Value="24" />
+    <Setter Property="Height" Value="26" />
     <Setter Property="Margin" Value="0,0,6,0" />
-    <Setter Property="Padding" Value="10,0" />
-    <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Control}" />
-    <Setter Property="Background" Value="{DynamicResource Brush.Accent}" />
+    <Setter Property="Padding" Value="13,0" />
+    <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Pill}" />
+    <Setter Property="Background" Value="{DynamicResource Brush.Accent.Gradient}" />
     <Setter Property="Foreground" Value="{DynamicResource Brush.Text.OnAccent}" />
     <Setter Property="BorderThickness" Value="0" />
     <Setter Property="FontSize" Value="{DynamicResource FontSize.List}" />
@@ -332,4 +336,31 @@
     <Setter Property="TextBlock.Foreground" Value="{DynamicResource Brush.Text.Primary}" />
   </Style>
 
+  <!-- 下拉箭头: Fluent 默认字形偏大且偏右, 收小并在按钮高度内居中。 -->
+  <Style Selector="ComboBox">
+    <Setter Property="MinHeight" Value="32" />
+    <Setter Property="Padding" Value="10,4,6,4" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+  </Style>
+  <Style Selector="ComboBox /template/ PathIcon#DropDownGlyph">
+    <Setter Property="Width" Value="10" />
+    <Setter Property="Height" Value="10" />
+    <Setter Property="Margin" Value="4,0,6,0" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+
+  <Style Selector="TextBlock.GradientText">
+    <Setter Property="Foreground" Value="{DynamicResource Brush.Accent.Gradient}" />
+    <Setter Property="FontWeight" Value="Bold" />
+  </Style>
+
+  <Style Selector="Button.Primary">
+    <Setter Property="Effect"><DropShadowEffect OffsetY="6" BlurRadius="18" Color="#4D6BFE" Opacity="0.55" /></Setter>
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+
+  <Style Selector="Button.Send">
+    <Setter Property="Effect"><DropShadowEffect OffsetY="4" BlurRadius="16" Color="#8B5CF6" Opacity="0.6" /></Setter>
+  </Style>
 </Styles>

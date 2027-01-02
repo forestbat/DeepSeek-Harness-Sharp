@@ -7,7 +7,7 @@
              x:CompileBindings="True"
              FontFamily="{DynamicResource Font.Ui}">
 
-  <Grid RowDefinitions="Auto,*,Auto" Background="{DynamicResource Brush.Bg.Chat}">
+  <Grid RowDefinitions="Auto,*,Auto" Background="Transparent">
 
     <Grid Grid.Row="0" ColumnDefinitions="*,Auto"
           Classes="pageHeader" Classes.collapsed="{Binding !IsSidebarVisible}">
@@ -48,7 +48,61 @@
                   <Button Name="ThemeSystem" Classes="Chip" Classes.selected="{Binding Preferences.IsSystemTheme}" Content="跟随系统"
                           Command="{Binding Preferences.SelectThemeCommand}" CommandParameter="system" />
                 </StackPanel>
-                <TextBlock Text="主题写入 settings.yaml 的 gui 参数 theme（dark / light / system）。" Classes="Tertiary" TextWrapping="Wrap" />
+                <TextBlock Text="配色（与深浅正交组合，四套布局与信息一致）" Classes="Secondary" Margin="0,6,0,0" />
+                <WrapPanel Orientation="Horizontal">
+                  <Button Classes="Chip" Classes.selected="{Binding Preferences.IsCoralPalette}" Margin="0,0,6,6"
+                          Command="{Binding Preferences.SelectThemePaletteCommand}" CommandParameter="coral">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <Ellipse Width="12" Height="12" Fill="#FF7A59" VerticalAlignment="Center" />
+                      <TextBlock Text="深海珊瑚" />
+                    </StackPanel>
+                  </Button>
+                  <Button Classes="Chip" Classes.selected="{Binding Preferences.IsAuroraPalette}" Margin="0,0,6,6"
+                          Command="{Binding Preferences.SelectThemePaletteCommand}" CommandParameter="aurora">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <Ellipse Width="12" Height="12" Fill="#8B5CF6" VerticalAlignment="Center" />
+                      <TextBlock Text="深海极光" />
+                    </StackPanel>
+                  </Button>
+                  <Button Classes="Chip" Classes.selected="{Binding Preferences.IsGraphitePalette}" Margin="0,0,6,6"
+                          Command="{Binding Preferences.SelectThemePaletteCommand}" CommandParameter="graphite">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <Ellipse Width="12" Height="12" Fill="#4D6BFE" VerticalAlignment="Center" />
+                      <TextBlock Text="石墨蓝" />
+                    </StackPanel>
+                  </Button>
+                  <Button Classes="Chip" Classes.selected="{Binding Preferences.IsForestPalette}" Margin="0,0,6,6"
+                          Command="{Binding Preferences.SelectThemePaletteCommand}" CommandParameter="forest">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <Ellipse Width="12" Height="12" Fill="#2FBF8F" VerticalAlignment="Center" />
+                      <TextBlock Text="松林绿" />
+                    </StackPanel>
+                  </Button>
+                </WrapPanel>
+                <TextBlock Text="主题写入 settings.yaml 的 gui 参数 theme（dark / light / system）与 themePalette（coral / aurora / graphite / forest），即时生效。" Classes="Tertiary" TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
+
+            <Border Background="{DynamicResource Brush.Bg.Card}" CornerRadius="{DynamicResource CornerRadius.Card}" Padding="14">
+              <StackPanel Spacing="8">
+                <TextBlock Text="窗口材质与壁纸" Classes="Secondary" />
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <Button Classes="Chip" Classes.selected="{Binding Preferences.IsBackdropNone}" Content="纯色"
+                          Command="{Binding Preferences.SelectBackdropCommand}" CommandParameter="none" />
+                  <Button Classes="Chip" Classes.selected="{Binding Preferences.IsBackdropAcrylic}" Content="毛玻璃"
+                          Command="{Binding Preferences.SelectBackdropCommand}" CommandParameter="acrylic" />
+                  <Button Classes="Chip" Classes.selected="{Binding Preferences.IsBackdropMica}" Content="云母"
+                          Command="{Binding Preferences.SelectBackdropCommand}" CommandParameter="mica" />
+                </StackPanel>
+                <TextBlock Text="壁纸图片路径（留空不用壁纸）" Classes="Tertiary" />
+                <TextBox Text="{Binding Preferences.WallpaperPath, Mode=TwoWay}" Watermark="/path/to/wallpaper.png" />
+                <Grid ColumnDefinitions="*,Auto">
+                  <Slider Minimum="0" Maximum="1" TickFrequency="0.05" VerticalAlignment="Center"
+                          Value="{Binding Preferences.WallpaperOpacity, Mode=TwoWay}" />
+                  <TextBlock Grid.Column="1" Text="壁纸不透明度" Classes="Tertiary"
+                             Margin="10,0,0,0" VerticalAlignment="Center" />
+                </Grid>
+                <TextBlock Text="写入 settings.yaml 的 gui 参数 backdrop / wallpaper / wallpaperOpacity；材质即时生效且不支持的平台自动回退纯色；壁纸点「保存外观」生效。" Classes="Tertiary" TextWrapping="Wrap" />
               </StackPanel>
             </Border>
 

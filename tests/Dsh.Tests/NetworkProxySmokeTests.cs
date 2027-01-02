@@ -788,7 +788,7 @@ public sealed class NetworkProxySmokeTests
         var settings = HarnessSettings.Load(home);
         settings.Network = new() { OutboundProxy = new() { Url = proxy, ProbeUrl = probe } };
         settings.Save(home);
-        new GuiSettings(home).Save(new GuiSettingsSnapshot { CloseAction = GuiSettings.CloseQuit, WindowWidth = 1280, WindowHeight = 900 });
+        new GuiSettings(home).Save(new GuiSettingsSnapshot { CloseAction = GuiSettings.CloseQuit, Window = new GuiWindowSettings { Width = 1280, Height = 900 } });
     }
 
     private static Task<RemoteDsharpInstaller.Result> InstallSurfaceBuildAsync(string executable, TestSshServer ssh, MachineSpec machine)

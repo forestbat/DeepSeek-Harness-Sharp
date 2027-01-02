@@ -78,8 +78,8 @@ public sealed class LspTests
                   "@deepseek-ai/dsh-ide": false
                   "@deepseek-ai/dsh-lsp": {enabledValue}
                 """, TestContext.Current.CancellationToken);
-            var (exitCode, wire) = await RunHostConversationAsync(home, TestContext.Current.CancellationToken);
-            Assert.Equal(enabled ? 0 : 1, exitCode);
+            var (exitCode, wire, error) = await RunHostConversationAsync(home, TestContext.Current.CancellationToken);
+            Assert.True(exitCode == (enabled ? 0 : 1), $"host exit={exitCode}, stderr: {error}, wire: {wire}");
             if (enabled)
             {
                 Assert.Contains("\"hoverProvider\":true", wire, StringComparison.Ordinal);
@@ -129,7 +129,7 @@ public sealed class LspTests
         return TestProcessScope.Start(start)!;
     }
 
-    private static async Task<(int ExitCode, string Wire)> RunHostConversationAsync(HarnessHome home, CancellationToken cancellationToken)
+    private static async Task<(int ExitCode, string Wire, string Error)> RunHostConversationAsync(HarnessHome home, CancellationToken cancellationToken)
     {
         using var process = StartHost(home);
         var output = process.StandardOutput.ReadToEndAsync(cancellationToken);
@@ -140,8 +140,7 @@ public sealed class LspTests
             await input.CopyToAsync(process.StandardInput.BaseStream, cancellationToken);
             process.StandardInput.Close();
             await process.WaitForExitAsync(cancellationToken);
-            await error;
-            return (process.ExitCode, await output);
+            return (process.ExitCode, await output, await error);
         }
         finally
         {

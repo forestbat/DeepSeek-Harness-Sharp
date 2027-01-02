@@ -12,12 +12,15 @@
         WindowStartupLocation="CenterScreen"
         FontFamily="{DynamicResource Font.Ui}"
         FontSize="{DynamicResource FontSize.Body}"
-        Background="{DynamicResource Brush.Bg.Window}">
+        Background="{DynamicResource Brush.Bg.Aurora}">
 
 
   <Grid RowDefinitions="Auto,*">
+    <!-- 自定义壁纸层: 铺满窗口垫在所有内容之下, 由代码按 gui.wallpaper 设置图片与不透明度。 -->
+    <Image Name="WallpaperLayer" Grid.Row="0" Grid.RowSpan="2" Stretch="UniformToFill"
+           IsHitTestVisible="False" IsVisible="False" />
     <Grid Name="TitleBar" Grid.Row="0" ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto"
-          Height="34" Background="{DynamicResource Brush.Bg.Sidebar}" IsVisible="False"
+          Height="40" Background="Transparent" IsVisible="False"
           chrome:WindowDecorationProperties.ElementRole="TitleBar">
       <Image Grid.Column="0" Source="avares://Dsh.Gui/Assets/icon.png" Width="18" Height="18"
              Margin="10,0,8,0" VerticalAlignment="Center" />
@@ -35,7 +38,7 @@
               chrome:WindowDecorationProperties.ElementRole="DecorationsElement" />
       <Button Grid.Column="3" Name="TitleMinimize" Classes="TitleButton" Click="OnMinimizeClick" ToolTip.Tip="最小化"
               chrome:WindowDecorationProperties.ElementRole="MinimizeButton">
-        <Path Classes="Icon" Width="14" Height="14" Data="{StaticResource Icon.Minimize}" />
+        <Path Classes="Icon" Width="12" Height="12" Data="{StaticResource Icon.Minimize}" />
       </Button>
       <Button Grid.Column="4" Classes="TitleButton" Click="OnMaximizeClick" ToolTip.Tip="最大化/还原"
               chrome:WindowDecorationProperties.ElementRole="MaximizeButton">
@@ -47,14 +50,68 @@
       </Button>
     </Grid>
 
-    <Grid Grid.Row="1" ColumnDefinitions="Auto,Auto,*">
-      <views:SidebarView Grid.Column="0" Width="{DynamicResource Layout.SidebarWidth}"
-                         IsVisible="{Binding IsSidebarVisible}" />
-      <Border Grid.Column="1" Width="1" Background="{DynamicResource Brush.Border.Subtle}"
-              IsVisible="{Binding IsSidebarVisible}" />
+    <Grid Grid.Row="1" ColumnDefinitions="Auto,Auto,Auto,*">
+      <!-- 图标导航轨: 76px 玻璃轨; 会话侧栏在流内常驻(不覆盖内容), 宽度可拖拽。 -->
+      <Border Grid.Column="0" Width="76" Margin="14,6,14,14" CornerRadius="24"
+              Background="{DynamicResource Brush.Bg.Sidebar}"
+              BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1"
+              BoxShadow="0 16 44 0 #33000000">
+        <StackPanel Margin="0,16" Spacing="10" HorizontalAlignment="Center">
+          <Border Width="44" Height="44" CornerRadius="14" Background="{DynamicResource Brush.Accent.Gradient}"
+                  BoxShadow="0 8 22 0 #664D6BFE">
+            <Image Source="avares://Dsh.Gui/Assets/icon.png" Width="28" Height="28"
+                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+          </Border>
+          <Button Classes="Icon" Width="46" Height="46" Command="{Binding NewSessionCommand}" ToolTip.Tip="新会话">
+            <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Plus}" />
+          </Button>
+          <Button Classes="Icon" Width="46" Height="46" Command="{Binding ToggleSidebarCommand}" ToolTip.Tip="会话列表">
+            <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Chat}" />
+          </Button>
+          <Button Classes="Icon" Width="46" Height="46" Command="{Binding ShowDashboardCommand}" ToolTip.Tip="工作台">
+            <Panel>
+              <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Dashboard}" />
+              <Border Classes="AttentionBadge" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-6,-10,0"
+                      IsVisible="{Binding Workspace.Dashboard.HasAttention}">
+                <TextBlock Text="{Binding Workspace.Dashboard.AttentionCount}" />
+              </Border>
+            </Panel>
+          </Button>
+          <Button Classes="Icon" Width="46" Height="46" Command="{Binding ShowMarketCommand}" ToolTip.Tip="插件市场">
+            <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Plugin}" />
+          </Button>
+          <Button Classes="Icon" Width="46" Height="46" Command="{Binding ShowSettingsCommand}" ToolTip.Tip="设置">
+            <Path Classes="Icon" Width="20" Height="20" Data="{StaticResource Icon.Settings}" />
+          </Button>
+        </StackPanel>
+      </Border>
 
-      <Grid Grid.Column="2" RowDefinitions="Auto,*">
-        <Grid Grid.Row="0" Name="WorkspaceBar" ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="8" Margin="56,8,16,0">
+      <!-- 会话侧栏: 流内常驻, 保留全部会话操作(停止/恢复/标记未读/重命名)与工作区信息; 右缘可拖拽调宽。 -->
+      <Border Grid.Column="1" Margin="0,6,0,14" CornerRadius="24" ClipToBounds="True"
+              Background="{DynamicResource Brush.Bg.Sidebar}"
+              BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1"
+              BoxShadow="0 16 44 0 #33000000"
+              IsVisible="{Binding IsSidebarVisible}">
+        <views:SidebarView Width="{Binding SidebarWidth}" />
+      </Border>
+      <Border Grid.Column="2" Name="SidebarResizeHandle" Width="10" Margin="2,6,2,14"
+              Background="Transparent" Cursor="SizeWestEast"
+              IsVisible="{Binding IsSidebarVisible}"
+              ToolTip.Tip="拖拽调整侧边栏宽度">
+        <Border Width="3" CornerRadius="2" HorizontalAlignment="Center"
+                Background="{DynamicResource Brush.Border.Subtle}" />
+      </Border>
+
+      <!-- 主内容浮动玻璃面板: 与侧栏同为悬浮卡片, 极光背景在四周透出。 -->
+      <Border Grid.Column="3" Margin="0,6,14,14" CornerRadius="26" ClipToBounds="True"
+              Background="{DynamicResource Brush.Bg.Card}"
+              BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1"
+              BoxShadow="0 20 54 0 #40000000">
+      <Grid RowDefinitions="Auto,*">
+        <Border Grid.Row="0" Margin="18,14,18,0" Padding="14,8" CornerRadius="999"
+                Background="{DynamicResource Brush.Bg.Inset}"
+                BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1">
+        <Grid Name="WorkspaceBar" ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="8">
           <TextBlock Text="工作台" Classes="Title" VerticalAlignment="Center" IsVisible="{Binding IsDashboardPage}" />
           <ItemsControl Grid.Column="1" Name="PluginToolbarHost" ItemsSource="{Binding Workbench.ToolbarItems}"
                         IsVisible="{Binding Workbench.HasToolbarItems}" VerticalAlignment="Center">
@@ -100,6 +157,7 @@
             </Button.Flyout>
           </Button>
         </Grid>
+        </Border>
         <ContentControl Grid.Row="1" Name="FleetSessionHost" Content="{Binding Workspace.ActiveSession}" IsVisible="{Binding IsFleetSessionPage}">
           <ContentControl.ContentTemplate>
             <DataTemplate x:DataType="vm:FleetSessionViewModel">
@@ -150,6 +208,7 @@
           <Path Classes="Icon" Data="{StaticResource Icon.Menu}" />
         </Button>
       </Grid>
+      </Border>
     </Grid>
 
     <views:CommandPaletteView Grid.Row="0" Grid.RowSpan="2" Name="Palette" DataContext="{Binding Workspace.Palette}"

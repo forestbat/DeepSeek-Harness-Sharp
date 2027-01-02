@@ -13,11 +13,15 @@
     <views:PngToBitmapConverter x:Key="PngToBitmap" />
   </UserControl.Resources>
 
-  <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" Background="{DynamicResource Brush.Bg.Chat}">
+  <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" Background="Transparent">
 
     <Grid x:Name="ChatHeader" Grid.Row="0" ColumnDefinitions="*,Auto,Auto,Auto,Auto"
           Classes="chatHeader" Classes.collapsed="{Binding !IsSidebarVisible}">
-      <TextBlock Text="{Binding SessionTitle}" Classes="Title" VerticalAlignment="Center" />
+      <StackPanel VerticalAlignment="Center" Spacing="1">
+        <TextBlock Text="{Binding SessionTitle}" Classes="Title" />
+        <TextBlock Text="{Binding CurrentWorkspace}" Classes="Tertiary" TextTrimming="CharacterEllipsis"
+                   ToolTip.Tip="{Binding CurrentWorkspace}" />
+      </StackPanel>
 
       <ItemsControl Grid.Column="1" Name="PluginChatHeaderHost" ItemsSource="{Binding Workbench.ChatHeaderItems}"
                     IsVisible="{Binding Workbench.HasChatHeaderItems}" Margin="8,0,0,0" VerticalAlignment="Center">
@@ -311,7 +315,9 @@
             Background="{DynamicResource Brush.Bg.Card}"
             BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1"
             Click="OnJumpToLatestClick">
-      <TextBlock Text="↓" FontSize="26" Foreground="{DynamicResource Brush.Text.Primary}" />
+      <Path Classes="Icon" Width="26" Height="26" HorizontalAlignment="Center" VerticalAlignment="Center"
+            Stroke="{DynamicResource Brush.Text.Primary}" StrokeThickness="2"
+            Data="{StaticResource Icon.ChevronDown}" />
     </Button>
     </Grid>
 
@@ -370,13 +376,21 @@
       </ListBox.ItemTemplate>
     </ListBox>
 
-    <Border Grid.Row="3" Margin="20,10,20,6" Padding="12,10"
+    <!-- 悬浮输入框: 大圆角卡片 + 投影, 与消息流拉开层级。 -->
+    <Border Grid.Row="3" Margin="24,12,24,18" Padding="18,14"
             Background="{DynamicResource Brush.Bg.Card}"
             BorderBrush="{DynamicResource Brush.Border.Subtle}"
             BorderThickness="1"
-            CornerRadius="{DynamicResource CornerRadius.Card}">
-      <Grid RowDefinitions="Auto,Auto,Auto,Auto">
-        <Border Grid.Row="0" Margin="0,0,0,6" MaxHeight="240" IsVisible="{Binding IsSuggestionOpen}"
+            CornerRadius="24"
+            BoxShadow="0 14 40 0 #33000000">
+      <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto">
+        <Border Grid.Row="0" Name="ComposerResizeHandle" Height="12" Margin="0,-8,0,2"
+                Background="Transparent" Cursor="SizeNorthSouth"
+                ToolTip.Tip="拖拽调整输入区高度">
+          <Border Width="44" Height="4" CornerRadius="2" HorizontalAlignment="Center" VerticalAlignment="Center"
+                  Background="{DynamicResource Brush.Border.Subtle}" />
+        </Border>
+        <Border Grid.Row="1" Margin="0,0,0,6" MaxHeight="240" IsVisible="{Binding IsSuggestionOpen}"
                 Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="8">
           <ScrollViewer HorizontalScrollBarVisibility="Disabled">
             <ItemsControl ItemsSource="{Binding Suggestions}">
@@ -397,7 +411,7 @@
           </ScrollViewer>
         </Border>
 
-        <ItemsControl Grid.Row="1" ItemsSource="{Binding Attachments}" IsVisible="{Binding HasAttachments}" Margin="0,0,0,6">
+        <ItemsControl Grid.Row="2" ItemsSource="{Binding Attachments}" IsVisible="{Binding HasAttachments}" Margin="0,0,0,6">
           <ItemsControl.ItemsPanel>
             <ItemsPanelTemplate>
               <StackPanel Orientation="Horizontal" Spacing="6" />
@@ -420,12 +434,12 @@
           </ItemsControl.ItemTemplate>
         </ItemsControl>
 
-        <TextBox Grid.Row="2" Name="InputBox" Classes="Bare" AcceptsReturn="True" TextWrapping="Wrap"
-                 MinHeight="40" MaxHeight="180"
+        <TextBox Grid.Row="3" Name="InputBox" Classes="Bare" AcceptsReturn="True" TextWrapping="Wrap"
+                 MinHeight="{Binding ComposerHeight}" MaxHeight="420"
                  PlaceholderText="{Binding Composer.Placeholder}"
                  Text="{Binding Composer.Input}" />
 
-        <Grid Grid.Row="3" ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto" Margin="0,8,0,0">
+        <Grid Grid.Row="4" ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto" Margin="0,8,0,0">
           <Button Classes="Chip" ToolTip.Tip="附件与引用">
             <Path Classes="Icon" Width="14" Height="14" Data="{StaticResource Icon.Attach}" />
             <Button.Flyout>
@@ -541,7 +555,7 @@
     </StackPanel>
 
     <Grid Grid.Row="0" Grid.RowSpan="5" IsVisible="{Binding Subagents.IsViewing}"
-          Background="{DynamicResource Brush.Bg.Chat}">
+          Background="Transparent">
       <Grid RowDefinitions="Auto,*,Auto">
         <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" Margin="20,14,20,0">
           <Button Classes="Ghost" VerticalAlignment="Center" Command="{Binding Subagents.CloseCommand}"

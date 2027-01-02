@@ -107,6 +107,9 @@ public sealed partial class ChatView : UserControl
         // 时间线入口: 刻度点击在轨道上做(见 WireTimeline), 右键只留"回退/分叉"这类必须落到消息上的动作。
         MessageList.AddHandler(ContextRequestedEvent, OnMessageContextRequested, RoutingStrategies.Tunnel);
         WireTimeline();
+        ComposerResizeHandle.PointerPressed += OnComposerResizePressed;
+        ComposerResizeHandle.PointerMoved += OnComposerResizeMoved;
+        ComposerResizeHandle.PointerReleased += OnComposerResizeReleased;
         MessageList.PropertyChanged += (_, change) =>
         {
             if (change.Property != ListBox.ScrollProperty)
@@ -127,6 +130,40 @@ public sealed partial class ChatView : UserControl
             if (change.Property == IsVisibleProperty && IsVisible)
                 FocusComposer();
         };
+    }
+
+    private double _composerDragStartY;
+    private double _composerDragStartHeight;
+    private bool _composerDragging;
+
+    private void OnComposerResizePressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (_viewModel is null || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+            return;
+        _composerDragging = true;
+        _composerDragStartY = e.GetPosition(this).Y;
+        _composerDragStartHeight = _viewModel.ComposerHeight;
+        e.Pointer.Capture(ComposerResizeHandle);
+        e.Handled = true;
+    }
+
+    private void OnComposerResizeMoved(object? sender, PointerEventArgs e)
+    {
+        if (!_composerDragging || _viewModel is null)
+            return;
+        // 手柄在输入区上方: 往上拖增高, 往下拖降低。
+        _viewModel.ResizeComposer(_composerDragStartHeight + _composerDragStartY - e.GetPosition(this).Y, persist: false);
+        e.Handled = true;
+    }
+
+    private void OnComposerResizeReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (!_composerDragging || _viewModel is null)
+            return;
+        _composerDragging = false;
+        _viewModel.ResizeComposer(_viewModel.ComposerHeight, persist: true);
+        e.Pointer.Capture(null);
+        e.Handled = true;
     }
 
     /** 轨道悬停出预览、点击跳转; 预览面板自己可滚动, 鼠标移到面板上时保持打开。 */
