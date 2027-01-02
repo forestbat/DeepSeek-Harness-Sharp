@@ -78,7 +78,7 @@ public sealed class GuiQueuedUserMessageTests
             await fresh.SaveProjectionAsync();
             first.Dispose();
 
-            var stored = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, long.MaxValue);
+            var stored = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue);
             Assert.NotNull(stored);
             var entry = Assert.Single(stored.Queued);
             Assert.Equal(InboxTargets.NextTurn, entry.Target);

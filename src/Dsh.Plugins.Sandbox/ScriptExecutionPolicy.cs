@@ -19,7 +19,7 @@ public sealed class ScriptExecutionPolicy(PluginExecutionEnvironment environment
             throw new InvalidOperationException("Script confinement requires sandbox.enabled to be ON.");
         var permissions = active.ScriptPermissions;
         var options = SubprocessSandboxOptions.Create(spec, executable, temporaryDirectory,
-            permissions.Read, permissions.Write, permissions.Network);
+            permissions.Read, permissions.Write, permissions.Network) with { PersistentSandboxIdentity = true };
         return SandboxedProcess.StartAsync(options, spec.Signal);
     }
 }

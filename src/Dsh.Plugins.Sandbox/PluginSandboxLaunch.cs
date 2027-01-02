@@ -35,7 +35,7 @@ internal static class PluginSandboxLaunch
             AllowChildProcesses = false,
             Environment = new Dictionary<string, string?>
             {
-                ["DOTNET_ROOT"] = SandboxRuntimePaths.DotnetRoot(),
+                ["DOTNET_ROOT"] = SandboxRuntimePaths.HostDotnetRoot(),
                 ["DOTNET_EnableDiagnostics"] = "0",
                 ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1",
                 ["DOTNET_NOLOGO"] = "1",

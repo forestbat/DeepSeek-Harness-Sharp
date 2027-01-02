@@ -1,5 +1,4 @@
 using Dsh.Boot;
-using Dsh.Plugins;
 using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
@@ -19,7 +18,6 @@ namespace Dsh.Tests;
 public sealed class CapabilityGuidanceLlmSmokeTests
 {
     private const int ImageSize = 128;
-    private const string PtcPackage = "@deepseek-ai/dsh-ptc";
     private const string PtcMessagePlugin = "ptc";
     private static readonly TimeSpan ModelBudget = TimeSpan.FromSeconds(120);
     private static readonly HashSet<string> ProcessTools =
@@ -28,7 +26,7 @@ public sealed class CapabilityGuidanceLlmSmokeTests
     [Fact(Explicit = true)]
     public async Task RealModel_OnePtcBatchDeliversBothImagesToTheVisionModel()
     {
-        using var fixture = await ModelFixture.CreateAsync(debugBatching: true);
+        using var fixture = await ModelFixture.CreateAsync();
         var first = Path.Combine(fixture.Home, "image-a.png");
         var second = Path.Combine(fixture.Home, "image-b.png");
         await SaveQuadrantsAsync(first, [Color.Red, Color.Blue, Color.Green, Color.Yellow]);
@@ -63,7 +61,7 @@ public sealed class CapabilityGuidanceLlmSmokeTests
     [Fact(Explicit = true)]
     public async Task RealModel_PluginDevelopmentWaitsForProcessDecision_AndDismissalDoesNotExecute()
     {
-        using var fixture = await ModelFixture.CreateAsync(debugBatching: false);
+        using var fixture = await ModelFixture.CreateAsync();
         var pending = new TaskCompletionSource<AskUserQuestionRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
         var answer = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var remove = fixture.App.Ctx.OnWaterfall<UserQuestionsRequestNotification>((notification, _) =>
@@ -120,7 +118,7 @@ public sealed class CapabilityGuidanceLlmSmokeTests
         public AgentLoopAgent Agent { get; } = agent;
         public string Home { get; } = home;
 
-        public static async Task<ModelFixture> CreateAsync(bool debugBatching)
+        public static async Task<ModelFixture> CreateAsync()
         {
             var root = RealHostProcesses.CreateHome("c");
             HarnessApp? app = null;
@@ -130,8 +128,6 @@ public sealed class CapabilityGuidanceLlmSmokeTests
                 var home = new HarnessHome(root);
                 var settings = HarnessSettings.Load(home);
                 var (provider, model) = settings.ResolveDefaultModel() ?? throw new InvalidOperationException("The real model smoke requires a configured default model.");
-                settings.Plugins[PtcPackage] = new PluginSetting { Parameters = new() { ["debug_batching"] = debugBatching } };
-                settings.SavePlugins(home);
                 app = await ConfigBoot.Compose(new HarnessOptions(home, root, Provider: provider, Model: model, IsTui: false), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
                 var agents = app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
                 var handle = await agents.Create(new CreateAgentOptions(SessionId.Create($"capability-{Guid.NewGuid():N}"), root,

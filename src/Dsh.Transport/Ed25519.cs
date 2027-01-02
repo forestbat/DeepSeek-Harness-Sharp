@@ -2,7 +2,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Security.Cryptography;
 
-namespace Dsh.Core;
+namespace Dsh.Transport;
 
 /** Pure-managed RFC 8032 Ed25519 signing and verification. */
 public static class Ed25519

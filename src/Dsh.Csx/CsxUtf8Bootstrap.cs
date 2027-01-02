@@ -9,15 +9,15 @@ internal sealed class CsxUtf8Bootstrap : IDisposable
 
     public CsxUtf8Bootstrap(string script, string workdir)
     {
-        _directory = Path.Combine(workdir, $".dsh-csx-{Guid.NewGuid():N}");
+        _directory = Path.Combine(workdir, $".csx-{Guid.NewGuid().ToString("N")[..12]}");
         ScriptPath = Path.Combine(_directory, "entry.csx");
         OwnerOnlyFiles.EnsureDirectory(_directory);
         try
         {
-            OwnerOnlyFiles.Write(Path.Combine(_directory, "encoding.csx"), "global::System.Console.OutputEncoding = new global::System.Text.UTF8Encoding(false);\n");
+            OwnerOnlyFiles.WriteForSandbox(Path.Combine(_directory, "encoding.csx"), "global::System.Console.OutputEncoding = new global::System.Text.UTF8Encoding(false);\n");
             // Use native #load so Roslyn retains the original paths for nested #load, #r and diagnostics.
             // Windows paths cannot contain quotes; forward slashes also avoid directive escape sequences.
-            OwnerOnlyFiles.Write(ScriptPath, $$"""
+            OwnerOnlyFiles.WriteForSandbox(ScriptPath, $$"""
                 #load "encoding.csx"
                 #load "{{script.Replace('\\', '/')}}"
                 """);
